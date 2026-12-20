@@ -55,9 +55,19 @@ emulators don't run it. The library still knows Ryujinx's rules (`ModLoader.AddF
 
 `code.rs` reads each mod's `exefs/`: IPS/IPS32 and `.pchtxt` patches (by build ID), `.sites` hook lists and DLLs, plus an
 optional `hooks.txt` (see [mod makers](MOD_MAKERS.md)). It reports two mods writing the same bytes, two mods hooking the same
-place, a patch over another mod's hook, and (with a function list) one function changed by several mods. ObeliskChamber's own
-hook places are built in (`core/data/obeliskchamber/<build>/main.sites`), so a mod hooking one of them shows up before the
-game runs.
+place, a patch over another mod's hook, and (with a function list) one function changed by several mods. The PC port's own
+hook places are read from the player's install, so a mod hooking one of them shows up before the game runs. The player can
+point to the hook list, else `find_game_sites` looks in the folder of the game's exe (first match wins):
+
+| Program | Hook list | Source |
+|---|---|---|
+| ObeliskChamber | `tools/build/recomp/games/fefw/builds/<build>/main.sites` (release), `recomp/games/fefw/builds/<build>/main.sites` (checkout) | ObeliskChamber `game-build/scripts/make-release.ps1` |
+| fefw-recomp | `tools/build/recomp/games/fefw/main.sites` (release), `recomp/games/fefw/main.sites` (checkout), `fefw.sites` | fefw-recomp `game-build/scripts/make-release.ps1`, `game-build/release/fefw_build.py` |
+| EmblemWeave | `fefw.sites`, `engine/fefw-recomp/recomp/games/fefw/main.sites` (checkout) | EmblemWeave `apps/emblemweave/src/engine.rs` |
+
+`fefw.sites` is the list the game was built with: the port's sites plus the sites the installed mods add. Sites a scanned mod
+lists are left out of it, so they count as that mod's, not the port's (a switched-off mod's sites are not left out). A list
+with an `@nsobid` line for another game version gives no sites.
 
 ## The merged mod
 

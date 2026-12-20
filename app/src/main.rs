@@ -343,8 +343,14 @@ impl App {
             Self::folder_row(ui, "Mods folder", if emu { "e.g. ...\\load\\<game's title id>" } else { "e.g. C:\\ObeliskChamber\\mods" }, &mut self.settings.mods, None);
             Self::folder_row(ui, if emu { "Game romfs (right-click the game in the emulator: Dump RomFS)" } else { "Game romfs (from your dump)" }, "", &mut self.settings.romfs, None);
             Self::folder_row(ui, "Update romfs (only for a dump of just the update's files; else leave empty)", "", &mut self.settings.romfs_patch, None);
+            if !emu && self.settings.host != Choice::ObeliskChamber {
+                Self::folder_row(ui, "fefw.exe (to find the game's own hook list; optional)", "", &mut self.settings.exe, Some(("fefw.exe", &["exe"])));
+            }
+            if !emu {
+                Self::folder_row(ui, "The game's own hook list (a .sites file; optional, leave empty to find it beside the exe)", "", &mut self.settings.sites, Some(("hook list", &["sites"])));
+            }
             if self.settings.host == Choice::ObeliskChamber {
-                Self::folder_row(ui, "ObeliskChamber.exe (to weave code mods' table edits in; optional)", "", &mut self.settings.exe, Some(("ObeliskChamber.exe", &["exe"])));
+                Self::folder_row(ui, "ObeliskChamber.exe (to weave code mods' table edits in, and to find its hook list; optional)", "", &mut self.settings.exe, Some(("ObeliskChamber.exe", &["exe"])));
                 ui.horizontal(|ui| {
                     ui.label("When two mods have the same file:");
                     ui.radio_value(&mut self.settings.last_wins, false, "first by name wins (default)");
@@ -568,8 +574,8 @@ impl App {
             "Where two mods' code patches (exefs .pchtxt, .ips) write the same bytes: only one of them can work there."
         }).color(MUTED));
         let Some(s) = &self.scan else { return };
-        if self.settings.kind() == Kind::ObeliskChamber && !s.built_in_checked {
-            ui.label(RichText::new("ObeliskChamber's own hook places were not checked: the mods name no game version, or more than one.").color(GOLD).small());
+        if !s.sites_note.is_empty() {
+            ui.label(RichText::new(&s.sites_note).color(if s.built_in_checked { MUTED } else { GOLD }).small());
         }
         let clashes = s.code.shared_sites.len() + s.code.byte_clashes.len() + s.code.patches_over_sites.len();
         card(ui, |ui| {
@@ -615,8 +621,8 @@ impl App {
                 if !m.about.is_empty() {
                     ui.label(RichText::new(&m.about).italics());
                 }
-                if self.settings.kind() == Kind::ObeliskChamber && m.hooks.is_empty() {
-                    ui.label(RichText::new("No hooks of its own listed. Hooks on ObeliskChamber's places only show while the game runs, unless the mod lists them in hooks.txt.").color(MUTED).small());
+                if m.hooks.is_empty() {
+                    ui.label(RichText::new(format!("No hooks of its own listed. Hooks on {}'s places only show while the game runs, unless the mod lists them in hooks.txt.", self.settings.program_name())).color(MUTED).small());
                 }
                 for h in &m.hooks {
                     Frame::new().fill(DEEP).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
@@ -625,11 +631,11 @@ impl App {
                             ui.label(RichText::new(format!("0x{:x}", h.addr)).monospace().color(GOLD));
                             ui.label(RichText::new(&h.kind).color(TEAL));
                             let place = match h.place.as_str() {
-                                "built-in" => "ObeliskChamber's place",
-                                "another mod's" => "another mod's place",
-                                "unknown" => "no known hook place here: it would not run",
-                                "not checked" => "not checked",
-                                _ => "",
+                                "built-in" => format!("{}'s place", self.settings.program_name()),
+                                "another mod's" => "another mod's place".into(),
+                                "unknown" => "no known hook place here: it would not run".into(),
+                                "not checked" => "not checked".into(),
+                                _ => String::new(),
                             };
                             if !place.is_empty() {
                                 ui.label(RichText::new(place).color(if h.place == "unknown" { CRIMSON } else { MUTED }).small());
@@ -638,6 +644,10 @@ impl App {
                         ui.label(if h.note.is_empty() { RichText::new("The mod doesn't say what this hook does.").color(MUTED) } else { RichText::new(&h.note) });
                         if h.kind != "hook" {
                             ui.label(RichText::new(kind_words(&h.kind)).color(MUTED).small());
+                        }
+                        if let Some((at, what)) = &h.ours_in_function {
+                            let whr = if *at == h.addr { "this instruction" } else { "this function" };
+                            ui.label(RichText::new(format!("{} hooks {whr} too (0x{at:x}): {}", self.settings.program_name(), if what.is_empty() { "no comment" } else { what })).color(GOLD).small());
                         }
                     });
                 }
