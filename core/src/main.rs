@@ -626,7 +626,21 @@ fn main() -> ExitCode {
             }
         };
         args.drain(i..i + 2);
-        fateloom::host::set(fateloom::host::Host { kind, ..Default::default() });
+        // an emulator's own list of switched-off mods, read for the mods folder the command works on
+        let mods = match args.first().map(String::as_str) {
+            Some("merge-folder" | "refresh") => args.get(2),
+            Some("code") => args.get(1),
+            _ => None,
+        };
+        match mods {
+            Some(m) => {
+                let note = fateloom::host::apply(kind, Path::new(m));
+                if !note.is_empty() {
+                    eprintln!("{note}");
+                }
+            }
+            None => fateloom::host::set(fateloom::host::Host { kind, ..Default::default() }),
+        }
     }
     match args.first().map(String::as_str) {
         Some("info") if args.len() > 1 => info(&args[1..]),

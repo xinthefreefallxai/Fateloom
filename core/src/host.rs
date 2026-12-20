@@ -113,6 +113,16 @@ pub fn order(a: &str, b: &str) -> std::cmp::Ordering {
     order_for(kind(), a, b)
 }
 
+/// The load order with ObeliskChamber's mod priority: with [fs] mod_priority = last it sorts ignoring case (_stricmp,
+/// runtime/src/services/fs.cpp romfs_mods sort), with first by name bytes; the other programs as `order`.
+pub fn order_by(first_wins: bool, a: &str, b: &str) -> std::cmp::Ordering {
+    if kind() == Kind::ObeliskChamber && !first_wins {
+        order_for(Kind::FefwRecomp, a, b)
+    } else {
+        order(a, b)
+    }
+}
+
 fn order_for(k: Kind, a: &str, b: &str) -> std::cmp::Ordering {
     if matches!(k, Kind::FefwRecomp | Kind::EmblemWeave) {
         // _stricmp: A-Z folded to lower case, every other byte as is (so '_' and '[' sort after the letters' upper case but
@@ -124,6 +134,57 @@ fn order_for(k: Kind, a: &str, b: &str) -> std::cmp::Ordering {
     } else {
         a.as_bytes().cmp(b.as_bytes())
     }
+}
+
+/// The emulator's own settings that switch mods off, found from where its mods folder is: yuzu family `<user>/load/<title>` ->
+/// `<user>/config/qt-config.ini` (on Linux also `~/.config/<name>/qt-config.ini`, the first that exists); Ryujinx
+/// `<data>/mods/contents/<title>` -> `<data>/games/<title>/mods.json`. None for the recomps, or when the folder is not inside an
+/// emulator's.
+pub fn emulator_switches(kind: Kind, root: &Path) -> Option<std::path::PathBuf> {
+    match kind {
+        Kind::ObeliskChamber | Kind::FefwRecomp | Kind::EmblemWeave => None,
+        Kind::YuzuFamily => {
+            let user = root.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("load")))?.parent()?;
+            let mut tries = vec![user.join("config").join("qt-config.ini")];
+            if let Some(name) = user.file_name() {
+                let cfg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+                if let Some(c) = cfg {
+                    tries.push(c.join(name).join("qt-config.ini"));
+                }
+            }
+            Some(tries.iter().find(|p| p.is_file()).cloned().unwrap_or_else(|| tries[0].clone()))
+        }
+        Kind::Ryujinx => {
+            let title = root.file_name()?.to_string_lossy().to_lowercase();
+            let data = root.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods")))?.parent()?;
+            Some(data.join("games").join(title).join("mods.json"))
+        }
+    }
+}
+
+/// Sets the rules of `kind` for this process, with the emulator's switched-off mods read for the mods folder `root`; says what
+/// was read (empty when there is nothing to say).
+pub fn apply(kind: Kind, root: &Path) -> String {
+    let mut h = Host { kind, ..Default::default() };
+    let note = match (kind, emulator_switches(kind, root)) {
+        (Kind::ObeliskChamber | Kind::FefwRecomp | Kind::EmblemWeave, _) => String::new(),
+        (_, None) => "Could not tell which emulator folder this is, so every mod counts as switched on.".into(),
+        (k, Some(p)) => match std::fs::read_to_string(&p) {
+            Ok(t) => {
+                if k == Kind::Ryujinx {
+                    (h.off, h.off_paths) = ryujinx_disabled(&t);
+                } else {
+                    h.off = yuzu_disabled(&t, root);
+                }
+                format!("Read the emulator's mod switches ({} switched off).", h.off.len())
+            }
+            // Ryujinx writes mods.json only once a mod is switched; yuzu's file may sit elsewhere
+            Err(_) if k == Kind::Ryujinx => String::new(),
+            Err(_) => format!("Could not read the emulator's settings ({}), so every mod counts as switched on.", p.display()),
+        },
+    };
+    set(h);
+    note
 }
 
 /// Title folder names are 16 hex digits; yuzu's settings file keys add-ons by the title id as a decimal number.

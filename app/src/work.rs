@@ -173,9 +173,9 @@ impl Settings {
             return (Vec::new(), String::new());
         }
         let build = build_of_mods(scan);
-        let game = Some(PathBuf::from(self.exe.trim())).filter(|e| !e.as_os_str().is_empty()).and_then(|e| e.parent().map(Path::to_path_buf));
-        let file = if !self.sites.trim().is_empty() {
-            Some(PathBuf::from(self.sites.trim()))
+        let game = Some(PathBuf::from(clean(&self.exe))).filter(|e| !e.as_os_str().is_empty()).and_then(|e| e.parent().map(Path::to_path_buf));
+        let file = if !clean(&self.sites).is_empty() {
+            Some(PathBuf::from(clean(&self.sites)))
         } else {
             game.as_deref().and_then(|g| find_game_sites(self.kind(), g, build.as_deref()))
         };
@@ -194,7 +194,7 @@ impl Settings {
 
     /// Whether the exe set is ObeliskChamber's (only it can capture code mods' table edits; the field may still hold fefw.exe).
     pub fn obelisk_exe(&self) -> bool {
-        Path::new(self.exe.trim()).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("ObeliskChamber.exe"))
+        Path::new(clean(&self.exe)).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("ObeliskChamber.exe"))
     }
 
     /// The program's name as players know it.
@@ -218,55 +218,9 @@ impl Settings {
         self.host.kind()
     }
 
-    /// The emulator's own settings that switch mods off, found from where its mods folder is: yuzu family
-    /// `<user>/load/<title>` -> `<user>/config/qt-config.ini`; Ryujinx `<data>/mods/contents/<title>` ->
-    /// `<data>/games/<title>/mods.json`.
-    /// On Linux the yuzu family keeps its settings in `~/.config/<name>/` instead, so both are tried: the first that exists.
-    pub fn emulator_switches(&self) -> Option<PathBuf> {
-        let root = self.mods_root();
-        match self.kind() {
-            Kind::ObeliskChamber | Kind::FefwRecomp | Kind::EmblemWeave => None,
-            Kind::YuzuFamily => {
-                let user = root.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("load")))?.parent()?;
-                let mut tries = vec![user.join("config").join("qt-config.ini")];
-                if let Some(name) = user.file_name() {
-                    let cfg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-                    if let Some(c) = cfg {
-                        tries.push(c.join(name).join("qt-config.ini"));
-                    }
-                }
-                Some(tries.iter().find(|p| p.is_file()).cloned().unwrap_or_else(|| tries[0].clone()))
-            }
-            Kind::Ryujinx => {
-                let title = root.file_name()?.to_string_lossy().to_lowercase();
-                let data = root.ancestors().find(|a| a.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods")))?.parent()?;
-                Some(data.join("games").join(title).join("mods.json"))
-            }
-        }
-    }
-
     /// Sets the rules of the program the player plays on for this process; says what was read.
     pub fn apply_host(&self) -> String {
-        let mut h = Host { kind: self.kind(), ..Default::default() };
-        let note = match (self.kind(), self.emulator_switches()) {
-            (Kind::ObeliskChamber | Kind::FefwRecomp | Kind::EmblemWeave, _) => String::new(),
-            (_, None) => "Could not tell which emulator folder this is, so every mod counts as switched on.".into(),
-            (k, Some(p)) => match fs::read_to_string(&p) {
-                Ok(t) => {
-                    if k == Kind::Ryujinx {
-                        (h.off, h.off_paths) = host::ryujinx_disabled(&t);
-                    } else {
-                        h.off = host::yuzu_disabled(&t, &self.mods_root());
-                    }
-                    format!("Read the emulator's mod switches ({} switched off).", h.off.len())
-                }
-                // Ryujinx writes mods.json only once a mod is switched; yuzu's file may sit elsewhere
-                Err(_) if k == Kind::Ryujinx => String::new(),
-                Err(_) => format!("Could not read the emulator's settings ({}), so every mod counts as switched on.", p.display()),
-            },
-        };
-        host::set(h);
-        note
+        host::apply(self.kind(), &self.mods_root())
     }
 
     /// Mods folders of emulators installed in the usual places that hold a mod with game data tables (romfs/GameData).
@@ -323,12 +277,12 @@ impl Settings {
     }
 
     pub fn dump(&self) -> Dump {
-        let patch = (!self.romfs_patch.trim().is_empty()).then(|| PathBuf::from(self.romfs_patch.trim()));
-        Dump::new(Path::new(self.romfs.trim()), patch.as_deref())
+        let patch = (!clean(&self.romfs_patch).is_empty()).then(|| PathBuf::from(clean(&self.romfs_patch)));
+        Dump::new(Path::new(clean(&self.romfs)), patch.as_deref())
     }
 
     pub fn mods_root(&self) -> PathBuf {
-        PathBuf::from(self.mods.trim())
+        PathBuf::from(clean(&self.mods))
     }
 
     /// Where code mods' edits are captured: beside the mods folder, never inside it.
@@ -337,14 +291,14 @@ impl Settings {
     }
 
     pub fn check(&self) -> Result<(), String> {
-        if self.mods.trim().is_empty() || !self.mods_root().is_dir() {
+        if clean(&self.mods).is_empty() || !self.mods_root().is_dir() {
             return Err("Choose your mods folder first.".into());
         }
         let title = self.mods_root().file_name().is_some_and(|n| n.len() == 16 && n.to_string_lossy().bytes().all(|c| c.is_ascii_hexdigit()));
         if self.kind() == Kind::YuzuFamily && !title {
             return Err("Choose the game's own folder inside the emulator's mods folder: the one named by its 16-character title id.".into());
         }
-        if self.romfs.trim().is_empty() || !Path::new(self.romfs.trim()).is_dir() {
+        if clean(&self.romfs).is_empty() || !Path::new(clean(&self.romfs)).is_dir() {
             return Err("Choose the game's romfs folder (from your dump) first.".into());
         }
         Ok(())
@@ -364,6 +318,11 @@ pub struct ModLine {
 }
 
 /// A pick the player made in the window: (file, sheet, row, column) -> the chosen option (a mod's name, or "Keep both").
+/// A path as typed or pasted: spaces and the quotes Explorer's "Copy as path" adds taken off.
+pub fn clean(p: &str) -> &str {
+    p.trim().trim_matches('"').trim()
+}
+
 pub type Picks = HashMap<(String, String, String, String), String>;
 
 pub struct ScanResult {
@@ -427,8 +386,8 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
     }
     // mods that would beat the merged mod: sorting ahead of it (first wins) or after it (last wins)
     let beats = if s.last_wins() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
-    let ahead: Vec<String> = mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order(if host::fefw_family() { &m.name } else { m.name.rsplit('/').next().unwrap_or(&m.name) }, out) == beats).map(|m| m.name.clone()).collect();
-    let merged = root.join(out).join(MARKER).is_file().then(|| folder::changed_since_merge(&s.dump(), &root, out));
+    let ahead: Vec<String> = mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order_by(!s.last_wins(), if host::fefw_family() { &m.name } else { m.name.rsplit('/').next().unwrap_or(&m.name) }, out) == beats).map(|m| m.name.clone()).collect();
+    let merged = root.join(out).join(MARKER).is_file().then(|| folder::changed_since_merge(&s.dump(), &root, out, !s.last_wins()));
     Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), sites_note, merged, saved_picks: saved, capture_used: cap.is_some(), host_note, ahead })
 }
 
@@ -452,7 +411,7 @@ pub fn merge(s: &Settings, picks: &Picks) -> Result<MergeResult, String> {
     });
     let (mut captured, mut capture_error) = (false, None);
     if code_wanted && s.kind() == Kind::ObeliskChamber && s.obelisk_exe() {
-        let exe = PathBuf::from(s.exe.trim());
+        let exe = PathBuf::from(clean(&s.exe));
         let run_dir = exe.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         match folder::capture(&exe, &run_dir, &s.capture_dir()) {
             Ok(()) => captured = true,
