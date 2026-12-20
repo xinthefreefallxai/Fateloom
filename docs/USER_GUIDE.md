@@ -37,7 +37,7 @@ doesn't read the emulator's list of switched-off mods.
 
 ```
 fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
-fateloom-cli code <mods folder>                                    code patches and hooks, and where they clash
+fateloom-cli code <mods folder> [--game <game folder>]              code patches and hooks, and where they clash
 fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
 ```
 

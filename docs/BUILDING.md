@@ -34,8 +34,8 @@ The window app needs the X11/Wayland and OpenGL libraries most desktops have. On
 
 ## Rules for changes
 
-- Nothing from the game in the repo: tests build their own small files. The only game-derived data is ObeliskChamber's list
-  of its own hook places (`core/data/obeliskchamber/`), copied from the ObeliskChamber repo.
+- Nothing from the game in the repo: tests build their own small files. A PC port's own hook list is read from the player's
+  install, never copied here.
 - When you change how a program's mod folder is read, cite where its rule comes from (`core/src/host.rs`, `docs/HOW_IT_WORKS.md`).
 
 ## Logo

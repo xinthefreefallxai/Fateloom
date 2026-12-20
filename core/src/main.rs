@@ -345,10 +345,13 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
     }
 }
 
-/// `code <mods folder> [--main <build id>] [--functions <file>]`: code conflicts between the installed mods.
+/// `code <mods folder> [--main <build id>] [--functions <file>] [--game <folder>] [--our-sites <file>]`: code conflicts between
+/// the installed mods. The game program's own hook places come from --our-sites, else from the install --game names.
 fn code_cmd(args: &[String]) -> ExitCode {
-    use fateloom::code::{build_of_mods, built_in_sites, kind_words, norm_build, parse_sites, read_function_starts, report, scan};
+    use fateloom::code::{build_of_mods, find_game_sites, read_game_sites, kind_words, norm_build, read_function_starts, report, scan};
     let mut main_build = None;
+    let mut game: Option<std::path::PathBuf> = None;
+    let mut our_file: Option<std::path::PathBuf> = None;
     let mut ours: Vec<(u64, String, String)> = Vec::new();
     // a capture run's list (ObeliskChamber.exe --capture-edits): which DLL edits which table files
     let mut edits: Option<Vec<fateloom::folder::DllEdit>> = None;
@@ -357,6 +360,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
             ("--main", Some(b)) => main_build = norm_build(b),
+            ("--game", Some(g)) => game = Some(std::path::PathBuf::from(g)),
             ("--functions", Some(f)) => match std::fs::read_to_string(f) {
                 Ok(t) => funcs = read_function_starts(&t),
                 Err(e) => {
@@ -371,20 +375,9 @@ fn code_cmd(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
-            ("--our-sites", Some(f)) => match std::fs::read_to_string(f) {
-                Ok(t) => {
-                    let (b, recs) = parse_sites(&t);
-                    // our list names its build in its folder, not in an @nsobid line: take it as given for the build asked for
-                    let _ = b;
-                    ours = recs.into_iter().map(|(_, kind, a, note)| (a, kind, note)).collect();
-                }
-                Err(e) => {
-                    eprintln!("{f}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            },
+            ("--our-sites", Some(f)) => our_file = Some(std::path::PathBuf::from(f)),
             _ => {
-                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--our-sites <main.sites>] [--dll-edits <capture folder>]");
+                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--game <game folder>] [--our-sites <hook list>] [--dll-edits <capture folder>]");
                 return ExitCode::from(2);
             }
         }
@@ -396,18 +389,27 @@ fn code_cmd(args: &[String]) -> ExitCode {
     for p in &s.problems {
         println!("  note: {p}");
     }
-    // Obelisk Chamber's own hook places: the list built into the tool for the game version (--main, else the one the mods name)
-    if ours.is_empty() {
-        if let Some(b) = main_build.clone().or_else(|| build_of_mods(&s)) {
-            ours = built_in_sites(&b);
-            if main_build.is_none() {
-                main_build = Some(b);
-            }
-        }
+    // the game program's own hook places: the list --our-sites names, else the one in the install --game names, for the game
+    // version --main names, else the one the mods name
+    if main_build.is_none() {
+        main_build = build_of_mods(&s);
     }
-    if ours.is_empty() {
-        println!("  note: Obelisk Chamber's own hook places are not checked: the mods name {}; pass --main <build ID of the game's main>",
-                 if main_build.is_some() { "a game version this tool has no list for" } else { "no game version, or more than one" });
+    let kind = fateloom::host::kind();
+    let file = our_file.or_else(|| game.as_deref().and_then(|g| find_game_sites(kind, g, main_build.as_deref())));
+    match &file {
+        Some(f) => match read_game_sites(f, main_build.as_deref(), &s) {
+            Ok(o) => ours = o,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => println!("  note: the game program's own hook places are not checked: {}",
+                         if game.is_some() { "no hook list found in that folder for this game version; pass --our-sites <file>" }
+                         else { "pass --game <folder of the game's exe> or --our-sites <its hook list>" }),
+    }
+    if file.is_some() && ours.is_empty() {
+        println!("  note: the hook list has no sites for this game version");
     }
     let r = report(&s, main_build.as_deref(), &funcs, &ours);
     println!("mods with code: {}", r.code_mods.len());
@@ -447,22 +449,22 @@ fn code_cmd(args: &[String]) -> ExitCode {
             };
             println!("    table edits: {what}");
             if m.hooks.is_empty() {
-                println!("    hooks: none of its own and no hooks.txt; a DLL may still hook Obelisk Chamber's places, which then only shows while the game runs");
+                println!("    hooks: none of its own and no hooks.txt; a DLL may still hook the game program's places, which then only shows while the game runs");
             }
         }
         for h in &m.hooks {
             let f = h.function.map(|f| format!(" in f_{f:x}")).unwrap_or_default();
             let place = match h.place.as_str() {
-                "built-in" => " (a place Obelisk Chamber provides)",
+                "built-in" => " (a place the game program provides)",
                 "another mod's" => " (a place another mod adds)",
                 "unknown" => " (no hook place is known at this address: the hook would not run)",
-                "not checked" => " (not one of the mod's own places; not checked against Obelisk Chamber's, see the note above)",
+                "not checked" => " (not one of the mod's own places; not checked against the game program's, see the note above)",
                 _ => "",
             };
             println!("    {} 0x{:x}{f}{place}: {}", h.kind, h.addr, if h.kind == "hook" { "kind not known" } else { kind_words(&h.kind) });
             println!("      what it does: {}", if h.note.is_empty() { "the mod does not say (no hooks.txt line, no comment in its .sites file)" } else { &h.note });
             if let Some((a, what)) = &h.ours_in_function {
-                println!("      Obelisk Chamber hooks {} too (0x{a:x}): {}", if *a == h.addr { "this instruction" } else { "this function" }, if what.is_empty() { "no comment" } else { what });
+                println!("      the game program hooks {} too (0x{a:x}): {}", if *a == h.addr { "this instruction" } else { "this function" }, if what.is_empty() { "no comment" } else { what });
             }
         }
     }

@@ -8,5 +8,6 @@ First release as its own project (it started inside ObeliskChamber's repo as `to
 - Command line (`fateloom-cli`): `merge-folder`, `code`, `refresh`, plus table tools (`info`, `rows`, `diffrows`, `compare`).
 - Where you play: ObeliskChamber, fefw-recomp, EmblemWeave, or an Eden Switch 2 fork, each with its own mod rules.
 - Row-by-row three-way merge of data tables, with placement after other mods' row groups.
-- Code report: byte clashes, shared hook places, patches over hooks; optional `hooks.txt` descriptions.
+- Code report: byte clashes, shared hook places, patches over hooks, hooks on the PC port's own places (its hook list is read
+  from your install or a file you point to: ObeliskChamber, fefw-recomp, EmblemWeave); optional `hooks.txt` descriptions.
 - ObeliskChamber: DLL mods' table edits captured and merged; the merged mod is checked at every game start.
