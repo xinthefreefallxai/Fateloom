@@ -699,30 +699,42 @@ pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: 
     Ok(Refresh::Remade { why, captured, capture_failed, report })
 }
 
-/// Runs `exe --capture-edits capture_dir` in `run_dir`, emptying the folder first when it is ours (marker, list, or empty).
-/// Whether this ObeliskChamber.exe knows `--capture-edits`: the option's name is a string in the exe once ObeliskChamber
-/// supports it (fefw_main.cpp reads it with arg("--capture-edits")). An exe without it would start the game normally instead.
+/// Whether this ObeliskChamber install knows `--capture-edits`. ObeliskChamber reads the option in fefw_main.cpp, which a
+/// release builds into fefw_rt.dll beside the exe (game-build/fefw/CMakeLists.txt, FEFW_RT_DLL) and a dev build links into
+/// the exe itself, so the option's name is looked for in fefw_rt.dll when there is one, else in the exe. Without it the
+/// game would start normally instead of capturing.
 pub fn exe_can_capture(exe: &Path) -> bool {
-    use std::io::Read;
-    const NEEDLE: &[u8] = b"--capture-edits";
-    let Ok(mut f) = fs::File::open(exe) else { return false };
+    let dll = exe.with_file_name("fefw_rt.dll");
+    file_has(if dll.is_file() { &dll } else { exe }, b"--capture-edits")
+}
+
+fn file_has(path: &Path, needle: &[u8]) -> bool {
+    use std::io::{ErrorKind, Read};
+    let Ok(mut f) = fs::File::open(path) else { return false };
     let mut buf = vec![0u8; 1 << 20];
     let mut keep = 0usize;
     loop {
         let n = match f.read(&mut buf[keep..]) {
-            Ok(0) | Err(_) => return false,
+            Ok(0) => return false,
             Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
         };
         let end = keep + n;
-        if buf[..end].windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+        if buf[..end].windows(needle.len()).any(|w| w == needle) {
             return true;
         }
-        keep = (NEEDLE.len() - 1).min(end);
+        keep = (needle.len() - 1).min(end);
         buf.copy_within(end - keep..end, 0);
     }
 }
 
+/// Runs `exe --capture-edits capture_dir` in `run_dir`, emptying the folder first when it is ours (marker, list, or empty).
 pub fn capture(exe: &Path, run_dir: &Path, capture_dir: &Path) -> Result<(), String> {
+    // checked first, so an earlier capture is kept
+    if !exe_can_capture(exe) {
+        return Err("this ObeliskChamber can't record code mods' table edits yet (a newer version can)".into());
+    }
     if capture_dir.exists() {
         let ours = capture_dir.join(CAPTURE_MARKER).is_file()
             || capture_dir.join(DLL_EDITS).is_file()
@@ -735,9 +747,6 @@ pub fn capture(exe: &Path, run_dir: &Path, capture_dir: &Path) -> Result<(), Str
     fs::create_dir_all(capture_dir).map_err(|e| format!("{}: {e}", capture_dir.display()))?;
     fs::write(capture_dir.join(CAPTURE_MARKER), "Code mods' file edits captured by ObeliskChamber --capture-edits for Fateloom; emptied before each capture.\n")
         .map_err(|e| format!("{}: {e}", capture_dir.display()))?;
-    if !exe_can_capture(exe) {
-        return Err(format!("{} can't record code mods' table edits yet (it needs a newer ObeliskChamber); merging data mods only", exe.display()));
-    }
     let mut child = std::process::Command::new(exe)
         .arg("--capture-edits")
         .arg(capture_dir)
@@ -824,8 +833,20 @@ mod tests {
         assert!(exe_can_capture(&dir.join("new.exe")));
         assert!(!exe_can_capture(&dir.join("old.exe")));
         assert!(!exe_can_capture(&dir.join("missing.exe")));
-        // an old exe is never started
-        assert!(capture(&dir.join("old.exe"), &dir, &dir.join("cap")).unwrap_err().contains("newer ObeliskChamber"));
+        // an old exe is never started, and an earlier capture is kept
+        fs::create_dir_all(dir.join("cap")).unwrap();
+        fs::write(dir.join("cap").join(DLL_EDITS), "x").unwrap();
+        assert!(capture(&dir.join("old.exe"), &dir, &dir.join("cap")).unwrap_err().contains("newer version"));
+        assert!(dir.join("cap").join(DLL_EDITS).is_file());
+        // a release install: the option is in fefw_rt.dll beside the exe, and that file decides
+        let rel = dir.join("release");
+        fs::create_dir_all(&rel).unwrap();
+        fs::write(rel.join("ObeliskChamber.exe"), b"no option here").unwrap();
+        fs::write(rel.join("fefw_rt.dll"), &bytes).unwrap();
+        assert!(exe_can_capture(&rel.join("ObeliskChamber.exe")));
+        fs::write(rel.join("fefw_rt.dll"), b"old runtime").unwrap();
+        fs::write(rel.join("ObeliskChamber.exe"), &bytes).unwrap();
+        assert!(!exe_can_capture(&rel.join("ObeliskChamber.exe")));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -923,10 +944,12 @@ mod tests {
         // a capture folder inside the mods folder is refused before anything is emptied
         put(mods.join("M1/mod.ini"), b"romfs = on\n".to_vec());
         put(mods.join("Code/mod.ini"), b"exefs = on\n".to_vec());
-        let fake_exe = dir.join("no-such.exe");
+        // an "exe" that knows the option but can't be started (not a program), so the capture gets as far as starting it
+        let fake_exe = dir.join("fake.exe");
+        put(fake_exe.clone(), b"--capture-edits".to_vec());
         assert!(refresh(&Dump::one(&dump), &mods, "00-Merged", true, Some((&fake_exe, &dir)), &mods.join("M1")).is_err());
         assert!(mods.join("M1/romfs/GameData/T.bin").is_file());
-        // a capture that fails (no exe here) still makes the merge again, from the data mods alone
+        // a capture that fails (the exe can't start) still makes the merge again, from the data mods alone
         let Refresh::Remade { captured, capture_failed, .. } = refresh(&Dump::one(&dump), &mods, "00-Merged", true, Some((&fake_exe, &dir)), &dir.join("cap")).unwrap() else { panic!() };
         assert!(!captured && capture_failed.is_some());
         assert!(dir.join("cap").join(CAPTURE_MARKER).is_file());
