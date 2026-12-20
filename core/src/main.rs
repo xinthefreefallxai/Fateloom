@@ -397,7 +397,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
     let kind = fateloom::host::kind();
     let file = our_file.or_else(|| game.as_deref().and_then(|g| find_game_sites(kind, g, main_build.as_deref())));
     match &file {
-        Some(f) => match read_game_sites(f, main_build.as_deref(), &s) {
+        Some(f) => match read_game_sites(f, main_build.as_deref()) {
             Ok(o) => ours = o,
             Err(e) => {
                 eprintln!("{e}");
@@ -405,8 +405,9 @@ fn code_cmd(args: &[String]) -> ExitCode {
             }
         },
         None => println!("  note: the game program's own hook places are not checked: {}",
-                         if game.is_some() { "no hook list found in that folder for this game version; pass --our-sites <file>" }
-                         else { "pass --game <folder of the game's exe> or --our-sites <its hook list>" }),
+                         if game.is_none() { "pass --game <folder of the game's exe> or --our-sites <its hook list>" }
+                         else if main_build.is_none() && kind == fateloom::host::Kind::ObeliskChamber { "the mods name no game version, or more than one; pass --main <build ID of the game's main>" }
+                         else { "no hook list found in that folder; pass --our-sites <file>" }),
     }
     if file.is_some() && ours.is_empty() {
         println!("  note: the hook list has no sites for this game version");

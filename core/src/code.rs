@@ -125,47 +125,58 @@ pub fn parse_hooks_txt(text: &str) -> (String, Vec<(Option<String>, u64, String)
     (about, recs)
 }
 
-/// Where each PC port keeps the hook list it was built with, relative to its game folder (the folder of its exe), first match
-/// wins:
-/// - ObeliskChamber: `tools/build/recomp/games/fefw/builds/<build>/main.sites` in a release (ObeliskChamber
-///   game-build/scripts/make-release.ps1 mirrors recomp/games/fefw/builds there), the same without `tools/build/` in a checkout.
-/// - fefw-recomp: `tools/build/recomp/games/fefw/main.sites` in a release (fefw-recomp game-build/scripts/make-release.ps1),
-///   `recomp/games/fefw/main.sites` in a checkout, else `fefw.sites` beside fefw.exe (written by Set up, fefw_build.py).
-/// - EmblemWeave: `fefw.sites` beside fefw.exe (apps/emblemweave/src/engine.rs carries it there), else its engine copy
-///   `engine/fefw-recomp/recomp/games/fefw/main.sites` in a checkout.
+/// Whether two build IDs name the same build: one may be a prefix of the other (a mod may give only the first 16 or more hex
+/// digits, as EmblemWeave's sites.rs and Atmosphere accept).
+pub fn same_build(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim().trim_end_matches('0').to_ascii_lowercase(), b.trim().trim_end_matches('0').to_ascii_lowercase());
+    let n = a.len().min(b.len());
+    n >= 8 && a[..n] == b[..n]
+}
+
+/// Where each PC port keeps the hook list it was built with, in the folder of its exe (first match wins):
+/// - ObeliskChamber: `ObeliskChamber.sites` beside the exe (Set up writes it with an @nsobid line: ObeliskChamber
+///   game-build/release/fefw_build.py write_lifted_sites), else `tools/build/recomp/games/fefw/builds/<build>/main.sites` of the
+///   release package (game-build/scripts/make-release.ps1).
+/// - fefw-recomp: `fefw.sites` beside fefw.exe (fefw-recomp fefw_build.py write_lifted_sites), else the release package's
+///   `tools/build/recomp/games/fefw/main.sites` (game-build/scripts/make-release.ps1).
+/// - EmblemWeave: `fefw.sites` beside fefw.exe (apps/emblemweave/src/engine.rs copies it there with the exe).
 pub fn find_game_sites(kind: Kind, game_dir: &Path, build: Option<&str>) -> Option<PathBuf> {
-    let tries: Vec<PathBuf> = match kind {
+    let mut tries: Vec<PathBuf> = Vec::new();
+    match kind {
         Kind::ObeliskChamber => {
-            let want = build.and_then(norm_build)?;
-            ["tools/build/recomp/games/fefw/builds", "recomp/games/fefw/builds"]
-                .iter()
-                .filter_map(|sub| fs::read_dir(game_dir.join(sub)).ok())
-                .flat_map(|rd| rd.flatten())
-                .filter(|e| norm_build(&e.file_name().to_string_lossy()).as_deref() == Some(want.as_str()))
-                .map(|e| e.path().join("main.sites"))
-                .collect()
+            tries.push(game_dir.join("ObeliskChamber.sites"));
+            if let Some(want) = build {
+                if let Ok(rd) = fs::read_dir(game_dir.join("tools/build/recomp/games/fefw/builds")) {
+                    tries.extend(rd.flatten().filter(|e| same_build(&e.file_name().to_string_lossy(), want)).map(|e| e.path().join("main.sites")));
+                }
+            }
         }
-        Kind::FefwRecomp => ["tools/build/recomp/games/fefw/main.sites", "recomp/games/fefw/main.sites", "fefw.sites"].iter().map(|f| game_dir.join(f)).collect(),
-        Kind::EmblemWeave => ["fefw.sites", "engine/fefw-recomp/recomp/games/fefw/main.sites"].iter().map(|f| game_dir.join(f)).collect(),
-        Kind::YuzuFamily | Kind::Ryujinx => Vec::new(),
-    };
+        Kind::FefwRecomp => tries.extend([game_dir.join("fefw.sites"), game_dir.join("tools/build/recomp/games/fefw/main.sites")]),
+        Kind::EmblemWeave => tries.push(game_dir.join("fefw.sites")),
+        Kind::YuzuFamily | Kind::Ryujinx => {}
+    }
     tries.into_iter().find(|p| p.is_file())
 }
 
-/// The game program's own hook sites (address, kind, what it is for) from its hook list `file`. A list naming another build
-/// of main (@nsobid) gives none. `fefw.sites` also holds the sites the installed mods add (fefw-recomp fefw_build.py writes
-/// main.sites plus theirs), so a site one of the scanned mods lists is left out: it is that mod's, not the program's.
-pub fn read_game_sites(file: &Path, build: Option<&str>, mods: &Scan) -> Result<Vec<(u64, String, String)>, String> {
-    let text = fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let (named, recs) = parse_sites(&String::from_utf8_lossy(&text));
-    if let (Some(n), Some(want)) = (named, build.and_then(norm_build)) {
-        if n != want {
+/// The game program's own hook sites (address, kind, what it is for) from its hook list `file`. The list's build is its
+/// @nsobid line, else a build ID in its first comment lines (fefw-recomp's main.sites names it only there), else the name of
+/// the folder it is in (ObeliskChamber's builds/<build>/main.sites); a list for another build of main gives none. The list
+/// beside the exe also holds the sites the installed mods add, after a `# ---- added by mods` line (fefw_build.py
+/// write_sites in both ports): reading stops there, so those count as the mods', not the program's.
+pub fn read_game_sites(file: &Path, build: Option<&str>) -> Result<Vec<(u64, String, String)>, String> {
+    let raw = fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let raw = String::from_utf8_lossy(&raw);
+    let text: String = raw.lines().take_while(|l| !l.trim_start().starts_with("# ---- added by mods")).map(|l| format!("{l}\n")).collect();
+    let (named, recs) = parse_sites(&text);
+    let named = named.or_else(|| {
+        text.lines().take(3).filter(|l| l.trim_start().starts_with('#')).flat_map(|l| l.split(|c: char| !c.is_ascii_hexdigit())).find(|w| w.len() >= 32).map(str::to_string)
+    }).or_else(|| file.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).filter(|n| norm_build(n).is_some()));
+    if let (Some(n), Some(want)) = (named, build) {
+        if !same_build(&n, want) {
             return Ok(Vec::new());
         }
     }
-    let with_mods = file.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("fefw.sites"));
-    let theirs: BTreeSet<u64> = if with_mods { mods.sites.iter().map(|s| s.addr).collect() } else { BTreeSet::new() };
-    Ok(recs.into_iter().filter(|r| !theirs.contains(&r.2)).map(|(_, kind, a, note)| (a, kind, built_in_name(&note))).collect())
+    Ok(recs.into_iter().map(|(_, kind, a, note)| (a, kind, built_in_name(&note))).collect())
 }
 
 /// What a built-in site is for, in a few words for players: our lists' comments start each site's block with a short name
@@ -982,23 +993,38 @@ mod tests {
         let bdir = game.join("tools/build/recomp/games/fefw/builds").join(BID);
         fs::create_dir_all(&bdir).unwrap();
         fs::write(bdir.join("main.sites"), "# Built-in hooks for this build. Pace (runtime pace.cpp): notes\nentryhook 0x7100000100\n\n# Tick (runtime tick.cpp)\nentryhook 0x7100000200\ninline 0x7100000204\n").unwrap();
-        let f = find_game_sites(Kind::ObeliskChamber, &game, Some(&BID.to_lowercase())).unwrap();
-        let ours = read_game_sites(&f, Some(BID), &s).unwrap();
+        // a mod may name only the start of the build ID
+        let f = find_game_sites(Kind::ObeliskChamber, &game, Some(&BID[..16].to_lowercase())).unwrap();
+        let ours = read_game_sites(&f, Some(BID)).unwrap();
         assert_eq!(ours.iter().map(|(a, k, n)| (*a, k.as_str(), n.as_str())).collect::<Vec<_>>(),
                    vec![(0x7100000100, "entryhook", "Pace"), (0x7100000200, "entryhook", "Tick"), (0x7100000204, "inline", "Tick")]);
+        // the folder names the build: another build's mods get nothing from it
+        assert!(read_game_sites(&f, Some("BDE67CF40E0FE77113188F3AA9D01DD545C6B536")).unwrap().is_empty());
         assert!(find_game_sites(Kind::ObeliskChamber, &game, Some("00112233445566778899")).is_none());
         assert!(find_game_sites(Kind::ObeliskChamber, &game, None).is_none());
         assert!(find_game_sites(Kind::FefwRecomp, &dir.join("no such game"), Some(BID)).is_none());
-        // fefw.sites beside fefw.exe: a mod's own site (0x7100003010, from s1 above) is left out; another build's list gives none
+        // the list beside the exe: the program's sites and, after the marker, the mods'; it wins over the package's list
+        fs::write(game.join("ObeliskChamber.sites"), format!("# written by Set up\n@nsobid {BID}\n# Pace (runtime pace.cpp)\nentryhook 0x7100000100\nmidhook 0x7100003010\n\n# ---- added by mods (exefs/*.sites)\nmidhook 0x7100003020   # C mod/exefs/c.sites:2\n")).unwrap();
+        let f = find_game_sites(Kind::ObeliskChamber, &game, Some(BID)).unwrap();
+        assert!(f.ends_with("ObeliskChamber.sites"));
+        assert_eq!(read_game_sites(&f, Some(BID)).unwrap().iter().map(|r| r.0).collect::<Vec<_>>(), vec![0x7100000100, 0x7100003010]);
         let fefw = dir.join("fefw");
-        fs::create_dir_all(&fefw).unwrap();
-        fs::write(fefw.join("fefw.sites"), format!("@nsobid {BID}\n# Pace (runtime pace.cpp)\nentryhook 0x7100000100\nmidhook 0x7100003010\n")).unwrap();
+        fs::create_dir_all(fefw.join("tools/build/recomp/games/fefw")).unwrap();
+        fs::copy(game.join("ObeliskChamber.sites"), fefw.join("fefw.sites")).unwrap();
         for k in [Kind::FefwRecomp, Kind::EmblemWeave] {
-            let f = find_game_sites(k, &fefw, Some(BID)).unwrap();
-            assert_eq!(read_game_sites(&f, Some(BID), &s).unwrap().iter().map(|r| r.0).collect::<Vec<_>>(), vec![0x7100000100]);
+            assert!(find_game_sites(k, &fefw, Some(BID)).unwrap().ends_with("fefw.sites"));
         }
-        assert!(read_game_sites(&fefw.join("fefw.sites"), Some("00112233445566778899"), &s).unwrap().is_empty());
-        assert!(read_game_sites(&fefw.join("missing.sites"), Some(BID), &s).is_err());
+        assert!(read_game_sites(&fefw.join("fefw.sites"), Some("00112233445566778899")).unwrap().is_empty());
+        // fefw-recomp's package list names its build only in its heading comment
+        let pkg = fefw.join("tools/build/recomp/games/fefw/main.sites");
+        fs::write(&pkg, format!("# hook sites of main (build {BID})\ninline 0x7100000300\n")).unwrap();
+        fs::remove_file(fefw.join("fefw.sites")).unwrap();
+        assert_eq!(find_game_sites(Kind::FefwRecomp, &fefw, Some(BID)).unwrap(), pkg);
+        assert_eq!(read_game_sites(&pkg, Some(BID)).unwrap().len(), 1);
+        assert!(read_game_sites(&pkg, Some("BDE67CF40E0FE77113188F3AA9D01DD545C6B536")).unwrap().is_empty());
+        assert!(find_game_sites(Kind::EmblemWeave, &fefw, Some(BID)).is_none());
+        assert!(read_game_sites(&fefw.join("missing.sites"), Some(BID)).is_err());
+        assert!(same_build("db93b0125f485060", BID) && !same_build("db93b0125f485061", BID));
         let (about, recs) = parse_hooks_txt("\u{feff}# note\nabout = Fixes #12 = done\nadd = not an address\n@nsobid-DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\n0X7100000010 = swaps slot #2\n7100000014 = no prefix\n");
         assert_eq!(about, "Fixes #12 = done");
         assert_eq!(recs, vec![(norm_build(BID), 0x7100000010, "swaps slot #2".to_string())]);
