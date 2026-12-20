@@ -1,0 +1,72 @@
+# Fateloom user guide
+
+1. Open `Fateloom.exe`.
+2. Under **Where do you play?**, pick **Emulator**, or open **Recomp** and pick your PC port.
+3. Set your mods folder.
+   - Eden family: right-click the game, then **Open Mod Data Location**. **Find my mods folder** looks in the usual places.
+   - ObeliskChamber: use **Fill from ObeliskChamber.ini**.
+   - fefw-recomp and EmblemWeave: use **Fill from fefw.ini**.
+4. Set the game's RomFS folder from your own copy of the game. In the Eden family, right-click the game, then **Dump RomFS**.
+5. Press **Read mods** and look through the pages:
+   - **Data tables** lists every table two mods change. Where two mods change the same row, pick which one wins, or **Keep both**.
+     Keep both adds the second mod's row as a new line below the first mod's group of rows.
+   - **Code and hooks** lists where code patches and hooks clash.
+6. Press **Weave**. Fateloom names the merged mod so that it wins those files over the single mods:
+
+| Where you play | Which mod wins a file | Merged mod | Switching a mod off |
+|---|---|---|---|
+| Eden family | The first by name | `00-Merged` | The game's Properties, under Add-Ons |
+| fefw-recomp, EmblemWeave | The last by name (ignoring case) | `zz-Merged` | Start its folder name with `-` or `_` |
+| ObeliskChamber | The first by name, or the last with `[fs] mod_priority = last` | `00-Merged` or `zz-Merged` | `mod.ini` |
+
+Fateloom warns you when a mod's name would sort past the merged mod, since that mod would then win over it.
+
+What merges and what doesn't:
+- Tables (`GameData/*.bin`) are compared row by row against the game's own copy. Every row that only one mod changes or adds
+  is kept.
+- Other files (models, textures, sound) can't be merged. Fateloom says which mod's copy is used.
+
+After you add, remove or switch mods, open Fateloom and weave again. The Overview says when the merged mod is out of date.
+ObeliskChamber also checks at every start and leaves out a merged mod that no longer fits.
+
+## Command line
+
+`fateloom-cli` does the same from a terminal. Add `--plays-on yuzu` (Eden family), `--plays-on fefw-recomp` or
+`--plays-on emblemweave` when you don't play on ObeliskChamber. The flag sets that program's rules only: the command line
+doesn't read the emulator's list of switched-off mods.
+
+```
+fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
+fateloom-cli code <mods folder>                                    code patches and hooks, and where they clash
+fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
+```
+
+## ObeliskChamber only
+
+- **Code mods (DLLs) that edit tables are merged too.** Set ObeliskChamber.exe in the app, or pass `refresh ... --exe <ObeliskChamber.exe>`,
+  and the game starts once without a window to record each DLL's edits. A DLL that edits no table has no part in the merge.
+- **`[fs] mod_priority = last`:** the merged mod is named `zz-Merged`. On the command line, add `--last-wins`.
+- **The start-up check:** when a mod the merge was made from is gone or switched off, has another copy of a merged file, a mod
+  with files was added, or a DLL whose edits it holds is not loaded or was updated, the game leaves the merged mod out for
+  that start and says so on screen. A changed settings file of a code mod is only seen when you weave again.
+
+
+## How a merge stays correct
+
+- The merged folder records what it was made from (`merge_inputs.txt`), the picks (`picks.tsv`, each tied to the mod it was
+  made against) and the DLL edits it holds (`dll_edits.tsv`).
+- Weaving again (or `refresh`) makes it again when a mod is added, removed or switched, a merged file changes, or a code mod's DLL or settings
+  change.
+- ObeliskChamber checks the record at every start (mods, the merged files' copies, the DLLs) and does not use a merged mod that
+  no longer fits.
+
+## Troubleshooting
+
+- **"Choose the game's own folder inside the emulator's mods folder"**: pick the folder named by the game's 16-character title
+  id (inside `load`), not `load` itself.
+- **A mod sorts ahead of (or after) the merged mod**: rename it as the warning says. Otherwise its own copy of a merged file wins
+  and the merge does nothing for that file.
+- **The window doesn't open**: Fateloom draws with OpenGL. On a PC or virtual machine without a graphics driver, use
+  `fateloom-cli` instead.
+- **Something looks wrong in game**: press **Remove merged mod** on the Overview. Fateloom deletes only the folder it made
+  (it carries `merged_by_obelisk_modmerge.txt`); your own mods are never touched.

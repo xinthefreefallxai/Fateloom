@@ -1,0 +1,16 @@
+[package]
+name = "fateloom"
+description = "Merges Fire Emblem: Fortune's Weave mods that change the same game files, against the player's own game files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "fateloom-cli"
+path = "src/main.rs"
+
+[dependencies]
