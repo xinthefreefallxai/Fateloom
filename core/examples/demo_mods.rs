@@ -60,6 +60,7 @@ fn main() {
     put(&root.join("romfs/UI/Title.png"), b"title");
     let m = root.join("mods");
     put(&m.join("Bigger Shops/romfs/GameData/Shop.bin"), &row_table(&[v[0], (7, "IID_HeroSword", 20), v[1], v[2], v[3], v[4], v[5]]).write());
+    put(&m.join("Bigger Shops/romfs/GameData/Item.bin"), &row_table(&[v[0], (2, "IID_SteelSword", 9), v[2], v[3], v[4], v[5], (7, "IID_HeroSword", 30)]).write());
     put(&m.join("Rebalanced Weapons/romfs/GameData/Item.bin"), &row_table(&[v[0], (2, "IID_SteelSword", 10), v[2], v[3], v[4], v[5]]).write());
     put(&m.join("Rebalanced Weapons/romfs/GameData/Shop.bin"), &row_table(&[v[0], v[1], v[2], (4, "IID_SilverLance", 14), v[4], v[5]]).write());
     put(&m.join("Hard Mode/romfs/GameData/Item.bin"), &row_table(&[v[0], (2, "IID_SteelSword", 6), v[2], v[3], v[4], (6, "IID_KillerBow", 11)]).write());
