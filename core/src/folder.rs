@@ -278,7 +278,9 @@ pub fn changed_since_merge(dump_romfs: &Dump, mods_root: &Path, out_name: &str) 
     let now_set: std::collections::BTreeSet<&str> = now.iter().map(String::as_str).collect();
     let old_set: std::collections::BTreeSet<&str> = old.iter().copied().collect();
     let say = |l: &str, gone: bool| -> String {
-        let c: Vec<&str> = l.split('\t').collect();
+        // a line cut short (a hand edit, a write that stopped) still reads: the missing name is empty
+        let mut c: Vec<&str> = l.split('\t').collect();
+        c.resize(c.len().max(2), "");
         match (c[0], gone) {
             ("mod", true) => format!("{} was switched or removed", c[1]),
             ("mod", false) => format!("{} was added or switched ({}, {})", c[1], c.get(2).unwrap_or(&""), c.get(3).unwrap_or(&"")),

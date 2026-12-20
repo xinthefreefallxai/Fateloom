@@ -94,7 +94,17 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.rx else { return };
-        let Ok(done) = rx.try_recv() else { return };
+        let done = match rx.try_recv() {
+            Ok(d) => d,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            // the worker stopped without an answer (it crashed): say so, and let the player go on
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.rx = None;
+                self.busy = None;
+                self.status = Some((false, "Something went wrong while working on your mods, and nothing was changed by this step. Please report it with the names of your mods.".into()));
+                return;
+            }
+        };
         self.rx = None;
         self.busy = None;
         match done {
