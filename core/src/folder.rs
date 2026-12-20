@@ -700,6 +700,28 @@ pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: 
 }
 
 /// Runs `exe --capture-edits capture_dir` in `run_dir`, emptying the folder first when it is ours (marker, list, or empty).
+/// Whether this ObeliskChamber.exe knows `--capture-edits`: the option's name is a string in the exe once ObeliskChamber
+/// supports it (fefw_main.cpp reads it with arg("--capture-edits")). An exe without it would start the game normally instead.
+pub fn exe_can_capture(exe: &Path) -> bool {
+    use std::io::Read;
+    const NEEDLE: &[u8] = b"--capture-edits";
+    let Ok(mut f) = fs::File::open(exe) else { return false };
+    let mut buf = vec![0u8; 1 << 20];
+    let mut keep = 0usize;
+    loop {
+        let n = match f.read(&mut buf[keep..]) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => n,
+        };
+        let end = keep + n;
+        if buf[..end].windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+            return true;
+        }
+        keep = (NEEDLE.len() - 1).min(end);
+        buf.copy_within(end - keep..end, 0);
+    }
+}
+
 pub fn capture(exe: &Path, run_dir: &Path, capture_dir: &Path) -> Result<(), String> {
     if capture_dir.exists() {
         let ours = capture_dir.join(CAPTURE_MARKER).is_file()
@@ -713,6 +735,9 @@ pub fn capture(exe: &Path, run_dir: &Path, capture_dir: &Path) -> Result<(), Str
     fs::create_dir_all(capture_dir).map_err(|e| format!("{}: {e}", capture_dir.display()))?;
     fs::write(capture_dir.join(CAPTURE_MARKER), "Code mods' file edits captured by ObeliskChamber --capture-edits for Fateloom; emptied before each capture.\n")
         .map_err(|e| format!("{}: {e}", capture_dir.display()))?;
+    if !exe_can_capture(exe) {
+        return Err(format!("{} can't record code mods' table edits yet (it needs a newer ObeliskChamber); merging data mods only", exe.display()));
+    }
     let mut child = std::process::Command::new(exe)
         .arg("--capture-edits")
         .arg(capture_dir)
@@ -782,6 +807,25 @@ mod tests {
         merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, _, _| None).unwrap();
         fs::create_dir_all(mods.join("Mine/romfs")).unwrap();
         assert!(merge_folder(&Dump::one(&dump), &mods, "Mine", true, true, None, &|_, _, _, _| None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capture_needs_an_exe_that_knows_the_option() {
+        let dir = std::env::temp_dir().join(format!("fateloom_capopt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // the option's name split across the 1 MiB read boundary is still found
+        let mut bytes = vec![0u8; (1 << 20) - 5];
+        bytes.extend_from_slice(b"--capture-edits");
+        bytes.extend_from_slice(&[0u8; 100]);
+        fs::write(dir.join("new.exe"), &bytes).unwrap();
+        fs::write(dir.join("old.exe"), vec![7u8; (1 << 20) + 300]).unwrap();
+        assert!(exe_can_capture(&dir.join("new.exe")));
+        assert!(!exe_can_capture(&dir.join("old.exe")));
+        assert!(!exe_can_capture(&dir.join("missing.exe")));
+        // an old exe is never started
+        assert!(capture(&dir.join("old.exe"), &dir, &dir.join("cap")).unwrap_err().contains("newer ObeliskChamber"));
         let _ = fs::remove_dir_all(&dir);
     }
 

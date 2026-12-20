@@ -32,7 +32,7 @@ Full steps, including where each program keeps its mods: [user guide](docs/USER_
 | Same row changed by two mods | You pick: one mod wins, or keep both (the second mod's row is added after the first mod's group of rows). |
 | Models, textures, sound | Can't be merged. Fateloom says which mod's copy is used. |
 | Code patches and hooks | Reported when two mods write the same bytes or hook the same place. |
-| DLL mods' table edits (ObeliskChamber) | Recorded by starting the game once without a window, then merged like data mods. |
+| DLL mods' table edits (ObeliskChamber) | Recorded by starting the game once without a window, then merged like data mods. Needs an ObeliskChamber version that can record them (coming soon; Fateloom tells you when yours can't yet). |
 
 ## For mod makers
 

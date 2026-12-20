@@ -10,4 +10,5 @@ First release as its own project (it started inside ObeliskChamber's repo as `to
 - Row-by-row three-way merge of data tables, with placement after other mods' row groups.
 - Code report: byte clashes, shared hook places, patches over hooks, hooks on the PC port's own places (its hook list is read
   from your install or a file you point to: ObeliskChamber, fefw-recomp, EmblemWeave); optional `hooks.txt` descriptions.
-- ObeliskChamber: DLL mods' table edits captured and merged; the merged mod is checked at every game start.
+- ObeliskChamber: DLL mods' table edits captured and merged, once ObeliskChamber can record them (an older ObeliskChamber.exe
+  is never started for it); the start-up check of the merged mod comes with that ObeliskChamber version.

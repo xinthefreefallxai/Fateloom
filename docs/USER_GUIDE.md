@@ -27,7 +27,7 @@ What merges and what doesn't:
 - Other files (models, textures, sound) can't be merged. Fateloom says which mod's copy is used.
 
 After you add, remove or switch mods, open Fateloom and weave again. The Overview says when the merged mod is out of date.
-ObeliskChamber also checks at every start and leaves out a merged mod that no longer fits.
+A future ObeliskChamber version will also check at every start and leave out a merged mod that no longer fits.
 
 ## Command line
 
@@ -45,8 +45,10 @@ fateloom-cli refresh <game romfs> <mods folder>                    merge again i
 
 - **Code mods (DLLs) that edit tables are merged too.** Set ObeliskChamber.exe in the app, or pass `refresh ... --exe <ObeliskChamber.exe>`,
   and the game starts once without a window to record each DLL's edits. A DLL that edits no table has no part in the merge.
+  This needs an ObeliskChamber version that can record them; with an older one, Fateloom merges the data mods only and says
+  so, and the DLLs keep making their edits while the game runs.
 - **`[fs] mod_priority = last`:** the merged mod is named `zz-Merged`. On the command line, add `--last-wins`.
-- **The start-up check:** when a mod the merge was made from is gone or switched off, has another copy of a merged file, a mod
+- **The start-up check (future ObeliskChamber version):** when a mod the merge was made from is gone or switched off, has another copy of a merged file, a mod
   with files was added, or a DLL whose edits it holds is not loaded or was updated, the game leaves the merged mod out for
   that start and says so on screen. A changed settings file of a code mod is only seen when you weave again.
 
@@ -57,7 +59,7 @@ fateloom-cli refresh <game romfs> <mods folder>                    merge again i
   made against) and the DLL edits it holds (`dll_edits.tsv`).
 - Weaving again (or `refresh`) makes it again when a mod is added, removed or switched, a merged file changes, or a code mod's DLL or settings
   change.
-- ObeliskChamber checks the record at every start (mods, the merged files' copies, the DLLs) and does not use a merged mod that
+- A future ObeliskChamber version checks the record at every start (mods, the merged files' copies, the DLLs) and does not use a merged mod that
   no longer fits.
 
 ## Troubleshooting
