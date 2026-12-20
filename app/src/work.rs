@@ -338,6 +338,8 @@ pub struct ScanResult {
     pub saved_picks: Vec<SavedPick>,
     /// Code mods' edits from an earlier capture (used in the preview when present).
     pub capture_used: bool,
+    /// A code mod wants its table edits woven in (ObeliskChamber with the exe set records them when weaving).
+    pub code_wants_tables: bool,
     /// What was read of the emulator's own mod switches.
     pub host_note: String,
     /// Mods whose names sort ahead of the merged mod: their copies of a merged file would beat it.
@@ -388,13 +390,20 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
     let beats = if s.last_wins() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
     let ahead: Vec<String> = mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order_by(!s.last_wins(), if host::fefw_family() { &m.name } else { m.name.rsplit('/').next().unwrap_or(&m.name) }, out) == beats).map(|m| m.name.clone()).collect();
     let merged = root.join(out).join(MARKER).is_file().then(|| folder::changed_since_merge(&s.dump(), &root, out, !s.last_wins()));
-    Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), sites_note, merged, saved_picks: saved, capture_used: cap.is_some(), host_note, ahead })
+    Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), sites_note, merged, saved_picks: saved, capture_used: cap.is_some(), code_wants_tables: s.kind() == Kind::ObeliskChamber && code_wants_tables(&root, out), host_note, ahead })
 }
 
 pub struct MergeResult {
     pub report: FolderReport,
     pub captured: bool,
     pub capture_error: Option<String>,
+}
+
+/// True when a switched-on code mod with a DLL wants its table edits woven in (they are only known after a capture).
+pub fn code_wants_tables(root: &Path, out: &str) -> bool {
+    code::find_mods(root).iter().any(|(n, d)| {
+        n != out && folder::part_on(d, "exefs") && folder::merge_tables_on(d) && fs::read_dir(d.join("exefs")).map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))).unwrap_or(false)
+    })
 }
 
 /// Captures code mods' table edits first when the game's exe is set and a code mod wants its tables merged, then writes the
@@ -406,9 +415,7 @@ pub fn merge(s: &Settings, picks: &Picks) -> Result<MergeResult, String> {
     let out = s.out_name();
     folder::adopt_other_name(&root, out)?;
     let saved = folder::read_picks(&root.join(out));
-    let code_wanted = code::find_mods(&root).iter().any(|(n, d)| {
-        n != out && folder::part_on(d, "exefs") && folder::merge_tables_on(d) && fs::read_dir(d.join("exefs")).map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))).unwrap_or(false)
-    });
+    let code_wanted = code_wants_tables(&root, out);
     let (mut captured, mut capture_error) = (false, None);
     if code_wanted && s.kind() == Kind::ObeliskChamber && s.obelisk_exe() {
         let exe = PathBuf::from(clean(&s.exe));

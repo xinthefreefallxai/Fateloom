@@ -291,8 +291,11 @@ impl App {
                 }
                 let emu_on = self.settings.host.is_emulator();
                 let b = egui::Button::new(RichText::new("Emulator").color(if emu_on { DEEP } else { PARCH })).fill(if emu_on { GOLD } else { PANEL_HI });
-                if ui.add(b).on_hover_text("Eden's Switch 2 forks: Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii and others").clicked() && !emu_on {
+                if ui.add_enabled(self.busy.is_none(), b).on_hover_text("Eden's Switch 2 forks: Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii and others").clicked() && !emu_on {
                     self.emulator_open = true;
+                    // a PC port's exe and hook list mean nothing to the emulator
+                    self.settings.exe.clear();
+                    self.settings.sites.clear();
                     self.settings.host = Choice::EdenFamily;
                     self.scan = None;
                 }
@@ -303,7 +306,7 @@ impl App {
                     for (c, name, what, _) in &work::RECOMPS {
                         let on = self.settings.host == *c;
                         let b = egui::Button::new(RichText::new(*name).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
-                        if ui.add(b).on_hover_text(*what).clicked() && !on {
+                        if ui.add_enabled(self.busy.is_none(), b).on_hover_text(*what).clicked() && !on {
                             // ObeliskChamber.exe and fefw.exe (shared by fefw-recomp and EmblemWeave) don't carry over to the other
                             if (self.settings.host == Choice::ObeliskChamber) != (*c == Choice::ObeliskChamber) {
                                 self.settings.exe.clear();
@@ -330,7 +333,7 @@ impl App {
                 subheading(ui, "Your folders");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.settings.host.is_emulator() {
-                        if ui.button("Find my mods folder").on_hover_text("Looks in the emulator's usual folders for this game's mods").clicked() {
+                        if ui.add_enabled(self.busy.is_none(), egui::Button::new("Find my mods folder")).on_hover_text("Looks in the emulator's usual folders for this game's mods").clicked() {
                             let found = Settings::find_emulator_mods(self.settings.kind());
                             match found.first() {
                                 Some(p) => {
@@ -403,8 +406,7 @@ impl App {
         let (state, color) = match &s.merged {
             None => (format!("No merged mod yet. Weaving writes {out} into your mods folder."), MUTED),
             Some(None) => (format!("{out} is up to date with your mods."), SAGE),
-            Some(Some(why)) if self.settings.kind() == Kind::ObeliskChamber => (format!("{out} is out of date: {why}. Weave again, or the game will leave it out."), GOLD),
-            Some(Some(why)) => (format!("{out} is out of date: {why}. Weave again: until then the game still uses the old merge."), GOLD),
+            Some(Some(why)) => (format!("{out} is out of date: {why}. Weave again so it matches your mods."), GOLD),
         };
         let mut do_merge = false;
         let mut do_remove = false;
@@ -432,8 +434,12 @@ impl App {
             }
             ui.horizontal(|ui| {
                 let label = if s.merged.is_some() { "Weave again" } else { "Weave" };
-                do_merge = ui.add_enabled(self.busy.is_none() && merged_files > 0, egui::Button::new(RichText::new(label).color(DEEP)).fill(GOLD)).clicked();
-                if merged_files == 0 {
+                // code mods' table edits are only known after the game records them, so weaving can find clashes the preview can't
+                let record_first = s.code_wants_tables && self.settings.obelisk_exe() && !s.capture_used;
+                do_merge = ui.add_enabled(self.busy.is_none() && (merged_files > 0 || record_first), egui::Button::new(RichText::new(label).color(DEEP)).fill(GOLD)).clicked();
+                if merged_files == 0 && record_first {
+                    ui.label(RichText::new("No clash found in data mods yet. Code mods' table edits are only known once weaving records them.").color(MUTED));
+                } else if merged_files == 0 {
                     ui.label(RichText::new("No table is changed by two or more mods: nothing to weave.").color(MUTED));
                 }
                 if s.merged.is_some() {

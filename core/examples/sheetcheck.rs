@@ -1,3 +1,4 @@
+//! dev: sheetcheck <romfs folder> : reads every table as sheets, writes it back and checks it comes back the same
 use fateloom::sheet::Sheets;
 use fateloom::table::Table;
 fn walk(d: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

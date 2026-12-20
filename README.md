@@ -6,7 +6,7 @@
 
 When two mods change the same game file, only one of them normally works. Fateloom finds those clashes and weaves the data
 tables that several mods change into one merged mod, so every mod's rows are kept. It also shows where mods' code patches and
-hooks collide. Your own mods are never changed: Fateloom only adds one folder, and can remove it again.
+hooks collide. Your own mods are never changed: Fateloom only adds its merged mod (and, for ObeliskChamber code mods, a folder of their recorded table edits), and can remove the merged mod again.
 
 ## Works with
 
@@ -19,7 +19,7 @@ hooks collide. Your own mods are never changed: Fateloom only adds one folder, a
 2. Open `Fateloom.exe`.
 3. Pick where you play, then set your mods folder and the game's RomFS folder (dumped from your own copy of the game).
 4. Press **Read mods**. Fateloom lists every table two or more mods change.
-5. Where two mods change the same row, pick which one wins, or keep both.
+5. Where mods change the same row in different ways, pick which mod's version wins, or keep both.
 6. Press **Weave**.
 
 Full steps, including where each program keeps its mods: [user guide](docs/USER_GUIDE.md).
@@ -28,8 +28,8 @@ Full steps, including where each program keeps its mods: [user guide](docs/USER_
 
 | | |
 |---|---|
-| Data tables (`GameData/*.bin`) | Merged row by row against the game's own copy. Rows only one mod changes or adds are all kept. |
-| Same row changed by two mods | You pick: one mod wins, or keep both (the second mod's row is added after the first mod's group of rows). |
+| Data tables (`GameData/*.bin`) | Merged row by row against the game's own copy. Any number of mods per table; rows only one mod changes or adds are all kept. |
+| Same value changed by several mods | You pick which mod's version is used (the load-order winner until you pick). For rows without a name of their own, you can keep every version. |
 | Models, textures, sound | Can't be merged. Fateloom says which mod's copy is used. |
 | Code patches and hooks | Reported when two mods write the same bytes or hook the same place. |
 | DLL mods' table edits (ObeliskChamber) | Recorded by starting the game once without a window, then merged like data mods. Needs an ObeliskChamber version that can record them (coming soon; Fateloom tells you when yours can't yet). |
