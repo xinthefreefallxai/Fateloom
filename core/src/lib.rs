@@ -19,5 +19,7 @@ pub mod host;
 pub mod merge3;
 pub mod model;
 pub mod rows;
+pub mod sheet;
+pub mod merge;
 pub mod table;
 pub mod write;
