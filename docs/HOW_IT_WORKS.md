@@ -54,11 +54,15 @@ Each program reads a mods folder its own way, and the merged mod must follow the
 |---|---|---|---|---|
 | Switch a mod off | `mod.ini` (`romfs = off`...) or a `-`, `_` or `.` name | `-` or `_` name | `-` or `_` name | the game's Add-Ons list (`[DisabledAddOns]` in `qt-config.ini`) |
 | Mod folders | up to 4 levels deep | up to 4 levels deep | up to 4 levels deep | only the title folder's own sub-folders |
-| Load order | name bytes | names, A-Z folded to lower case (`_stricmp`), whole path | same as fefw-recomp | name bytes |
+| Load order | name bytes (ignoring case when the last wins) | names, A-Z folded to lower case (`_stricmp`), whole path | same as fefw-recomp | name bytes |
 | Who wins a file | the first (or the last with `[fs] mod_priority = last`) | the last | the last | the first |
 | Merged mod | `00-Merged` (`zz-Merged` when last wins) | `zz-Merged` | `zz-Merged` | `00-Merged` |
 | Code patches | emulator rules, or recomp rules per mod (`patch_rules = recomp`) | fefw-recomp's own reader (8-digit addresses, off until `@enabled`) | recomp rules | emulator rules |
 | `.sites` hooks, DLL mods | yes | yes | yes | no |
+
+fefw-recomp's launcher can reorder mods by renaming them `01-<name>`, `02-<name>`...; a merged mod renamed that way is renamed
+back to `zz-Merged` so it sorts last again (`launcher/src-tauri/src/mods.rs`, `reorder_top_level_mapped`). ObeliskChamber
+with the last mod winning sorts with `_stricmp` (`runtime/src/services/fs.cpp`, the romfs mod sort).
 
 Sources: yuzu `PatchManager::PatchRomFS` (sorts by name, the first layer has the file); fefw-recomp `docs/MODS.md`,
 `runtime/src/services/common.cpp` (`installed_mods`) and `fs_romfs.cpp` (each mod laid over the ones before);

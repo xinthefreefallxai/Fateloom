@@ -46,6 +46,8 @@ struct App {
     picks: Picks,
     /// Picks changed since the last scan: the preview is out of date.
     picks_dirty: bool,
+    /// The mods folder and program the picks were made for: picks never carry over to another folder.
+    picks_for: String,
     busy: Option<&'static str>,
     rx: Option<Receiver<Done>>,
     status: Option<(bool, String)>,
@@ -64,7 +66,7 @@ impl App {
             cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
         };
         let settings = Settings::load();
-        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
+        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, picks_for: String::new(), busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
         app.emulator_open = app.settings.host.is_emulator();
         if app.settings.check().is_ok() {
             app.start_scan(&cc.egui_ctx);
@@ -100,7 +102,7 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.rx = None;
                 self.busy = None;
-                self.status = Some((false, "Something went wrong while working on your mods, and nothing was changed by this step. Please report it with the names of your mods.".into()));
+                self.status = Some((false, "Something went wrong while working on your mods. The merged mod may be left as it was or not finished: read your mods again to see. Please report it with the names of your mods.".into()));
                 return;
             }
         };
@@ -108,6 +110,11 @@ impl App {
         self.busy = None;
         match done {
             Done::Scan(Ok(r)) => {
+                let for_now = format!("{:?}|{}", self.settings.host, work::clean(&self.settings.mods));
+                if for_now != self.picks_for {
+                    self.picks.clear();
+                    self.picks_for = for_now;
+                }
                 // the picks the merged mod was made with show as chosen until the player changes them
                 for sp in &r.saved_picks {
                     self.picks.entry((sp.path.clone(), sp.sheet.clone(), sp.row.clone(), sp.what.clone())).or_insert(sp.choice.clone());
@@ -435,7 +442,7 @@ impl App {
             ui.horizontal(|ui| {
                 let label = if s.merged.is_some() { "Weave again" } else { "Weave" };
                 // code mods' table edits are only known after the game records them, so weaving can find clashes the preview can't
-                let record_first = s.code_wants_tables && self.settings.obelisk_exe() && !s.capture_used;
+                let record_first = s.code_wants_tables && !s.capture_used;
                 do_merge = ui.add_enabled(self.busy.is_none() && (merged_files > 0 || record_first), egui::Button::new(RichText::new(label).color(DEEP)).fill(GOLD)).clicked();
                 if merged_files == 0 && record_first {
                     ui.label(RichText::new("No clash found in data mods yet. Code mods' table edits are only known once weaving records them.").color(MUTED));
@@ -526,7 +533,8 @@ impl App {
                         }
                         for c in conflicts {
                             let key = (f.path.clone(), c.sheet.clone(), c.row.clone(), c.what.clone());
-                            let cur = self.picks.get(&key).cloned();
+                            // a pick for a mod that is not in this conflict now (switched off) shows as not chosen
+                            let cur = self.picks.get(&key).cloned().filter(|p| c.options.contains(p));
                             ui.add_space(4.0);
                             Frame::new().fill(DEEP).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
                                 ui.set_width(ui.available_width());

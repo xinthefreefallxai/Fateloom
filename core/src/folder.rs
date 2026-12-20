@@ -210,10 +210,10 @@ pub fn merge_state(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: 
             let mut files = Vec::new();
             files_below(&d.join("romfs"), "", &mut files);
             for f in files {
-                // a file that is merged is compared by what it holds (a copy tool can keep size and time); the rest, which can be
+                // a clashing table is compared by what it holds (a copy tool can keep size and time); the rest, which can be
                 // gigabytes of models and sound, by size and time
                 let p = d.join("romfs").join(&f);
-                let what = if merged.iter().any(|m| m.eq_ignore_ascii_case(&f)) { fs::read(&p).map(|b| format!("content {}", dll_fingerprint(&b))).unwrap_or_else(|_| "missing".into()) } else { meta(&p) };
+                let what = if f.to_ascii_lowercase().ends_with(".bin") && merged.iter().any(|m| m.eq_ignore_ascii_case(&f)) { fs::read(&p).map(|b| format!("content {}", dll_fingerprint(&b))).unwrap_or_else(|_| "missing".into()) } else { meta(&p) };
                 out.push(format!("file\t{name}\t{f}\t{what}"));
             }
         }
@@ -261,6 +261,9 @@ pub fn changed_since_merge(dump_romfs: &Dump, mods_root: &Path, out_name: &str, 
     let out_root = mods_root.join(out_name);
     let Ok(old) = fs::read_to_string(out_root.join(INPUTS)) else { return Some("no record of what the merge was made from".into()) };
     let old: Vec<&str> = old.lines().filter(|l| !l.starts_with('#') && !l.starts_with("capture\t")).collect();
+    if !old.iter().any(|l| l.starts_with("program\t")) {
+        return Some("it was made by an earlier Fateloom version".into());
+    }
     let merged: Vec<String> = old.iter().filter_map(|l| l.strip_prefix("dump\t")).map(|l| l.split('\t').next().unwrap_or("").to_string()).collect();
     let now = merge_state(dump_romfs, mods_root, out_name, &merged, first_wins);
     let now_set: std::collections::BTreeSet<&str> = now.iter().map(String::as_str).collect();
@@ -434,7 +437,7 @@ pub fn merge_folder(
     // a mod's own folder or the game's folder chosen by mistake: the merged mod would land where nothing loads it
     let looks_wrong = mods_root.join("romfs").is_dir()
         || mods_root.join("exefs").is_dir()
-        || fs::read_dir(mods_root).map(|rd| rd.flatten().any(|e| e.path().is_file() && e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))).unwrap_or(false);
+        || ["ObeliskChamber.exe", "fefw.exe", "EmblemWeave.exe"].iter().any(|n| mods_root.join(n).is_file());
     if looks_wrong {
         return Err(format!("{} looks like a single mod or the game's own folder, not the folder your mods are in", mods_root.display()));
     }
@@ -592,25 +595,13 @@ pub fn merge_folder(
         }
         rep.files.push(FileClash { path, mods: names, outcome: Outcome::Merged { conflicts } });
     }
-    if write {
-        if out_root.exists() {
-            // if this merge stops part-way from here: the game must run every DLL edit itself again (no list), and the next refresh
-            // must see a changed record (not a missing one, which is taken as an older merge and only recorded)
-            let _ = fs::remove_file(out_root.join(DLL_EDITS));
-            fs::write(out_root.join(INPUTS), "# merge stopped part-way\nincomplete\n").map_err(|e| e.to_string())?;
-            fs::remove_dir_all(out_root.join("romfs")).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| e.to_string())?;
-        }
-        for (dst, bytes) in pending {
-            fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
-            if !out_root.join(MARKER).is_file() {
-                // a first merge that stops part-way must still be known as ours (cleared next time) and as not finished (the
-                // game leaves it out), never laid as a plain mod with rows the code mods add again
-                fs::write(out_root.join(INPUTS), "# merge stopped part-way\nincomplete\n").map_err(|e| e.to_string())?;
-                fs::write(out_root.join(MARKER), "Made by Fateloom (not finished).\n").map_err(|e| e.to_string())?;
-            }
-            fs::write(&dst, bytes).map_err(|e| format!("{}: {e}", dst.display()))?;
-            rep.written.push(dst);
-        }
+    if write && !pending.is_empty() {
+        swap_in(&out_root, pending, &mut rep.written)?;
+    } else if write && out_root.join(MARKER).is_file() {
+        // nothing to merge any more: the old merged files go (the folder and its marker stay, so the record says why)
+        let _ = fs::remove_file(out_root.join(DLL_EDITS));
+        fs::write(out_root.join(INPUTS), "# merge stopped part-way\nincomplete\n").map_err(|e| e.to_string())?;
+        fs::remove_dir_all(out_root.join("romfs")).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| e.to_string())?;
     }
     if write && !rep.written.is_empty() {
         let mut note = String::from("Made by Fateloom from these mods' RomFS clashes (winner first). Run it again after changing your mods.\n");
@@ -651,6 +642,54 @@ pub fn merge_folder(
     Ok(rep)
 }
 
+/// Writes the merged files into `romfs.new` inside the merged mod (no program loads that name), then swaps it for `romfs`. A write
+/// that fails (a full disk, a file the game or a virus scanner holds) leaves the last merge as it was.
+fn swap_in(out_root: &Path, pending: Vec<(PathBuf, Vec<u8>)>, written: &mut Vec<PathBuf>) -> Result<(), String> {
+    let (live, new, old) = (out_root.join("romfs"), out_root.join("romfs.new"), out_root.join("romfs.old"));
+    if !out_root.join(MARKER).is_file() {
+        // a first merge that stops part-way must still be known as ours (cleared next time) and as not finished (the game leaves
+        // it out), never laid as a plain mod with rows the code mods add again
+        fs::create_dir_all(out_root).map_err(|e| format!("{}: {e}", out_root.display()))?;
+        fs::write(out_root.join(INPUTS), "# merge stopped part-way\nincomplete\n").map_err(|e| e.to_string())?;
+        fs::write(out_root.join(MARKER), "Made by Fateloom (not finished).\n").map_err(|e| e.to_string())?;
+    }
+    let gone = |p: &Path| fs::remove_dir_all(p).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) });
+    gone(&new).map_err(|e| format!("{}: {e}", new.display()))?;
+    let _ = gone(&old);
+    let mut finals = Vec::new();
+    for (dst, bytes) in pending {
+        let Ok(rel) = dst.strip_prefix(&live) else {
+            let _ = gone(&new);
+            return Err(format!("{} is outside the merged mod (the last merged mod is left as it was)", dst.display()));
+        };
+        let tmp = new.join(rel);
+        let r = fs::create_dir_all(tmp.parent().unwrap()).and_then(|_| fs::write(&tmp, bytes));
+        if let Err(e) = r {
+            let _ = gone(&new);
+            return Err(format!("{}: {e} (the last merged mod is left as it was)", dst.display()));
+        }
+        finals.push(dst);
+    }
+    // from here the record changes: if this stops part-way, the game must run every DLL edit itself again (no list), and the next
+    // refresh must see a changed record (not a missing one, which is taken as an older merge and only recorded)
+    let _ = fs::remove_file(out_root.join(DLL_EDITS));
+    fs::write(out_root.join(INPUTS), "# merge stopped part-way\nincomplete\n").map_err(|e| e.to_string())?;
+    if live.exists() {
+        if let Err(e) = fs::rename(&live, &old) {
+            let _ = gone(&new);
+            return Err(format!("{}: {e} (is the game running? The last merged mod is left as it was; weave again)", live.display()));
+        }
+    }
+    if let Err(e) = fs::rename(&new, &live) {
+        let _ = fs::rename(&old, &live);
+        let _ = gone(&new);
+        return Err(format!("{}: {e} (the last merged mod is left as it was; weave again)", live.display()));
+    }
+    let _ = gone(&old);
+    written.extend(finals);
+    Ok(())
+}
+
 /// `capture`: "yes" when code mods' edits were captured for this merge, "no" when it was made without a capture run (refresh
 /// with the game's exe then captures once), "failed" when the capture run failed (not tried again until something changes).
 fn write_inputs(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: &[String], capture: &str, first_wins: bool) -> Result<(), String> {
@@ -665,8 +704,10 @@ fn write_inputs(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: &[S
 pub fn adopt_other_name(mods_root: &Path, out_name: &str) -> Result<bool, String> {
     const NAMES: [&str; 2] = ["00-Merged", "zz-Merged"];
     let out_root = mods_root.join(out_name);
-    // fefw-recomp's launcher sets the load order by renaming mods to NN-<name>: our merged mod renamed that way is still ours,
-    // and goes back to its own name (which sorts last again)
+    // fefw-recomp's launcher sets the load order by renaming top-level mods to NN-<name> (or NNN-, `_` kept in front of a switched
+    // off one: launcher/src-tauri/src/mods.rs reorder_top_level_mapped, fefw-recomp d1c7ce4). Our merged mod renamed that way is
+    // still ours, and goes back to its own name, which sorts after every NN- mod so it wins again. A switched-off one stays off.
+    // The launcher renames only when the player reorders, so this does not fight it.
     if crate::host::fefw_family() && NAMES.contains(&out_name) && !out_root.exists() {
         if let Ok(rd) = fs::read_dir(mods_root) {
             for e in rd.flatten() {
@@ -905,6 +946,26 @@ mod tests {
         assert!(e.contains("game's own folder"));
         assert!(inside_mods(&dir.join("game/mods/not/made/yet"), &dir.join("game/mods")));
         assert!(!inside_mods(&dir.join("game/capture"), &dir.join("game/mods")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swapping_in_a_merge_replaces_the_files_and_leaves_no_spare_folders() {
+        let dir = std::env::temp_dir().join(format!("fateloom_swap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let live = dir.join("romfs");
+        let mut w = Vec::new();
+        swap_in(&dir, vec![(live.join("GameData/a.bin"), b"one".to_vec()), (live.join("GameData/b.bin"), b"b".to_vec())], &mut w).unwrap();
+        assert!(dir.join(MARKER).is_file());
+        swap_in(&dir, vec![(live.join("GameData/a.bin"), b"two".to_vec())], &mut w).unwrap();
+        assert_eq!(fs::read(live.join("GameData/a.bin")).unwrap(), b"two");
+        assert!(!live.join("GameData/b.bin").exists());
+        assert!(!dir.join("romfs.new").exists() && !dir.join("romfs.old").exists());
+        // a file that can't be written leaves the last merge as it was
+        let e = swap_in(&dir, vec![(live.join("GameData/a.bin"), b"three".to_vec()), (dir.join("elsewhere.bin"), b"x".to_vec())], &mut w).unwrap_err();
+        assert!(e.contains("left as it was"));
+        assert_eq!(fs::read(live.join("GameData/a.bin")).unwrap(), b"two");
+        assert!(!dir.join("romfs.new").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -126,9 +126,11 @@ impl Item for Row {
         hash(&(&self.key, self.f12, self.f14, &self.cells, &self.gaps))
     }
     fn similar(&self, o: &Row) -> bool {
+        // columns only: key, header numbers and gaps match for almost any two unkeyed rows, so they say nothing
         let n = self.fields();
-        let eq = (0..n).filter(|&f| self.field_eq(o, f)).count();
-        eq * 2 >= n
+        let cols = n.saturating_sub(3);
+        let eq = (3..n).filter(|&f| self.field_eq(o, f)).count();
+        cols > 0 && eq > 0 && eq * 2 >= cols
     }
     fn text(&self) -> Option<String> {
         self.first_text().map(String::from)
@@ -140,7 +142,8 @@ impl Item for Row {
         let mut out = base.clone();
         // a row's own key, label and line follow the winning changer
         out.line = changers[0].1.line;
-        let mut keep_all = false;
+        // fields decided "keep both", with the mods (and their rows) that set them in different ways
+        let mut keep_all: Vec<(usize, Vec<(usize, &Row)>)> = Vec::new();
         for f in 0..base.fields() {
             let changed: Vec<(usize, &Row)> = changers.iter().copied().filter(|(_, r)| !r.field_eq(base, f)).collect();
             if changed.is_empty() {
@@ -170,18 +173,28 @@ impl Item for Row {
                 Some(k) => out.set_field(changed.iter().find(|(x, _)| *x == k).unwrap().1, f),
                 None => {
                     out.set_field(changed[0].1, f);
-                    keep_all = true;
+                    keep_all.push((f, changed));
                 }
             }
         }
-        if !keep_all {
+        if keep_all.is_empty() {
             return Ok(vec![out]);
         }
-        // each other version above the merged one (the lowest of matching rows wins), each once
+        // each other version of the rows in those conflicts, above the merged one (the lowest of matching rows wins), each once:
+        // the merged row with that mod's values in the kept fields, so every change no one disputed is in each version
+        let mut versions: Vec<usize> = keep_all.iter().flat_map(|(_, c)| c.iter().skip(1).map(|(k, _)| *k)).collect();
+        versions.sort();
+        versions.dedup();
         let mut rows: Vec<Row> = Vec::new();
-        for (_, r) in changers.iter().skip(1).rev() {
-            if !rows.iter().any(|x| x.same(r)) && !r.same(&out) {
-                rows.push((*r).clone());
+        for &k in versions.iter().rev() {
+            let mut v = out.clone();
+            for (f, c) in &keep_all {
+                if let Some((_, r)) = c.iter().find(|(x, _)| *x == k) {
+                    v.set_field(r, *f);
+                }
+            }
+            if !rows.iter().any(|x| x.same(&v)) && !v.same(&out) {
+                rows.push(v);
             }
         }
         rows.push(out);
@@ -465,7 +478,9 @@ fn merge_list<T: Item>(base: &[T], mods: &[(usize, &[T])], cx: &mut Cx, scope: &
             for ys in c.added.values() {
                 for &y in ys {
                     let r = &mods[mi].1[y];
-                    if let Some(k) = r.key().filter(|k| *k != ">") {
+                    // only a new key can clash: rows that share a key the game's list already uses (a group's rows carry the group's
+                    // key) are all kept
+                    if let Some(k) = r.key().filter(|k| *k != ">" && !base_keys.contains_key(k)) {
                         by_key.entry(k.to_string()).or_default().push((mi, r));
                     }
                 }
@@ -474,7 +489,8 @@ fn merge_list<T: Item>(base: &[T], mods: &[(usize, &[T])], cx: &mut Cx, scope: &
         for (k, v) in by_key {
             let mut mis: Vec<usize> = v.iter().map(|(mi, _)| *mi).collect();
             mis.dedup();
-            if mis.len() < 2 {
+            // a key one mod adds more than once is not one row's name: keep every row
+            if mis.len() < 2 || mis.len() != v.len() {
                 continue;
             }
             let all_same = v.iter().all(|(_, r)| r.same(v[0].1));
@@ -506,10 +522,9 @@ fn merge_list<T: Item>(base: &[T], mods: &[(usize, &[T])], cx: &mut Cx, scope: &
                         continue;
                     }
                 }
-                // added alike by another mod at this place: once
+                // added alike by another mod at this place: once, moved into the higher mod's run so that run stays whole
                 if let Some(p) = emitted.iter().position(|(from, e)| *from != mi && e.same(r)) {
-                    emitted[p].0 = mi;
-                    continue;
+                    emitted.remove(p);
                 }
                 emitted.push((mi, r.clone()));
             }
@@ -844,6 +859,77 @@ mod tests {
         assert_eq!(gs[0].rows.len(), 3);
         assert_eq!(gs[0].rows[0].cells[1], Val::Bytes(5u32.to_le_bytes().to_vec()));
         assert_eq!(gs[2].key.as_deref(), Some("G3"));
+    }
+
+    #[test]
+    fn two_mods_adding_rows_to_one_group_keep_both() {
+        use crate::sheet::Group;
+        let mut s = sheet("組", Vec::new());
+        s.kind = 2;
+        let gr = |t: &str, v| {
+            let mut r = r3(Some("G1"), t, v, &[]);
+            r.labelled = false;
+            r.gaps = vec![0; 4];
+            r
+        };
+        s.body = Body::Groups(vec![Group { key: Some("G1".into()), labelled: true, f14: 0, line: 1, w28: 0, rows: vec![gr("p", 1), gr("q", 2)] }]);
+        let base = Sheets { extra: [0; 16], sheets: vec![s.clone()] };
+        let (mut a, mut b) = (s.clone(), s.clone());
+        if let Body::Groups(gs) = &mut a.body {
+            gs[0].rows.push(gr("a-add", 9));
+        }
+        if let Body::Groups(gs) = &mut b.body {
+            gs[0].rows.push(gr("b-add", 8));
+        }
+        let ms = [Sheets { extra: [0; 16], sheets: vec![a] }, Sheets { extra: [0; 16], sheets: vec![b] }];
+        let ts: Vec<(String, Table)> = ms.iter().enumerate().map(|(i, m)| (format!("M{i}"), table_of(m))).collect();
+        let (t, c) = merge_tables(&table_of(&base), &ts, &none).unwrap();
+        assert!(c.is_empty(), "{c:?}");
+        let out = Sheets::read(&t).unwrap();
+        let Body::Groups(gs) = &out.sheets[0].body else { panic!() };
+        let t: Vec<&str> = gs[0].rows.iter().map(|r| r.first_text().unwrap()).collect();
+        assert_eq!(t, ["p", "q", "b-add", "a-add"]);
+    }
+
+    #[test]
+    fn a_replaced_unkeyed_row_does_not_take_another_mods_edit() {
+        let base = one(vec![r3(None, "a", 1, &["x"]), r3(None, "b", 2, &["y"]), r3(None, "c", 3, &["z"])]);
+        let mut m0 = base.clone();
+        if let Body::Rows(r) = &mut m0.sheets[0].body {
+            r[1] = r3(None, "new", 7, &["w"]);
+        }
+        let mut m1 = base.clone();
+        if let Body::Rows(r) = &mut m1.sheets[0].body {
+            r[1].cells[1] = Val::Bytes(50u32.to_le_bytes().to_vec());
+        }
+        let (out, c) = merge(&base, &[m0, m1], &none);
+        // M0 removed b (and added new), M1 changed b: a conflict, not M1's 50 on M0's new row
+        assert!(c.iter().any(|c| c.what == "whole row"), "{c:?}");
+        assert!(rows(&out).iter().all(|r| !(r.first_text() == Some("new") && r.cells[1] == Val::Bytes(50u32.to_le_bytes().to_vec()))));
+    }
+
+    #[test]
+    fn keep_both_writes_only_the_versions_in_the_conflict() {
+        let base = one(vec![r3(None, "a", 1, &["x"]), r3(None, "b", 2, &[])]);
+        let set = |v: u32| {
+            let mut m = base.clone();
+            if let Body::Rows(r) = &mut m.sheets[0].body {
+                r[0].cells[1] = Val::Bytes(v.to_le_bytes().to_vec());
+            }
+            m
+        };
+        let mut m2 = base.clone();
+        if let Body::Rows(r) = &mut m2.sheets[0].body {
+            r[0].cells[2] = crate::sheet::tests::list(vec![crate::sheet::tests::s("zz")]);
+        }
+        let (out, _) = merge(&base, &[set(20), set(30), m2], &|_, _, _| Some(KEEP_ALL.into()));
+        let r = rows(&out);
+        assert_eq!(r.len(), 3, "{r:?}");
+        // M1's version above, the merged (winner's) lowest, both with M2's list
+        assert_eq!(r[0].cells[1], Val::Bytes(30u32.to_le_bytes().to_vec()));
+        assert_eq!(r[1].cells[1], Val::Bytes(20u32.to_le_bytes().to_vec()));
+        assert_eq!(r[0].cells[2], r[1].cells[2]);
+        assert_eq!(r[0].cells[2], crate::sheet::tests::list(vec![crate::sheet::tests::s("zz")]));
     }
 
     #[test]
