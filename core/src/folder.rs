@@ -1,9 +1,8 @@
 //! A whole mods folder: every RomFS file two or more mods replace, merged where it is a data table, and the result written as one
 //! more mod (`00-Merged` by default) that wins over the others because its name sorts first. The mods themselves are never changed.
 //!
-//! Order follows the game (docs/MODDING.md, Load order): the mod whose name sorts first by name bytes wins a data file (a mod in a
-//! title ID folder sorts by its own name), or the last with [fs] mod_priority = last. Several mods are merged in that order: the
-//! winner first, then each next mod merged into the result, so "A" in a conflict is always the side that would win anyway.
+//! Order follows the program the player plays on (host.rs): the mod that would win a data file there is the winner of each
+//! conflict unless the player picks another. All mods' copies of a table are merged at once (merge.rs).
 //! A file that is not a table, or has no original in the dump, can't be merged: the report names the mod whose copy the game uses.
 
 use std::collections::BTreeMap;
@@ -11,9 +10,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::code::find_mods;
-use crate::merge3::Pick;
+use crate::merge::{merge_tables, Conflict};
+use crate::sheet::{Body, Sheets};
 use crate::table::Table;
-use crate::write::{merge_two, ConflictNote};
 
 /// Written into the output folder so a later run knows the folder is the merger's own and may replace what is in it.
 // the name ObeliskChamber's runtime looks for (runtime/src/services/mods_dll.cpp); kept as it was when Fateloom lived there
@@ -75,8 +74,8 @@ pub fn dll_fingerprint(bytes: &[u8]) -> String {
 
 #[derive(Debug)]
 pub enum Outcome {
-    /// Merged: each step's conflicts, with the mod merged in at that step.
-    Merged { steps: Vec<(String, Vec<ConflictNote>)> },
+    /// Merged: where mods disagree, and what was used.
+    Merged { conflicts: Vec<Conflict> },
     /// Not merged: why, and the mod whose copy the game uses.
     WholeFile { why: String, used: String },
 }
@@ -149,34 +148,22 @@ pub fn part_on(dir: &Path, part: &str) -> bool {
     on
 }
 
-/// True when two copies of a table hold the same rows in each row list, whatever their order (row counters left out). Tables
-/// without row lists are compared as written.
+/// True when two copies of a table hold the same rows in each sheet, whatever their order (row numbers and source lines left
+/// out). Tables that don't read as sheets are compared as written.
 fn same_rows(a: &Table, b: &Table) -> bool {
-    let (va, vb) = (crate::rows::View::new(a), crate::rows::View::new(b));
-    let (la, lb) = (va.row_lists(crate::write::MIN_ROWS), vb.row_lists(crate::write::MIN_ROWS));
-    if la.is_empty() && lb.is_empty() {
-        return a.write() == b.write();
-    }
-    if la.len() != lb.len() {
+    let (Ok(sa), Ok(sb)) = (Sheets::read(a), Sheets::read(b)) else { return a.write() == b.write() };
+    if sa.sheets.len() != sb.sheets.len() {
         return false;
     }
-    la.iter().zip(&lb).all(|(x, y)| {
-        if x.stride != y.stride || x.count != y.count {
-            return false;
-        }
-        let mut skip = va.counter_fields(x);
-        for k in vb.counter_fields(y) {
-            if !skip.contains(&k) {
-                skip.push(k);
-            }
-        }
-        skip.sort();
-        let mut ha: Vec<u64> = (0..x.count).map(|i| va.row_hash(x.row_at(i), x.stride, 2, &skip)).collect();
-        let mut hb: Vec<u64> = (0..y.count).map(|i| vb.row_hash(y.row_at(i), y.stride, 2, &skip)).collect();
-        ha.sort();
-        hb.sort();
-        ha == hb
-    })
+    let rows = |s: &crate::sheet::Sheet| -> Vec<String> {
+        let mut v: Vec<String> = match &s.body {
+            Body::Rows(r) => r.iter().map(|r| format!("{:?}", (&r.key, r.f12, r.f14, &r.cells, &r.gaps))).collect(),
+            Body::Groups(g) => g.iter().flat_map(|g| g.rows.iter().map(move |r| format!("{:?}", (&g.key, g.f14, g.w28, &r.key, r.f12, r.f14, &r.cells, &r.gaps)))).collect(),
+        };
+        v.sort();
+        v
+    };
+    sa.sheets.iter().zip(&sb.sheets).all(|(x, y)| x.same_layout(y) && rows(x) == rows(y))
 }
 
 /// A code mod's `merge_tables = off` in its mod.ini: its table edits are never put into the merged mod, the game runs them at each
@@ -296,40 +283,76 @@ pub fn changed_since_merge(dump_romfs: &Dump, mods_root: &Path, out_name: &str) 
     now_set.difference(&old_set).next().map(|l| say(l, false))
 }
 
-/// A pick a merged mod was made with. A pick is between the merge so far and one mod (`incoming`, the B side): it is used again
-/// only for that mod, so switching a mod off never hands its pick to another mod. `index` (the row's number in the game's own
-/// list) tells two rows with one name apart. Both are None in a picks file written before they were recorded.
+/// A pick a merged mod was made with: in file `path`, sheet `sheet`, the conflict on `row` / `what` goes to `choice` (a mod's
+/// name, or merge::KEEP_ALL). A pick whose choice is not among a conflict's mods (that mod is off now) is not used, and kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SavedPick {
     pub path: String,
+    pub sheet: String,
     pub row: String,
-    pub pick: Pick,
-    pub incoming: Option<String>,
-    pub index: Option<usize>,
+    pub what: String,
+    pub choice: String,
 }
 
 impl SavedPick {
-    pub fn fits(&self, path: &str, row: &str, index: usize, incoming: &str) -> bool {
-        self.path.eq_ignore_ascii_case(path)
-            && self.row == row
-            && self.incoming.as_deref().map_or(true, |m| m == incoming)
-            && self.index.map_or(true, |i| i == index)
+    pub fn fits(&self, path: &str, sheet: &str, row: &str, what: &str) -> bool {
+        self.path.eq_ignore_ascii_case(path) && self.sheet == sheet && self.row == row && self.what == what
     }
+}
+
+/// The first line of a picks file this version writes; files without it (made by Fateloom 0.1 test builds, A/B picks) are
+/// not read.
+const PICKS_HEAD: &str = "# Fateloom picks 2: file, sheet, row, column, chosen (kept when the merge is made again)";
+
+/// A field of picks.tsv: tabs, line breaks and backslashes in names written as \t, \n, \\.
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(o) => out.push(o),
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+pub fn pick_line(p: &SavedPick) -> String {
+    format!("{}\t{}\t{}\t{}\t{}\n", esc(&p.path), esc(&p.sheet), esc(&p.row), esc(&p.what), esc(&p.choice))
+}
+
+pub fn write_picks(out_root: &Path, picks: &[SavedPick]) -> Result<(), String> {
+    let mut text = format!("{PICKS_HEAD}\n");
+    for p in picks {
+        text += &pick_line(p);
+    }
+    fs::write(out_root.join(PICKS), text).map_err(|e| e.to_string())
 }
 
 pub fn read_picks(out_root: &Path) -> Vec<SavedPick> {
     let Ok(t) = fs::read_to_string(out_root.join(PICKS)) else { return Vec::new() };
+    if t.lines().next() != Some(PICKS_HEAD) {
+        return Vec::new();
+    }
     t.lines()
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| {
-            let c: Vec<&str> = l.trim_end_matches('\r').split('\t').collect();
-            let pick = match *c.get(2)? {
-                "a" => Pick::A,
-                "b" => Pick::B,
-                "both" => Pick::Both,
-                _ => return None,
-            };
-            Some(SavedPick { path: c[0].to_string(), row: c[1].to_string(), pick, incoming: c.get(3).map(|m| m.to_string()), index: c.get(4).and_then(|i| i.parse().ok()) })
+            let c: Vec<String> = l.trim_end_matches('\r').split('\t').map(unesc).collect();
+            if c.len() != 5 {
+                return None;
+            }
+            Some(SavedPick { path: c[0].clone(), sheet: c[1].clone(), row: c[2].clone(), what: c[3].clone(), choice: c[4].clone() })
         })
         .collect()
 }
@@ -373,8 +396,8 @@ fn find_ci(root: &Path, rel: &str) -> Option<PathBuf> {
 
 /// Merges the RomFS clashes of the mods in `mods_root` against the dump's `romfs` folder. With `write`, the merged tables go into
 /// `mods_root/<out_name>/romfs/`, which is cleared first when it carries the marker (and refused when it exists without it).
-/// `pick(path, row name, row number, incoming mod)` answers a conflict between the merge so far (A: the mods ahead in the load
-/// order) and the mod merged in at that step (B, named as the report names it); None keeps the winner's version.
+/// `pick(path, sheet, row, what)` answers a conflict with one of its options (a mod's name as the report names it, or
+/// merge::KEEP_ALL); None, or a name that is not an option, keeps the winner's version.
 pub fn merge_folder(
     dump_romfs: &Dump,
     mods_root: &Path,
@@ -382,7 +405,7 @@ pub fn merge_folder(
     first_wins: bool,
     write: bool,
     dll_edits: Option<&Path>,
-    pick: &dyn Fn(&str, &str, usize, &str) -> Option<Pick>,
+    pick: &dyn Fn(&str, &str, &str, &str) -> Option<String>,
 ) -> Result<FolderReport, String> {
     let mut mods: Vec<(String, PathBuf)> =
         find_mods(mods_root).into_iter().filter(|(n, d)| n != out_name && !d.join(MARKER).is_file() && d.join("romfs").is_dir() && romfs_on(d)).collect();
@@ -456,12 +479,9 @@ pub fn merge_folder(
                     let copies: Option<Vec<Table>> = of.iter().map(|e| e.copy(d).and_then(|p| read(&p))).collect();
                     live_all = match (base, together, copies) {
                         (Some(base), Some(tg), Some(copies)) => {
-                            let mut acc = Some(copies[0].clone());
-                            for t in &copies[1..] {
-                                acc = acc.and_then(|a| Table::read(&merge_two(&base, &a, t, &|_, _| None).0.write()).ok());
-                            }
-                            match acc {
-                                Some(a) if same_rows(&a, &tg) => None,
+                            let named: Vec<(String, Table)> = copies.into_iter().enumerate().map(|(i, t)| (i.to_string(), t)).collect();
+                            match merge_tables(&base, &named, &|_, _, _| None) {
+                                Ok((a, c)) if c.is_empty() && same_rows(&a, &tg) => None,
                                 _ => Some("the code mods' edits of this file build on each other"),
                             }
                         }
@@ -529,13 +549,14 @@ pub fn merge_folder(
             rep.files.push(whole("a mod's copy is not a data table".into()));
             continue;
         };
-        let mut acc = tables[0].clone();
-        let mut steps = Vec::new();
-        for (k, t) in tables.iter().enumerate().skip(1) {
-            let (m, r) = merge_two(&base, &acc, t, &|row: &str, x: usize| pick(&path, row, x, &names[k]));
-            acc = Table::read(&m.write()).map_err(|e| format!("{path}: the merged table does not read back: {e}"))?;
-            steps.push((names[k].clone(), r.conflicts));
-        }
+        let named: Vec<(String, Table)> = names.iter().cloned().zip(tables).collect();
+        let (acc, conflicts) = match merge_tables(&base, &named, &|sheet: &str, row: &str, what: &str| pick(&path, sheet, row, what)) {
+            Ok(r) => r,
+            Err(e) => {
+                rep.files.push(whole(e.to_string()));
+                continue;
+            }
+        };
         if write {
             let dst = out_root.join("romfs").join(&path);
             fs::create_dir_all(dst.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -552,7 +573,7 @@ pub fn merge_folder(
                 absorbed.push(format!("{}\t{}\t{}\t{}\n", e.folder, e.dll, e.key, e.fingerprint));
             }
         }
-        rep.files.push(FileClash { path, mods: names, outcome: Outcome::Merged { steps } });
+        rep.files.push(FileClash { path, mods: names, outcome: Outcome::Merged { conflicts } });
     }
     if write && !rep.written.is_empty() {
         let mut note = String::from("Made by Fateloom from these mods' RomFS clashes (winner first). Run it again after changing your mods.\n");
@@ -564,20 +585,15 @@ pub fn merge_folder(
     if write && out_root.join(MARKER).is_file() {
         let merged: Vec<String> = rep.files.iter().filter(|f| matches!(f.outcome, Outcome::Merged { .. })).map(|f| f.path.clone()).collect();
         write_inputs(dump_romfs, mods_root, out_name, &merged, if dll_edits.is_some() { "yes" } else { "no" })?;
-        let mut picks = String::from("# Picks this merge used, kept when it is made again (file, row, a|b|both, the mod that was B, the row's number in the game's list)\n");
+        let mut picks = Vec::new();
         for f in &rep.files {
-            if let Outcome::Merged { steps } = &f.outcome {
-                for (incoming, cs) in steps {
-                    for c in cs {
-                        if let Some(w) = c.picked {
-                            let w = match w { Pick::A => "a", Pick::B => "b", Pick::Both => "both" };
-                            picks += &format!("{}\t{}\t{w}\t{incoming}\t{}\n", f.path, c.row, c.index);
-                        }
-                    }
+            if let Outcome::Merged { conflicts } = &f.outcome {
+                for c in conflicts.iter().filter(|c| c.picked) {
+                    picks.push(SavedPick { path: f.path.clone(), sheet: c.sheet.clone(), row: c.row.clone(), what: c.what.clone(), choice: c.chosen.clone() });
                 }
             }
         }
-        fs::write(out_root.join(PICKS), picks).map_err(|e| e.to_string())?;
+        write_picks(&out_root, &picks)?;
         let list = out_root.join(DLL_EDITS);
         if absorbed.is_empty() {
             let _ = fs::remove_file(&list);
@@ -676,22 +692,19 @@ pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: 
         }
     }
     let picks = read_picks(&out_root);
-    let pick = |path: &str, row: &str, index: usize, incoming: &str| picks.iter().rev().find(|p| p.fits(path, row, index, incoming)).map(|p| p.pick);
+    let pick = |path: &str, sheet: &str, row: &str, what: &str| picks.iter().rev().find(|p| p.fits(path, sheet, row, what)).map(|p| p.choice.clone());
     let report = merge_folder(dump_romfs, mods_root, out_name, first_wins, true, if captured { Some(capture_dir) } else { None }, &pick)?;
     if out_root.join(INPUTS).is_file() {
         // a pick that found nothing to answer this time (its mod is off, a capture failed) is kept for when its mod is back
-        let now = read_picks(&out_root);
-        let mut text = String::new();
-        for p in picks.iter().filter(|p| !now.iter().any(|n| n.path.eq_ignore_ascii_case(&p.path) && n.row == p.row && n.incoming == p.incoming && n.index == p.index)) {
-            if let (Some(m), Some(i)) = (&p.incoming, p.index) {
-                let w = match p.pick { Pick::A => "a", Pick::B => "b", Pick::Both => "both" };
-                text += &format!("{}\t{}\t{w}\t{m}\t{i}\n", p.path, p.row);
+        let mut now = read_picks(&out_root);
+        let before = now.len();
+        for p in &picks {
+            if !now.iter().any(|n| n.fits(&p.path, &p.sheet, &p.row, &p.what)) {
+                now.push(p.clone());
             }
         }
-        if !text.is_empty() {
-            let mut all = fs::read_to_string(out_root.join(PICKS)).unwrap_or_default();
-            all += &text;
-            fs::write(out_root.join(PICKS), all).map_err(|e| e.to_string())?;
+        if now.len() != before {
+            write_picks(&out_root, &now)?;
         }
         if capture_failed.is_some() {
             let t = fs::read_to_string(out_root.join(INPUTS)).unwrap_or_default().replace("capture\tno\n", "capture\tfailed\n");
@@ -779,7 +792,7 @@ pub fn capture(exe: &Path, run_dir: &Path, capture_dir: &Path) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rows::tests::row_table;
+    use crate::sheet::tests::{row_keys, row_table, row_value};
 
     #[test]
     fn three_mods_merge_in_load_order_and_other_files_are_reported() {
@@ -806,12 +819,10 @@ mod tests {
         let pic = rep.files.iter().find(|f| f.path.ends_with("Pic.dat")).unwrap();
         assert!(matches!(&pic.outcome, Outcome::WholeFile { used, .. } if used == "Mod 1"));
         let t = rep.files.iter().find(|f| f.path.to_ascii_lowercase().ends_with("t.bin")).unwrap();
-        assert!(matches!(&t.outcome, Outcome::Merged { steps } if steps.len() == 2));
+        assert!(matches!(&t.outcome, Outcome::Merged { conflicts } if conflicts.is_empty()));
         assert_eq!(rep.written.len(), 1);
         let merged = Table::read(&fs::read(&rep.written[0]).unwrap()).unwrap();
-        let vm = crate::rows::View::new(&merged);
-        let l = vm.row_list_at(0, 4).unwrap();
-        let names: Vec<String> = (0..l.count).map(|i| vm.row_name(l.row_at(i), l.stride)).collect();
+        let names = row_keys(&merged);
         assert_eq!(names, vec!["A", "N1", "B", "C", "N2", "D", "E"]);
         assert!(mods.join("00-Merged").join(MARKER).is_file());
         // a second run replaces its own folder; a folder that is not the merger's is refused
@@ -876,13 +887,12 @@ mod tests {
         let f = &rep.files[0];
         // the last DLL edit first, then the earlier one, then the data mods
         assert_eq!(f.mods, vec!["Classes (DLL)", "Pegasus (DLL)", "Data mod"]);
-        let Outcome::Merged { steps } = &f.outcome else { panic!("{:?}", f.outcome) };
+        let Outcome::Merged { conflicts } = &f.outcome else { panic!("{:?}", f.outcome) };
         // D changed by Classes (5) and the data mod (2): Classes wins by default
-        assert_eq!(steps.iter().map(|(_, c)| c.len()).sum::<usize>(), 1);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].options, ["Classes (DLL)", "Data mod"]);
         let merged = Table::read(&fs::read(&rep.written[0]).unwrap()).unwrap();
-        let vm = crate::rows::View::new(&merged);
-        let l = vm.row_list_at(0, 4).unwrap();
-        let names: Vec<String> = (0..l.count).map(|i| vm.row_name(l.row_at(i), l.stride)).collect();
+        let names = row_keys(&merged);
         assert_eq!(names, vec!["A", "N1", "B", "C", "P1", "D", "K1", "E"]);
         let list = fs::read_to_string(mods.join("00-Merged").join(DLL_EDITS)).unwrap();
         // a capture folder inside the mods folder is refused
@@ -918,7 +928,7 @@ mod tests {
         // a DLL-only mod: its exefs (DLL + settings) is part of the record
         put(mods.join("Code/exefs/Code.dll"), b"MZ1".to_vec());
         put(mods.join("Code/exefs/Code.ini"), b"feature = on".to_vec());
-        let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, _, _| Some(Pick::B)).unwrap();
+        let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, _, _| Some("M2".to_string())).unwrap();
         assert_eq!(rep.written.len(), 1);
         assert_eq!(changed_since_merge(&Dump::one(&dump), &mods, "00-Merged"), None);
         let none = Path::new("/nonexistent-capture");
@@ -934,8 +944,8 @@ mod tests {
         put(mods.join("M3/mod.ini"), b"romfs = off\n".to_vec());
         let Refresh::Remade { report, .. } = refresh(&Dump::one(&dump), &mods, "00-Merged", true, None, none).unwrap() else { panic!() };
         assert_eq!(report.files[0].mods, vec!["M1", "M2"]);
-        let Outcome::Merged { steps } = &report.files[0].outcome else { panic!() };
-        assert_eq!(steps[0].1[0].picked, Some(Pick::B));
+        let Outcome::Merged { conflicts } = &report.files[0].outcome else { panic!() };
+        assert!(conflicts[0].picked && conflicts[0].chosen == "M2");
         assert!(matches!(refresh(&Dump::one(&dump), &mods, "00-Merged", true, None, none).unwrap(), Refresh::UpToDate));
         // a merge made before records: recorded as it is, not made again (it has no saved picks to make it with)
         fs::remove_file(mods.join("00-Merged").join(INPUTS)).unwrap();
@@ -1019,17 +1029,12 @@ mod tests {
         put(mods.join("M1/romfs/GameData/T.bin"), row_table(&[v[0], (2, "B", 5), v[2], v[3], v[4]]).write());
         put(mods.join("M2/romfs/GameData/T.bin"), row_table(&[v[0], (2, "B", 6), v[2], v[3], v[4]]).write());
         put(mods.join("M3/romfs/GameData/T.bin"), row_table(&[v[0], (2, "B", 8), v[2], v[3], v[4]]).write());
-        let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, _, m| (m == "M2").then_some(Pick::B)).unwrap();
-        let value = |p: &Path| {
-            let t = Table::read(&fs::read(p).unwrap()).unwrap();
-            let vw = crate::rows::View::new(&t);
-            let l = vw.row_list_at(0, 4).unwrap();
-            crate::rows::tests::row_value(&t, l.row_at(1))
-        };
+        let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, row, _| (row == "B").then(|| "M2".to_string())).unwrap();
+        let value = |p: &Path| row_value(&Table::read(&fs::read(p).unwrap()).unwrap(), 1);
         assert_eq!(value(&rep.written[0]), 6);
         let saved = read_picks(&mods.join("00-Merged"));
         assert_eq!(saved.len(), 1);
-        assert_eq!((saved[0].incoming.as_deref(), saved[0].index), (Some("M2"), Some(1)));
+        assert_eq!((saved[0].row.as_str(), saved[0].what.as_str(), saved[0].choice.as_str()), ("B", "値", "M2"));
         // M2 switched off: its pick is not handed to M3 (M1, the winner, keeps the row)
         put(mods.join("M2/mod.ini"), b"romfs = off\n".to_vec());
         let none = Path::new("/nonexistent-capture");
@@ -1041,7 +1046,7 @@ mod tests {
         assert!(adopt_other_name(&mods, "zz-Merged").unwrap());
         let Refresh::Remade { report, .. } = refresh(&Dump::one(&dump), &mods, "zz-Merged", false, None, none).unwrap() else { panic!() };
         // M2's pick found nothing to answer while M2 was off, and is still there for when it is back
-        assert!(read_picks(&mods.join("zz-Merged")).iter().any(|p| p.incoming.as_deref() == Some("M2")));
+        assert!(read_picks(&mods.join("zz-Merged")).iter().any(|p| p.choice == "M2"));
         assert!(!mods.join("00-Merged").exists() && mods.join("zz-Merged").join(MARKER).is_file());
         assert_eq!(report.files[0].mods, vec!["M3", "M1"]);
         assert_eq!(value(&report.written[0]), 8);

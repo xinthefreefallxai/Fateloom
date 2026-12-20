@@ -4,7 +4,6 @@
 use fateloom::code::{self, build_of_mods, find_game_sites, read_game_sites};
 use fateloom::folder::{self, Dump, FolderReport, SavedPick, MARKER};
 use fateloom::host::{self, Host, Kind};
-use fateloom::merge3::Pick;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -364,8 +363,8 @@ pub struct ModLine {
     pub merged_mod: bool,
 }
 
-/// A pick the player made in the window: (file, row name, row number, the mod merged in at that step) -> pick.
-pub type Picks = HashMap<(String, String, usize, String), Pick>;
+/// A pick the player made in the window: (file, sheet, row, column) -> the chosen option (a mod's name, or "Keep both").
+pub type Picks = HashMap<(String, String, String, String), String>;
 
 pub struct ScanResult {
     pub mods: Vec<ModLine>,
@@ -386,13 +385,13 @@ pub struct ScanResult {
     pub ahead: Vec<String>,
 }
 
-fn pick_fn<'a>(picks: &'a Picks, saved: &'a [SavedPick]) -> impl Fn(&str, &str, usize, &str) -> Option<Pick> + 'a {
-    move |path: &str, row: &str, x: usize, incoming: &str| {
+fn pick_fn<'a>(picks: &'a Picks, saved: &'a [SavedPick]) -> impl Fn(&str, &str, &str, &str) -> Option<String> + 'a {
+    move |path: &str, sheet: &str, row: &str, what: &str| {
         picks
             .iter()
-            .find(|((p, r, i, m), _)| p.eq_ignore_ascii_case(path) && r == row && *i == x && m == incoming)
-            .map(|(_, w)| *w)
-            .or_else(|| saved.iter().rev().find(|p| p.fits(path, row, x, incoming)).map(|p| p.pick))
+            .find(|((p, sh, r, w), _)| p.eq_ignore_ascii_case(path) && sh == sheet && r == row && w == what)
+            .map(|(_, c)| c.clone())
+            .or_else(|| saved.iter().rev().find(|p| p.fits(path, sheet, row, what)).map(|p| p.choice.clone()))
     }
 }
 

@@ -929,6 +929,31 @@ pub(crate) mod tests {
         row(key, vec![s(name), n(v), list(l.iter().map(|x| s(x)).collect())])
     }
 
+    /// A one-sheet table of keyed rows (key, number); the first field (an id in older tests) is left out.
+    pub fn row_table(v: &[(u32, &str, u32)]) -> Table {
+        let rows = v.iter().map(|&(_, k, x)| r3(Some(k), k, x, &[])).collect();
+        table_of(&Sheets { extra: [0; 16], sheets: vec![sheet("表", rows)] })
+    }
+
+    fn rows_of(t: &Table) -> Vec<Row> {
+        match Sheets::read(t).unwrap().sheets.remove(0).body {
+            Body::Rows(r) => r,
+            Body::Groups(_) => unreachable!(),
+        }
+    }
+
+    /// Row `i`'s number.
+    pub fn row_value(t: &Table, i: usize) -> u32 {
+        match &rows_of(t)[i].cells[1] {
+            Val::Bytes(b) => u32::from_le_bytes(b[..4].try_into().unwrap()),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn row_keys(t: &Table) -> Vec<String> {
+        rows_of(t).iter().map(|r| r.key.clone().unwrap_or_default()).collect()
+    }
+
     #[test]
     fn writes_and_reads_back() {
         let mut grouped = sheet("グループ", Vec::new());
