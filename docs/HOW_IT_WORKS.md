@@ -61,13 +61,14 @@ point to the hook list, else `find_game_sites` looks in the folder of the game's
 
 | Program | Hook list | Source |
 |---|---|---|
-| ObeliskChamber | `tools/build/recomp/games/fefw/builds/<build>/main.sites` (release), `recomp/games/fefw/builds/<build>/main.sites` (checkout) | ObeliskChamber `game-build/scripts/make-release.ps1` |
-| fefw-recomp | `tools/build/recomp/games/fefw/main.sites` (release), `recomp/games/fefw/main.sites` (checkout), `fefw.sites` | fefw-recomp `game-build/scripts/make-release.ps1`, `game-build/release/fefw_build.py` |
-| EmblemWeave | `fefw.sites`, `engine/fefw-recomp/recomp/games/fefw/main.sites` (checkout) | EmblemWeave `apps/emblemweave/src/engine.rs` |
+| ObeliskChamber | `ObeliskChamber.sites`, else `tools/build/recomp/games/fefw/builds/<build>/main.sites` | ObeliskChamber `game-build/release/fefw_build.py` (write_lifted_sites), `game-build/scripts/make-release.ps1` |
+| fefw-recomp | `fefw.sites`, else `tools/build/recomp/games/fefw/main.sites` | fefw-recomp `game-build/release/fefw_build.py` (write_lifted_sites), `game-build/scripts/make-release.ps1` |
+| EmblemWeave | `fefw.sites` | EmblemWeave `apps/emblemweave/src/engine.rs` (copies it beside fefw.exe) |
 
-`fefw.sites` is the list the game was built with: the port's sites plus the sites the installed mods add. Sites a scanned mod
-lists are left out of it, so they count as that mod's, not the port's (a switched-off mod's sites are not left out). A list
-with an `@nsobid` line for another game version gives no sites.
+The list beside the exe is the one the game was built with: the port's sites, then the sites the installed mods add after a
+`# ---- added by mods` line. Fateloom reads only the part above that line. A list's game version is its `@nsobid` line, else
+a build ID in its heading comment, else its folder's name; a list for another version gives no sites. A build ID may be
+given as its start (16 or more hex digits).
 
 ## The merged mod
 
