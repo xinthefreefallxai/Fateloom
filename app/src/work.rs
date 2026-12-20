@@ -162,9 +162,8 @@ impl Settings {
             self.host = Choice::FefwRecomp;
         }
         let exe = dir.join(if fefw { "fefw.exe" } else { "ObeliskChamber.exe" });
-        if exe.is_file() {
-            self.exe = exe.display().to_string();
-        }
+        self.exe = if exe.is_file() { exe.display().to_string() } else { String::new() };
+        self.sites.clear();
         Ok(())
     }
 
@@ -175,20 +174,28 @@ impl Settings {
             return (Vec::new(), String::new());
         }
         let build = build_of_mods(scan);
+        let game = Some(PathBuf::from(self.exe.trim())).filter(|e| !e.as_os_str().is_empty()).and_then(|e| e.parent().map(Path::to_path_buf));
         let file = if !self.sites.trim().is_empty() {
             Some(PathBuf::from(self.sites.trim()))
         } else {
-            let game = Some(PathBuf::from(self.exe.trim())).filter(|e| !e.as_os_str().is_empty()).and_then(|e| e.parent().map(Path::to_path_buf));
-            game.and_then(|g| find_game_sites(self.kind(), &g, build.as_deref()))
+            game.as_deref().and_then(|g| find_game_sites(self.kind(), g, build.as_deref()))
         };
+        let program = self.program_name();
         match file {
-            None => (Vec::new(), "The game's own hook places are not checked: set the game's exe or its hook list on the Overview.".into()),
-            Some(f) => match read_game_sites(&f, build.as_deref(), scan) {
+            None if game.is_none() => (Vec::new(), format!("{program}'s own hook places are not checked: set its exe or its hook list on the Overview.")),
+            None => (Vec::new(), format!("{program}'s own hook places are not checked: no hook list was found beside its exe{}. Point to it on the Overview.",
+                                         if build.is_none() { " (your mods name no game version, or more than one)" } else { "" })),
+            Some(f) => match read_game_sites(&f, build.as_deref()) {
                 Ok(o) if o.is_empty() => (o, format!("{} has no hook places for the game version your mods are for.", f.display())),
                 Ok(o) => (o, format!("The game's own hook places: {}", f.display())),
                 Err(e) => (Vec::new(), e),
             },
         }
+    }
+
+    /// Whether the exe set is ObeliskChamber's (only it can capture code mods' table edits; the field may still hold fefw.exe).
+    pub fn obelisk_exe(&self) -> bool {
+        Path::new(self.exe.trim()).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("ObeliskChamber.exe"))
     }
 
     /// The program's name as players know it.
@@ -445,7 +452,7 @@ pub fn merge(s: &Settings, picks: &Picks) -> Result<MergeResult, String> {
         n != out && folder::part_on(d, "exefs") && folder::merge_tables_on(d) && fs::read_dir(d.join("exefs")).map(|rd| rd.flatten().any(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("dll")))).unwrap_or(false)
     });
     let (mut captured, mut capture_error) = (false, None);
-    if code_wanted && s.kind() == Kind::ObeliskChamber && !s.exe.trim().is_empty() {
+    if code_wanted && s.kind() == Kind::ObeliskChamber && s.obelisk_exe() {
         let exe = PathBuf::from(s.exe.trim());
         let run_dir = exe.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
         match folder::capture(&exe, &run_dir, &s.capture_dir()) {

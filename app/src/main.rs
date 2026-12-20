@@ -297,6 +297,11 @@ impl App {
                         let on = self.settings.host == *c;
                         let b = egui::Button::new(RichText::new(*name).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
                         if ui.add(b).on_hover_text(*what).clicked() && !on {
+                            // ObeliskChamber.exe and fefw.exe (shared by fefw-recomp and EmblemWeave) don't carry over to the other
+                            if (self.settings.host == Choice::ObeliskChamber) != (*c == Choice::ObeliskChamber) {
+                                self.settings.exe.clear();
+                                self.settings.sites.clear();
+                            }
                             self.settings.host = *c;
                             self.scan = None;
                         }
@@ -415,7 +420,7 @@ impl App {
                     if one { "it sorts" } else { "they sort" }
                 )).color(CRIMSON));
             }
-            if self.settings.kind() == Kind::ObeliskChamber && !self.settings.exe.trim().is_empty() {
+            if self.settings.kind() == Kind::ObeliskChamber && self.settings.obelisk_exe() {
                 ui.label(RichText::new("Weaving starts the game once without a window to record code mods' table edits (up to 2 minutes).").color(MUTED).small());
             }
             ui.horizontal(|ui| {
@@ -621,7 +626,7 @@ impl App {
                 if !m.about.is_empty() {
                     ui.label(RichText::new(&m.about).italics());
                 }
-                if m.hooks.is_empty() {
+                if obelisk && m.hooks.is_empty() {
                     ui.label(RichText::new(format!("No hooks of its own listed. Hooks on {}'s places only show while the game runs, unless the mod lists them in hooks.txt.", self.settings.program_name())).color(MUTED).small());
                 }
                 for h in &m.hooks {
