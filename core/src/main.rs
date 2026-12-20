@@ -3,16 +3,13 @@
 //!   fateloom-cli info <table.bin>...        sizes, pointer and label counts, the first labels
 //!   fateloom-cli roundtrip <folder>         reads and rewrites every table below the folder in memory and reports any whose
 //!                                               bytes differ (nothing is written)
-//!   fateloom-cli relayout <folder>          splits every table into objects, lays it out again and checks that the new
-//!                                               file reads back to the same objects (nothing is written)
+//!   fateloom-cli relayout <folder>          reads every table below the folder as sheets, writes it again in memory and checks
+//!                                               that it reads back the same (nothing is written)
 //!   fateloom-cli compare <dump.bin> <mod.bin>...   what each mod's copy changed against the dump's: added, removed and
 //!                                               changed objects
-//!   fateloom-cli rows <table.bin>           the row lists found in a table (start, row size, rows, first row names)
-//!   fateloom-cli diffrows <dump.bin> <mod.bin>     the mod's changes row by row: inserted rows (and the row they follow),
-//!                                               deleted rows and changed rows
-//!   fateloom-cli plan <dump.bin> <a.bin> <b.bin>   both mods against vanilla and each other: conflicts, rows merged field
-//!                                               by field, rows both changed the same way, added rows moved out of a group
-//!   fateloom-cli merge <dump.bin> <a.bin> <b.bin> <out.bin>   writes the merged table (A wins conflicts) to out.bin
+//!   fateloom-cli sheets <table.bin>         the sheets in a table: name, rows, columns
+//!   fateloom-cli merge <dump.bin> <out.bin> <mod.bin>... [--pick <sheet>|<row>|<column>=<mod.bin>]...
+//!                                               merges the mods' copies (the first wins conflicts unless picked) into out.bin
 //!   fateloom-cli relayout-one <in.bin> <out.bin>   writes a table laid out again, unchanged in content (a game test of
 //!                                               the writer on its own)
 
@@ -20,9 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use fateloom::model::{compare, Model};
-use fateloom::merge3::{plan, Conflict, Pick, Source};
-use fateloom::rows::{diff_lists, View};
-use fateloom::write::{merge_two, MIN_ROWS};
+use fateloom::sheet::{Body, Sheets};
 use fateloom::table::Table;
 
 fn tables_below(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -95,27 +90,27 @@ fn read_table(p: &str) -> Result<Table, String> {
 fn relayout(dir: &str) -> ExitCode {
     let mut files = Vec::new();
     tables_below(Path::new(dir), &mut files);
-    let (mut ok, mut bad) = (0, 0);
+    let (mut ok, mut bad, mut refused) = (0, 0, 0);
     for p in &files {
         let Ok(b) = std::fs::read(p) else { continue };
         if !Table::looks_like(&b) {
             continue;
         }
         let Ok(t) = Table::read(&b) else { continue };
-        let m = Model::from_table(&t);
-        let out = m.to_table().write();
-        match Table::read(&out) {
-            Ok(t2) => {
-                let m2 = Model::from_table(&t2);
-                let same = m2.objects.len() == m.objects.len()
-                    && m2.objects.iter().zip(&m.objects).all(|(x, y)| x.name == y.name && x.fields == y.fields && x.labelled == y.labelled);
-                if same {
-                    ok += 1;
-                } else {
-                    bad += 1;
-                    let first = m2.objects.iter().zip(&m.objects).position(|(x, y)| x.name != y.name || x.fields != y.fields);
-                    println!("CHANGED: {} ({} vs {} objects, first difference at object {:?})", p.display(), m.objects.len(), m2.objects.len(), first);
-                }
+        let s = match Sheets::read(&t) {
+            Ok(s) => s,
+            Err(e) => {
+                refused += 1;
+                println!("NOT AS SHEETS: {}: {e}", p.display());
+                continue;
+            }
+        };
+        let back = s.write().and_then(|t2| Table::read(&t2.write()).map_err(|e| e.to_string())).and_then(|t2| Sheets::read(&t2));
+        match back {
+            Ok(s2) if s2 == s => ok += 1,
+            Ok(_) => {
+                bad += 1;
+                println!("CHANGED: {}", p.display());
             }
             Err(e) => {
                 bad += 1;
@@ -123,7 +118,7 @@ fn relayout(dir: &str) -> ExitCode {
             }
         }
     }
-    println!("{ok} tables lay out again to the same objects, {bad} do not");
+    println!("{ok} tables lay out again to the same sheets, {bad} do not, {refused} don't read as sheets (merged as whole files)");
     if bad == 0 { ExitCode::SUCCESS } else { ExitCode::FAILURE }
 }
 
@@ -163,170 +158,99 @@ fn compare_cmd(base: &str, mods: &[String]) -> ExitCode {
 }
 
 
-fn rows_cmd(p: &str) -> ExitCode {
-    let t = match read_table(p) {
+fn sheets_cmd(p: &str) -> ExitCode {
+    let s = match read_table(p).and_then(|t| Sheets::read(&t)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{p}: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for sh in &s.sheets {
+        let groups = match &sh.body {
+            Body::Groups(g) => format!(" in {} groups", g.len()),
+            Body::Rows(_) => String::new(),
+        };
+        let cols: Vec<String> = sh.cols.iter().enumerate().map(|(i, c)| format!("{} ({})", c.label(i), c.type_name.as_deref().unwrap_or("?"))).collect();
+        println!("{}: {} rows{groups} of 0x{:x} bytes; {}", sh.name, sh.row_count(), sh.row_size, cols.join(", "));
+    }
+    ExitCode::SUCCESS
+}
+
+/// `merge <dump> <out> <mod>... [--pick <sheet>|<row>|<column>=<mod file>]...`: the first mod wins every conflict no pick answers.
+fn merge_cmd(args: &[String]) -> ExitCode {
+    let (base, out) = (&args[0], &args[1]);
+    let mut mods: Vec<String> = Vec::new();
+    let mut picks: Vec<(String, String, String, String)> = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        if args[i] == "--pick" {
+            let parsed = args.get(i + 1).and_then(|v| {
+                let (place, who) = v.rsplit_once('=')?;
+                let mut it = place.splitn(3, '|');
+                Some((it.next()?.to_string(), it.next()?.to_string(), it.next()?.to_string(), who.to_string()))
+            });
+            match parsed {
+                Some(p) => picks.push(p),
+                None => {
+                    eprintln!("usage: fateloom-cli merge <dump.bin> <out.bin> <mod.bin>... [--pick <sheet>|<row>|<column>=<mod.bin>]...");
+                    return ExitCode::from(2);
+                }
+            }
+            i += 2;
+        } else {
+            mods.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let t0 = match read_table(base) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
-    let t0 = std::time::Instant::now();
-    let v = View::new(&t);
-    eprintln!("view: {:?}, {} starts, {} slots", t0.elapsed(), v.starts.len(), v.slots.len());
-    let lists = v.row_lists(MIN_ROWS);
-    eprintln!("row lists: {:?}", t0.elapsed());
-    for l in lists {
-        let names: Vec<String> = (0..l.count.min(4)).map(|i| v.row_name(l.row_at(i), l.stride)).collect();
-        println!("0x{:x}: {} rows of 0x{:x} bytes; {}", l.start, l.count, l.stride, names.join(", "));
-    }
-    ExitCode::SUCCESS
-}
-
-fn diffrows_cmd(base: &str, m: &str) -> ExitCode {
-    let (ta, tb) = match (read_table(base), read_table(m)) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let (va, vb) = (View::new(&ta), View::new(&tb));
-    let (la, lb) = (va.row_lists(MIN_ROWS), vb.row_lists(MIN_ROWS));
-    // pair the lists in order, by row size
-    let mut j = 0;
-    for a in &la {
-        let Some(k) = lb[j..].iter().position(|b| b.stride == a.stride) else {
-            println!("list 0x{:x} ({} rows of 0x{:x}): not found in the mod", a.start, a.count, a.stride);
-            continue;
-        };
-        let b = &lb[j + k];
-        j += k + 1;
-        let d = diff_lists(&va, a, &vb, b);
-        if d.inserted.is_empty() && d.deleted.is_empty() && d.changed.is_empty() {
-            continue;
-        }
-        println!("list of 0x{:x}-byte rows ({} in the dump, {} in the mod): {} same, {} inserted, {} deleted, {} changed",
-                 a.stride, d.rows_base, d.rows_mod, d.same, d.inserted.len(), d.deleted.len(), d.changed.len());
-        for (_, n, after) in d.inserted.iter().take(30) {
-            println!("  + {n}   (after {})", after.as_deref().unwrap_or("the start"));
-        }
-        for (_, n) in d.deleted.iter().take(15) {
-            println!("  - {n}");
-        }
-        for (_, _, n) in d.changed.iter().take(30) {
-            println!("  ~ {n}");
-        }
-    }
-    ExitCode::SUCCESS
-}
-
-fn plan_cmd(base: &str, a: &str, b: &str) -> ExitCode {
-    let (t0, ta, tb) = match (read_table(base), read_table(a), read_table(b)) {
-        (Ok(x), Ok(y), Ok(z)) => (x, y, z),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let (v0, va, vb) = (View::new(&t0), View::new(&ta), View::new(&tb));
-    let (l0, la, lb) = (v0.row_lists(MIN_ROWS), va.row_lists(MIN_ROWS), vb.row_lists(MIN_ROWS));
-    let (mut ja, mut jb) = (0, 0);
-    for l in &l0 {
-        let fa = la[ja..].iter().position(|x| x.stride == l.stride);
-        let fb = lb[jb..].iter().position(|x| x.stride == l.stride);
-        let (Some(ka), Some(kb)) = (fa, fb) else { continue };
-        let (xa, xb) = (&la[ja + ka], &lb[jb + kb]);
-        ja += ka + 1;
-        jb += kb + 1;
-        let p = plan(&v0, l, &va, xa, &vb, xb);
-        let from_a = p.rows.iter().filter(|r| matches!(r, Source::A(_))).count();
-        let from_b = p.rows.iter().filter(|r| matches!(r, Source::B(_))).count();
-        if from_a == 0 && from_b == 0 && p.field_merges.is_empty() && p.conflicts.is_empty() {
-            continue;
-        }
-        println!("list of 0x{:x}-byte rows: {} vanilla -> {} merged ({} rows from A, {} from B, {} changed the same way by both, {} merged field by field, {} added by both and kept once, {} conflicts)",
-                 l.stride, l.count, p.rows.len(), from_a, from_b, p.agreed, p.field_merges.len(), p.duplicates, p.conflicts.len());
-        let vname = |x: usize| v0.row_name(l.row_at(x as u64), l.stride);
-        for c in &p.conflicts {
-            match c {
-                Conflict::SameField(x, f) => println!("  CONFLICT: both changed {} at field(s) {:x?} differently (A kept unless picked: row {x})", vname(*x), f),
-                Conflict::ChangedDeleted(x, who) => println!("  CONFLICT: {} deleted {}, the other mod changed it (change kept unless picked: row {x})", who, vname(*x)),
+    let mut named = Vec::new();
+    for m in &mods {
+        match read_table(m) {
+            Ok(t) => named.push((m.clone(), t)),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
             }
         }
-        for (x, _) in &p.field_merges {
-            println!("  merged field by field: {}", vname(*x));
-        }
-        for (from, to, g) in &p.moved {
-            println!("  moved B's added rows from after {} to after {} (out of group {g})",
-                     from.map(vname).unwrap_or_default(), to.map(vname).unwrap_or_default());
-        }
     }
-    ExitCode::SUCCESS
-}
-
-/// Vanilla's lists paired with A's and B's (in order, by row size).
-fn parse_pick(t: &str) -> Option<Pick> {
-    match t.to_ascii_lowercase().as_str() {
-        "a" => Some(Pick::A),
-        "b" => Some(Pick::B),
-        "both" => Some(Pick::Both),
-        _ => None,
-    }
-}
-
-/// `merge <dump> <a> <b> <out> [--all a|b|both] [--pick <row>=a|b|both]...`: a row is the vanilla row's number or name as
-/// `plan` prints it; --all answers every conflict no --pick names.
-fn merge_cmd(args: &[String]) -> ExitCode {
-    let (base, a, b, out) = (&args[0], &args[1], &args[2], &args[3]);
-    let mut all: Option<Pick> = None;
-    let mut picks: Vec<(String, Pick)> = Vec::new();
-    let mut i = 4;
-    while i < args.len() {
-        let ok = match (args[i].as_str(), args.get(i + 1)) {
-            ("--all", Some(v)) => parse_pick(v).map(|p| all = Some(p)).is_some(),
-            ("--pick", Some(v)) => v.rsplit_once('=').and_then(|(r, w)| Some(picks.push((r.to_string(), parse_pick(w)?)))).is_some(),
-            _ => false,
-        };
-        if !ok {
-            eprintln!("usage: fateloom-cli merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]...");
-            return ExitCode::from(2);
-        }
-        i += 2;
-    }
-    let (t0, ta, tb) = match (read_table(base), read_table(a), read_table(b)) {
-        (Ok(x), Ok(y), Ok(z)) => (x, y, z),
-        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-            eprintln!("{e}");
+    let choose = |sheet: &str, row: &str, what: &str| picks.iter().rev().find(|p| p.0 == sheet && p.1 == row && p.2 == what).map(|p| p.3.clone());
+    let (merged, conflicts) = match fateloom::merge::merge_tables(&t0, &named, &choose) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("not merged: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let choose = |name: &str, x: usize| picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == name).map(|(_, w)| *w).or(all);
-    let (merged, r) = merge_two(&t0, &ta, &tb, &choose);
-    for c in &r.conflicts {
-        match c.picked {
-            Some(w) => println!("  {} (row {}): {}; picked {:?}", c.row, c.index, c.what, w),
-            None => println!("  CONFLICT {} (row {}): {}; default kept", c.row, c.index, c.what),
-        }
+    for c in &conflicts {
+        println!("  {}{}|{}|{}: {} -> {}", if c.picked { "" } else { "CONFLICT " }, c.sheet, c.row, c.what, c.options.join(" / "), c.chosen);
     }
     let bytes = merged.write();
-    if let Err(e) = Table::read(&bytes) {
-        eprintln!("the merged table does not read back: {e}");
-        return ExitCode::FAILURE;
-    }
     if let Err(e) = std::fs::write(out, &bytes) {
         eprintln!("{out}: {e}");
         return ExitCode::FAILURE;
     }
-    let picked = r.conflicts.iter().filter(|c| c.picked.is_some()).count();
-    println!("{out}: {} bytes, {} lists merged, {picked} conflicts picked, {} left (default kept)", bytes.len(), r.lists, r.conflicts.len() - picked);
+    let picked = conflicts.iter().filter(|c| c.picked).count();
+    println!("{out}: {} bytes, {picked} conflicts picked, {} left to the first mod", bytes.len(), conflicts.len() - picked);
     ExitCode::SUCCESS
 }
 
 fn relayout_one(inp: &str, out: &str) -> ExitCode {
     match read_table(inp) {
         Ok(t) => {
-            let b = Model::from_table(&t).to_table().write();
+            let b = match Sheets::read(&t).and_then(|s| s.write()) {
+                Ok(t2) => t2.write(),
+                Err(e) => {
+                    eprintln!("{inp}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
             match std::fs::write(out, &b) {
                 Ok(()) => {
                     println!("{out}: {} bytes ({} before)", b.len(), t.write().len());
@@ -495,14 +419,14 @@ fn code_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...`
+/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...`
 fn merge_folder_cmd(args: &[String]) -> ExitCode {
     use fateloom::folder::{merge_folder, Dump, Outcome};
     let (dump, mods) = (&args[0], &args[1]);
     let (mut out, mut first_wins, mut write, mut all) = (None::<String>, true, true, None);
     let mut dll_dir: Option<String> = None;
     let mut patch: Option<String> = None;
-    let mut picks: Vec<(String, Pick)> = Vec::new();
+    let mut picks: Vec<(String, String, String, String, String)> = Vec::new();
     let mut i = 2;
     while i < args.len() {
         let (k, v) = (args[i].as_str(), args.get(i + 1));
@@ -512,12 +436,18 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
             ("--out", Some(v)) => { out = Some(v.clone()); 2 }
             ("--dll-edits", Some(v)) => { dll_dir = Some(v.clone()); 2 }
             ("--patch", Some(v)) => { patch = Some(v.clone()); 2 }
-            ("--all", Some(v)) => match parse_pick(v) { Some(p) => { all = Some(p); 2 } None => 0 },
-            ("--pick", Some(v)) => match v.rsplit_once('=').and_then(|(r, w)| Some((r.to_string(), parse_pick(w)?))) { Some(p) => { picks.push(p); 2 } None => 0 },
+            ("--all", Some(v)) => { all = Some(v.clone()); 2 }
+            ("--pick", Some(v)) => {
+                let parsed = v.rsplit_once('=').and_then(|(place, who)| {
+                    let mut it = place.splitn(4, '|');
+                    Some((it.next()?.to_string(), it.next()?.to_string(), it.next()?.to_string(), it.next()?.to_string(), who.to_string()))
+                });
+                match parsed { Some(p) => { picks.push(p); 2 } None => 0 }
+            }
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: fateloom-cli merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]...");
+            eprintln!("usage: fateloom-cli merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...");
             return ExitCode::from(2);
         }
         i += step;
@@ -537,8 +467,14 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     }
     // --pick and --all answer first; a conflict they leave open gets the pick the last merge used for it (picks.tsv)
     let saved = fateloom::folder::read_picks(&Path::new(mods).join(&out));
-    let choose = |path: &str, row: &str, x: usize, incoming: &str| {
-        picks.iter().rev().find(|(r, _)| *r == x.to_string() || r == row).map(|(_, w)| *w).or(all).or_else(|| saved.iter().rev().find(|p| p.fits(path, row, x, incoming)).map(|p| p.pick))
+    let choose = |path: &str, sheet: &str, row: &str, what: &str| {
+        picks
+            .iter()
+            .rev()
+            .find(|p| p.0.eq_ignore_ascii_case(path) && p.1 == sheet && p.2 == row && p.3 == what)
+            .map(|p| p.4.clone())
+            .or_else(|| all.clone())
+            .or_else(|| saved.iter().rev().find(|p| p.fits(path, sheet, row, what)).map(|p| p.choice.clone()))
     };
     let rep = match merge_folder(&Dump::new(Path::new(dump), patch.as_deref().map(Path::new)), Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose) {
         Ok(r) => r,
@@ -553,14 +489,11 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     }
     for f in &rep.files {
         match &f.outcome {
-            Outcome::Merged { steps } => {
-                let n: usize = steps.iter().map(|(_, c)| c.len()).sum();
-                println!("  merged {} ({}): {} conflict(s)", f.path, f.mods.join(" + "), n);
-                for (m, cs) in steps {
-                    for c in cs {
-                        let how = c.picked.map(|w| format!("picked {w:?}")).unwrap_or_else(|| "earlier mod kept".into());
-                        println!("    with {m}: {} (row {}): {}; {how}", c.row, c.index, c.what);
-                    }
+            Outcome::Merged { conflicts } => {
+                println!("  merged {} ({}): {} conflict(s)", f.path, f.mods.join(" + "), conflicts.len());
+                for c in conflicts {
+                    let how = if c.picked { "picked" } else { "the winning mod's" };
+                    println!("    {}|{}|{}|{}: {} -> {} ({how})", f.path, c.sheet, c.row, c.what, c.options.join(" / "), c.chosen);
                 }
             }
             Outcome::WholeFile { why, used } => println!("  not merged {} ({}): {why}; the game uses {used}'s", f.path, f.mods.join(", ")),
@@ -693,23 +626,35 @@ fn main() -> ExitCode {
             }
         };
         args.drain(i..i + 2);
-        fateloom::host::set(fateloom::host::Host { kind, ..Default::default() });
+        // an emulator's own list of switched-off mods, read for the mods folder the command works on
+        let mods = match args.first().map(String::as_str) {
+            Some("merge-folder" | "refresh") => args.get(2),
+            Some("code") => args.get(1),
+            _ => None,
+        };
+        match mods {
+            Some(m) => {
+                let note = fateloom::host::apply(kind, Path::new(m));
+                if !note.is_empty() {
+                    eprintln!("{note}");
+                }
+            }
+            None => fateloom::host::set(fateloom::host::Host { kind, ..Default::default() }),
+        }
     }
     match args.first().map(String::as_str) {
         Some("info") if args.len() > 1 => info(&args[1..]),
         Some("roundtrip") if args.len() == 2 => roundtrip(&args[1]),
         Some("relayout") if args.len() == 2 => relayout(&args[1]),
-        Some("rows") if args.len() == 2 => rows_cmd(&args[1]),
-        Some("diffrows") if args.len() == 3 => diffrows_cmd(&args[1], &args[2]),
-        Some("plan") if args.len() == 4 => plan_cmd(&args[1], &args[2], &args[3]),
-        Some("merge") if args.len() >= 5 => merge_cmd(&args[1..]),
+        Some("sheets") if args.len() == 2 => sheets_cmd(&args[1]),
+        Some("merge") if args.len() >= 4 => merge_cmd(&args[1..]),
         Some("relayout-one") if args.len() == 3 => relayout_one(&args[1], &args[2]),
         Some("refresh") if args.len() >= 3 => refresh_cmd(&args[1..]),
         Some("merge-folder") if args.len() >= 3 => merge_folder_cmd(&args[1..]),
         Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: fateloom-cli info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | rows <table.bin> | diffrows <dump.bin> <mod.bin> | plan <dump.bin> <a.bin> <b.bin> | merge <dump.bin> <a.bin> <b.bin> <out.bin> [--all a|b|both] [--pick <row>=a|b|both]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all a|b|both] [--pick <row>=a|b|both]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
+            eprintln!("usage: fateloom-cli info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | sheets <table.bin> | merge <dump.bin> <out.bin> <mod.bin>... [--pick <sheet>|<row>|<column>=<mod.bin>]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
             ExitCode::from(2)
         }
     }

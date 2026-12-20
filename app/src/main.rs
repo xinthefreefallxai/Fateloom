@@ -11,7 +11,6 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, Ri
 use fateloom::code::kind_words;
 use fateloom::folder::Outcome;
 use fateloom::host::Kind;
-use fateloom::merge3::Pick;
 use std::sync::mpsc::{channel, Receiver};
 use theme::*;
 use work::{Choice, MergeResult, Picks, ScanResult, Settings};
@@ -47,6 +46,8 @@ struct App {
     picks: Picks,
     /// Picks changed since the last scan: the preview is out of date.
     picks_dirty: bool,
+    /// The mods folder and program the picks were made for: picks never carry over to another folder.
+    picks_for: String,
     busy: Option<&'static str>,
     rx: Option<Receiver<Done>>,
     status: Option<(bool, String)>,
@@ -65,7 +66,7 @@ impl App {
             cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
         };
         let settings = Settings::load();
-        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
+        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, picks_for: String::new(), busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
         app.emulator_open = app.settings.host.is_emulator();
         if app.settings.check().is_ok() {
             app.start_scan(&cc.egui_ctx);
@@ -94,16 +95,29 @@ impl App {
 
     fn poll(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.rx else { return };
-        let Ok(done) = rx.try_recv() else { return };
+        let done = match rx.try_recv() {
+            Ok(d) => d,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            // the worker stopped without an answer (it crashed): say so, and let the player go on
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.rx = None;
+                self.busy = None;
+                self.status = Some((false, "Something went wrong while working on your mods. The merged mod may be left as it was or not finished: read your mods again to see. Please report it with the names of your mods.".into()));
+                return;
+            }
+        };
         self.rx = None;
         self.busy = None;
         match done {
             Done::Scan(Ok(r)) => {
+                let for_now = format!("{:?}|{}", self.settings.host, work::clean(&self.settings.mods));
+                if for_now != self.picks_for {
+                    self.picks.clear();
+                    self.picks_for = for_now;
+                }
                 // the picks the merged mod was made with show as chosen until the player changes them
                 for sp in &r.saved_picks {
-                    if let (Some(m), Some(i)) = (&sp.incoming, sp.index) {
-                        self.picks.entry((sp.path.clone(), sp.row.clone(), i, m.clone())).or_insert(sp.pick);
-                    }
+                    self.picks.entry((sp.path.clone(), sp.sheet.clone(), sp.row.clone(), sp.what.clone())).or_insert(sp.choice.clone());
                 }
                 self.status = Some((true, format!("Read {} mods. {}", r.mods.iter().filter(|m| !m.merged_mod).count(), r.host_note).trim_end().to_string()));
                 self.scan = Some(r);
@@ -284,8 +298,11 @@ impl App {
                 }
                 let emu_on = self.settings.host.is_emulator();
                 let b = egui::Button::new(RichText::new("Emulator").color(if emu_on { DEEP } else { PARCH })).fill(if emu_on { GOLD } else { PANEL_HI });
-                if ui.add(b).on_hover_text("Eden's Switch 2 forks: Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii and others").clicked() && !emu_on {
+                if ui.add_enabled(self.busy.is_none(), b).on_hover_text("Eden's Switch 2 forks: Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii and others").clicked() && !emu_on {
                     self.emulator_open = true;
+                    // a PC port's exe and hook list mean nothing to the emulator
+                    self.settings.exe.clear();
+                    self.settings.sites.clear();
                     self.settings.host = Choice::EdenFamily;
                     self.scan = None;
                 }
@@ -296,7 +313,7 @@ impl App {
                     for (c, name, what, _) in &work::RECOMPS {
                         let on = self.settings.host == *c;
                         let b = egui::Button::new(RichText::new(*name).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
-                        if ui.add(b).on_hover_text(*what).clicked() && !on {
+                        if ui.add_enabled(self.busy.is_none(), b).on_hover_text(*what).clicked() && !on {
                             // ObeliskChamber.exe and fefw.exe (shared by fefw-recomp and EmblemWeave) don't carry over to the other
                             if (self.settings.host == Choice::ObeliskChamber) != (*c == Choice::ObeliskChamber) {
                                 self.settings.exe.clear();
@@ -323,7 +340,7 @@ impl App {
                 subheading(ui, "Your folders");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.settings.host.is_emulator() {
-                        if ui.button("Find my mods folder").on_hover_text("Looks in the emulator's usual folders for this game's mods").clicked() {
+                        if ui.add_enabled(self.busy.is_none(), egui::Button::new("Find my mods folder")).on_hover_text("Looks in the emulator's usual folders for this game's mods").clicked() {
                             let found = Settings::find_emulator_mods(self.settings.kind());
                             match found.first() {
                                 Some(p) => {
@@ -376,14 +393,14 @@ impl App {
         };
         let merged_files = s.tables.files.iter().filter(|f| matches!(f.outcome, Outcome::Merged { .. })).count();
         let whole = s.tables.files.len() - merged_files;
-        let conflicts: usize = s.tables.files.iter().map(|f| match &f.outcome { Outcome::Merged { steps } => steps.iter().map(|(_, c)| c.len()).sum(), _ => 0 }).sum();
+        let conflicts: usize = s.tables.files.iter().map(|f| match &f.outcome { Outcome::Merged { conflicts } => conflicts.len(), _ => 0 }).sum();
         let code_clash = s.code.shared_sites.len() + s.code.byte_clashes.len() + s.code.patches_over_sites.len();
         card(ui, |ui| {
             subheading(ui, "What Fateloom found");
             ui.horizontal_wrapped(|ui| {
                 stat(ui, s.mods.iter().filter(|m| !m.merged_mod).count(), "mods", PARCH);
                 stat(ui, merged_files, "tables to weave", TEAL);
-                stat(ui, conflicts, "rows two mods change", if conflicts > 0 { GOLD } else { SAGE });
+                stat(ui, conflicts, "places mods disagree", if conflicts > 0 { GOLD } else { SAGE });
                 stat(ui, whole, "files that can't be merged", if whole > 0 { GOLD } else { SAGE });
                 stat(ui, code_clash, "code clashes", if code_clash > 0 { CRIMSON } else { SAGE });
             });
@@ -396,8 +413,7 @@ impl App {
         let (state, color) = match &s.merged {
             None => (format!("No merged mod yet. Weaving writes {out} into your mods folder."), MUTED),
             Some(None) => (format!("{out} is up to date with your mods."), SAGE),
-            Some(Some(why)) if self.settings.kind() == Kind::ObeliskChamber => (format!("{out} is out of date: {why}. Weave again, or the game will leave it out."), GOLD),
-            Some(Some(why)) => (format!("{out} is out of date: {why}. Weave again: until then the game still uses the old merge."), GOLD),
+            Some(Some(why)) => (format!("{out} is out of date: {why}. Weave again so it matches your mods."), GOLD),
         };
         let mut do_merge = false;
         let mut do_remove = false;
@@ -425,8 +441,12 @@ impl App {
             }
             ui.horizontal(|ui| {
                 let label = if s.merged.is_some() { "Weave again" } else { "Weave" };
-                do_merge = ui.add_enabled(self.busy.is_none() && merged_files > 0, egui::Button::new(RichText::new(label).color(DEEP)).fill(GOLD)).clicked();
-                if merged_files == 0 {
+                // code mods' table edits are only known after the game records them, so weaving can find clashes the preview can't
+                let record_first = s.code_wants_tables && !s.capture_used;
+                do_merge = ui.add_enabled(self.busy.is_none() && (merged_files > 0 || record_first), egui::Button::new(RichText::new(label).color(DEEP)).fill(GOLD)).clicked();
+                if merged_files == 0 && record_first {
+                    ui.label(RichText::new("No clash found in data mods yet. Code mods' table edits are only known once weaving records them.").color(MUTED));
+                } else if merged_files == 0 {
                     ui.label(RichText::new("No table is changed by two or more mods: nothing to weave.").color(MUTED));
                 }
                 if s.merged.is_some() {
@@ -479,7 +499,7 @@ impl App {
 
     fn tables_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         heading(ui, "Data tables");
-        ui.label(RichText::new("Tables two or more mods change. Rows only one mod touches are all kept. Where two mods change the same row, choose which wins, or keep both (the second mod's row goes below the first one's group).").color(MUTED));
+        ui.label(RichText::new("Tables two or more mods change. Every change only one mod makes is kept, and so is every row a mod adds. Where mods change the same value in different ways, choose whose version is used. For rows without a name of their own (like AssetTable's) you can also keep every version: the winning mod's goes lowest, where the game looks last and it wins.").color(MUTED));
         if self.picks_dirty {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Your choices changed: the preview below is from before them.").color(GOLD));
@@ -494,7 +514,7 @@ impl App {
                 ui.label(RichText::new("No file is in two or more mods. Nothing to weave.").color(SAGE));
             });
         }
-        let mut changes: Vec<((String, String, usize, String), Option<Pick>)> = Vec::new();
+        let mut changes: Vec<((String, String, String, String), String)> = Vec::new();
         for f in &s.tables.files {
             card(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -507,36 +527,44 @@ impl App {
                     Outcome::WholeFile { why, used } => {
                         ui.label(RichText::new(format!("Can't be merged ({why}): {used}'s copy is used.")).color(GOLD));
                     }
-                    Outcome::Merged { steps } => {
-                        let n: usize = steps.iter().map(|(_, c)| c.len()).sum();
-                        if n == 0 {
-                            ui.label(RichText::new("Woven without conflicts: every mod's rows are kept.").color(SAGE));
+                    Outcome::Merged { conflicts } => {
+                        if conflicts.is_empty() {
+                            ui.label(RichText::new("Woven without conflicts: every mod's changes are kept.").color(SAGE));
                         }
-                        for (k, (incoming, cs)) in steps.iter().enumerate() {
-                            let ahead = f.mods[..=k].join(" + ");
-                            for c in cs {
-                                let key = (f.path.clone(), c.row.clone(), c.index, incoming.clone());
-                                let cur = self.picks.get(&key).copied();
-                                ui.add_space(4.0);
-                                Frame::new().fill(DEEP).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(RichText::new(format!("{}  (row {})", c.row, c.index)).font(egui::FontId::new(17.0, theme::bold())));
-                                    ui.label(RichText::new(format!("{} and {}: {}", ahead, incoming, c.what)).color(MUTED));
-                                    ui.horizontal(|ui| {
-                                        let opts = [(Some(Pick::A), format!("{ahead} wins")), (Some(Pick::B), format!("{incoming} wins")), (Some(Pick::Both), "Keep both".to_string())];
-                                        for (p, label) in opts {
-                                            let on = cur == p || (cur.is_none() && p == Some(Pick::A));
-                                            let b = egui::Button::new(RichText::new(label).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
-                                            if ui.add(b).clicked() && cur != p {
-                                                changes.push((key.clone(), p));
+                        for c in conflicts {
+                            let key = (f.path.clone(), c.sheet.clone(), c.row.clone(), c.what.clone());
+                            // a pick for a mod that is not in this conflict now (switched off) shows as not chosen
+                            let cur = self.picks.get(&key).cloned().filter(|p| c.options.contains(p));
+                            ui.add_space(4.0);
+                            Frame::new().fill(DEEP).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(RichText::new(format!("{}  ·  {}", c.sheet, c.row)).font(egui::FontId::new(17.0, theme::bold())));
+                                let what = match c.what.as_str() {
+                                    "whole row" => "one mod removes this row, another changes it".to_string(),
+                                    "added row" => "mods add a row with this name in different ways".to_string(),
+                                    w => format!("{w}: changed in different ways"),
+                                };
+                                ui.label(RichText::new(what).color(MUTED));
+                                ui.horizontal_wrapped(|ui| {
+                                    for (i, opt) in c.options.iter().enumerate() {
+                                        let label = match c.values.get(i).filter(|v| !v.is_empty()) {
+                                            Some(v) => {
+                                                let v: String = if v.chars().count() > 40 { v.chars().take(39).chain(std::iter::once('…')).collect() } else { v.clone() };
+                                                format!("{opt}: {v}")
                                             }
+                                            None => opt.clone(),
+                                        };
+                                        let on = cur.as_deref() == Some(opt.as_str()) || (cur.is_none() && i == 0);
+                                        let b = egui::Button::new(RichText::new(label).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
+                                        if ui.add(b).clicked() && !on {
+                                            changes.push((key.clone(), opt.clone()));
                                         }
-                                        if cur.is_none() {
-                                            ui.label(RichText::new(format!("(not chosen yet: {ahead} wins)")).color(MUTED).small());
-                                        }
-                                    });
+                                    }
+                                    if cur.is_none() {
+                                        ui.label(RichText::new(format!("(not chosen yet: {} wins)", c.options[0])).color(MUTED).small());
+                                    }
                                 });
-                            }
+                            });
                         }
                     }
                 }
@@ -558,14 +586,7 @@ impl App {
             ui.label(RichText::new("Code mods' table edits are not in this preview: set ObeliskChamber.exe on the Overview and Weave to record them.").color(MUTED).small());
         }
         for (k, p) in changes {
-            match p {
-                Some(p) => {
-                    self.picks.insert(k, p);
-                }
-                None => {
-                    self.picks.remove(&k);
-                }
-            }
+            self.picks.insert(k, p);
             self.picks_dirty = true;
         }
     }

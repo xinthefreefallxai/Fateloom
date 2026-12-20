@@ -8,8 +8,11 @@
    - fefw-recomp and EmblemWeave: use **Fill from fefw.ini**.
 4. Set the game's RomFS folder from your own copy of the game. In the Eden family, right-click the game, then **Dump RomFS**.
 5. Press **Read mods** and look through the pages:
-   - **Data tables** lists every table two mods change. Where two mods change the same row, pick which one wins, or **Keep both**.
-     Keep both adds the second mod's row as a new line below the first mod's group of rows.
+   - **Data tables** lists every table two or more mods change, and every place where they disagree: the same value set two
+     ways, a row one mod removes and another changes, or the same new row added in different ways. Each place shows every
+     mod's value; pick the one to use. Until you pick, the mod that wins files in your load order wins. For rows without a name
+     of their own (for example AssetTable's), **Keep both** keeps every mod's version, the winning one lowest.
+     Any number of mods can change one table: everything only one of them changes or adds is kept.
    - **Code and hooks** lists where code patches and hooks clash.
 6. Press **Weave**. Fateloom names the merged mod so that it wins those files over the single mods:
 
@@ -25,15 +28,16 @@ What merges and what doesn't:
 - Tables (`GameData/*.bin`) are compared row by row against the game's own copy. Every row that only one mod changes or adds
   is kept.
 - Other files (models, textures, sound) can't be merged. Fateloom says which mod's copy is used.
+- A table Fateloom can't read is not merged either: one mod's copy is used, and Fateloom says so.
 
 After you add, remove or switch mods, open Fateloom and weave again. The Overview says when the merged mod is out of date.
-ObeliskChamber also checks at every start and leaves out a merged mod that no longer fits.
+A future ObeliskChamber version will also check at every start and leave out a merged mod that no longer fits.
 
 ## Command line
 
 `fateloom-cli` does the same from a terminal. Add `--plays-on yuzu` (Eden family), `--plays-on fefw-recomp` or
-`--plays-on emblemweave` when you don't play on ObeliskChamber. The flag sets that program's rules only: the command line
-doesn't read the emulator's list of switched-off mods.
+`--plays-on emblemweave` when you don't play on ObeliskChamber. With `--plays-on yuzu`, the emulator's list of switched-off
+mods is read too.
 
 ```
 fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
@@ -45,8 +49,10 @@ fateloom-cli refresh <game romfs> <mods folder>                    merge again i
 
 - **Code mods (DLLs) that edit tables are merged too.** Set ObeliskChamber.exe in the app, or pass `refresh ... --exe <ObeliskChamber.exe>`,
   and the game starts once without a window to record each DLL's edits. A DLL that edits no table has no part in the merge.
+  This needs an ObeliskChamber version that can record them; with an older one, Fateloom merges the data mods only and says
+  so, and the DLLs keep making their edits while the game runs.
 - **`[fs] mod_priority = last`:** the merged mod is named `zz-Merged`. On the command line, add `--last-wins`.
-- **The start-up check:** when a mod the merge was made from is gone or switched off, has another copy of a merged file, a mod
+- **The start-up check (future ObeliskChamber version):** when a mod the merge was made from is gone or switched off, has another copy of a merged file, a mod
   with files was added, or a DLL whose edits it holds is not loaded or was updated, the game leaves the merged mod out for
   that start and says so on screen. A changed settings file of a code mod is only seen when you weave again.
 
@@ -57,11 +63,12 @@ fateloom-cli refresh <game romfs> <mods folder>                    merge again i
   made against) and the DLL edits it holds (`dll_edits.tsv`).
 - Weaving again (or `refresh`) makes it again when a mod is added, removed or switched, a merged file changes, or a code mod's DLL or settings
   change.
-- ObeliskChamber checks the record at every start (mods, the merged files' copies, the DLLs) and does not use a merged mod that
+- A future ObeliskChamber version checks the record at every start (mods, the merged files' copies, the DLLs) and does not use a merged mod that
   no longer fits.
 
 ## Troubleshooting
 
+- **"looks like a single mod or the game's own folder"**: pick the folder that holds your mods, not one mod or the game.
 - **"Choose the game's own folder inside the emulator's mods folder"**: pick the folder named by the game's 16-character title
   id (inside `load`), not `load` itself.
 - **A mod sorts ahead of (or after) the merged mod**: rename it as the warning says. Otherwise its own copy of a merged file wins

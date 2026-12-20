@@ -1,34 +1,38 @@
 // Writes a small made-up game RomFS and mods folder for trying Fateloom (screenshots, by-hand checks): no game data.
 // cargo run --example demo_mods -- <folder>  ->  <folder>/romfs, <folder>/mods
-use fateloom::table::{Label, Table};
-use std::collections::HashMap;
+use fateloom::sheet::{Body, Col, Row, Sheet, Sheets, Val};
+use fateloom::table::Table;
 use std::fs;
 use std::path::Path;
 
+/// A one-sheet table shaped like the game's (a key, a name and a number per row): made up, not the game's.
 fn row_table(rows: &[(u64, &str, u64)]) -> Table {
-    let stride = 32u64;
-    let data_len = rows.len() as u64 * stride + 16;
-    let n_ptr = rows.len() as u64 + 1;
-    let labels = vec![Label { at: (data_len - 16) as u32, name: "ROOT".into() }];
-    let pool = data_len + n_ptr * 8 + 8;
-    let mut names = b"ROOT\0".to_vec();
-    let mut data = Vec::new();
-    let mut pointers = Vec::new();
-    for (id, name, val) in rows {
-        data.extend_from_slice(&id.to_le_bytes());
-        pointers.push(data.len() as u64);
-        data.extend_from_slice(&(pool + names.len() as u64).to_le_bytes());
-        names.extend_from_slice(name.as_bytes());
-        names.push(0);
-        data.extend_from_slice(&val.to_le_bytes());
-        data.extend_from_slice(&0u64.to_le_bytes());
-    }
-    data.extend_from_slice(&(rows.len() as u64).to_le_bytes());
-    pointers.push(data.len() as u64);
-    data.extend_from_slice(&0u64.to_le_bytes());
-    let mut offs = HashMap::new();
-    offs.insert("ROOT", 0u64);
-    let t = Table::with_names([0; 16], data, pointers, labels, names, &offs);
+    let col = |n: &str, t: &str, size, off| Col { name: Some(n.into()), type_name: Some(t.into()), flags: 0, size, off };
+    let rows = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &(id, name, val))| Row {
+            key: Some(name.to_string()),
+            labelled: true,
+            f12: 1,
+            f14: 0,
+            line: 10 + i as u16,
+            cells: vec![Val::Str(Some(name.trim_start_matches("IID_").to_string())), Val::Bytes((val as u32).to_le_bytes().to_vec()), Val::Bytes((id as u32).to_le_bytes().to_vec())],
+            gaps: Vec::new(),
+        })
+        .collect();
+    let sheet = Sheet {
+        date: 0x20251201,
+        kind: 1,
+        name: "Items".into(),
+        row_size: 0x30,
+        cols: vec![col("Name", "string", 8, 0x20), col("Price", "u32", 4, 0x28), col("Icon", "u32", 4, 0x2c)],
+        d30: 0,
+        d34: 0,
+        d38: 0,
+        body: Body::Rows(rows),
+    };
+    let t = Sheets { extra: [0; 16], sheets: vec![sheet] }.write().unwrap();
     Table::read(&t.write()).unwrap()
 }
 
@@ -56,6 +60,7 @@ fn main() {
     put(&root.join("romfs/UI/Title.png"), b"title");
     let m = root.join("mods");
     put(&m.join("Bigger Shops/romfs/GameData/Shop.bin"), &row_table(&[v[0], (7, "IID_HeroSword", 20), v[1], v[2], v[3], v[4], v[5]]).write());
+    put(&m.join("Bigger Shops/romfs/GameData/Item.bin"), &row_table(&[v[0], (2, "IID_SteelSword", 9), v[2], v[3], v[4], v[5], (7, "IID_HeroSword", 30)]).write());
     put(&m.join("Rebalanced Weapons/romfs/GameData/Item.bin"), &row_table(&[v[0], (2, "IID_SteelSword", 10), v[2], v[3], v[4], v[5]]).write());
     put(&m.join("Rebalanced Weapons/romfs/GameData/Shop.bin"), &row_table(&[v[0], v[1], v[2], (4, "IID_SilverLance", 14), v[4], v[5]]).write());
     put(&m.join("Hard Mode/romfs/GameData/Item.bin"), &row_table(&[v[0], (2, "IID_SteelSword", 6), v[2], v[3], v[4], (6, "IID_KillerBow", 11)]).write());

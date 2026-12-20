@@ -108,7 +108,8 @@ pub fn parse_hooks_txt(text: &str) -> (String, Vec<(Option<String>, u64, String)
             continue;
         }
         // "@nsobid <id>" as in a .sites file; "@nsobid-<id>" (the pchtxt spelling) is taken too
-        if line.len() >= 7 && line[..7].eq_ignore_ascii_case("@nsobid") {
+        // by bytes: a description may start with any characters ("@nsobid" itself is ASCII, so byte 7 is then a boundary)
+        if line.len() >= 7 && line.as_bytes()[..7].eq_ignore_ascii_case(b"@nsobid") {
             build = norm_build(line[7..].trim_start_matches('-').split_whitespace().next().unwrap_or(""));
             continue;
         }
@@ -1025,6 +1026,8 @@ mod tests {
         assert!(find_game_sites(Kind::EmblemWeave, &fefw, Some(BID)).is_none());
         assert!(read_game_sites(&fefw.join("missing.sites"), Some(BID)).is_err());
         assert!(same_build("db93b0125f485060", BID) && !same_build("db93b0125f485061", BID));
+        // any characters may start a line (a slice at byte 7 inside a character used to crash here)
+        assert_eq!(parse_hooks_txt("Notes \u{2014} see below\nabout = \u{30d5}\u{30c3}\u{30af}\n\u{0417}\u{0430}\u{043c}\u{0435}\u{0442}\u{043a}\u{0430}\n").0, "\u{30d5}\u{30c3}\u{30af}");
         let (about, recs) = parse_hooks_txt("\u{feff}# note\nabout = Fixes #12 = done\nadd = not an address\n@nsobid-DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\n0X7100000010 = swaps slot #2\n7100000014 = no prefix\n");
         assert_eq!(about, "Fixes #12 = done");
         assert_eq!(recs, vec![(norm_build(BID), 0x7100000010, "swaps slot #2".to_string())]);

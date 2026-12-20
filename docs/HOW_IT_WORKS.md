@@ -13,23 +13,38 @@ This is for contributors and curious mod makers. Players need only the [user gui
 
 The game's tables (`romfs/GameData/**/*.bin`) share one layout: a 0x20-byte header (file size, data size, pointer count,
 label count), the data, a list of pointers into the data, a list of labels (named entry points), and a name block that is
-also the string pool. Lists inside the data start with a 16-byte header (count, element size, a pointer to the elements).
+also the string pool.
 
 - `table.rs` reads and writes a table byte for byte.
-- `model.rs` splits a table into named objects (records, lists, strings) and lays it out again.
-- `rows.rs` finds the row lists (from the row-number field or the pointer layout) and diffs two copies row by row (Myers),
-  matching rows by name and ignoring row counters that shift on every insert.
-- `merge3.rs` sets two mods' changes against the game's copy (a three-way merge). Rows only one mod changes or adds are
-  kept. Where both change the same field of the same row, the player picks: A wins, B wins, or keep both.
-- `write.rs` builds the merged table: the game's rows with both mods' planned changes, laid out again.
+- `sheet.rs` reads a table as the game's own sheets. Each sheet carries a descriptor that names its columns, their types,
+  sizes and places in the row, so every row, string, list and reference is known exactly, with no guessing (the layout is in
+  the file's header comment). Lists start with a 16-byte header (count, item size, a pointer to the items). A sheet is a list
+  of rows, or a list of groups of rows. Every table of the game reads and writes back the same except two template files,
+  which are left whole. Bytes outside every sheet (old list items some mod tools leave behind) are dropped; anything unknown
+  inside a sheet refuses the file, and the merge then leaves that file whole.
+- `merge.rs` merges any number of mods' copies of one table against the game's copy:
+  1. Each mod is compared with the game's copy on its own (rows matched by key where the key names one row, else by content,
+     in order; removed and added rows that are mostly alike are paired as one changed row). What is left is that mod's own
+     changes: rows changed or removed, and rows added after a game row.
+  2. All mods' changes are put together. Each column takes the one new value mods gave it. A column mods set in different
+     ways, a row one mod removed and another changed, or one new key added in different ways is a conflict: the mod that wins
+     files in the load order wins it, unless the player picks another mod's version.
+  3. Rows several mods add after the same game row are all kept, each mod's run whole, the winner's lowest (the lower of two
+     matching rows wins in game). A row several mods add alike is written once.
+  4. For a row without a key of its own (for example AssetTable's), "Keep both" writes every version, the winner's lowest.
+  5. Groups merge by their keys, and the rows inside a group the same way.
+- The result is checked before it is used: every mod's change must be in it (or have lost a conflict), and the merged sheets
+  are written, read back and compared.
 
-**Placement.** A table can hold groups of rows (for example a class's block of asset rows), and the row lower down takes
-precedence. An added row never goes inside another mod's group: it moves past the end of that group. "Keep both" adds the
-second mod's row as a new line below the end of the first mod's group.
+`model.rs` is the older object view of a table, still used by `compare`.
 
-**More than two mods.** `folder.rs` chains the mods in load order, winner first: the merge so far is A, the next mod is B.
+**Picks** are saved in `picks.tsv` (format 2): file, sheet, row, column or "whole row"/"added row", and the chosen mod (or
+"Keep both"), with tabs, line breaks and backslashes escaped. A saved pick that answers nothing this time is kept for later.
 
 **Other files** (models, textures, sound) can't be merged. The report names the copy that wins.
+
+**Not handled yet:** a mod that moves a keyed row to another place keeps it at the game's place (same rows, order differs);
+mods for another game title in the same folder; `romfslite` and `romfs_ext` mods.
 
 ## Where the player plays
 
@@ -39,11 +54,15 @@ Each program reads a mods folder its own way, and the merged mod must follow the
 |---|---|---|---|---|
 | Switch a mod off | `mod.ini` (`romfs = off`...) or a `-`, `_` or `.` name | `-` or `_` name | `-` or `_` name | the game's Add-Ons list (`[DisabledAddOns]` in `qt-config.ini`) |
 | Mod folders | up to 4 levels deep | up to 4 levels deep | up to 4 levels deep | only the title folder's own sub-folders |
-| Load order | name bytes | names, A-Z folded to lower case (`_stricmp`), whole path | same as fefw-recomp | name bytes |
+| Load order | name bytes (ignoring case when the last wins) | names, A-Z folded to lower case (`_stricmp`), whole path | same as fefw-recomp | name bytes |
 | Who wins a file | the first (or the last with `[fs] mod_priority = last`) | the last | the last | the first |
 | Merged mod | `00-Merged` (`zz-Merged` when last wins) | `zz-Merged` | `zz-Merged` | `00-Merged` |
 | Code patches | emulator rules, or recomp rules per mod (`patch_rules = recomp`) | fefw-recomp's own reader (8-digit addresses, off until `@enabled`) | recomp rules | emulator rules |
 | `.sites` hooks, DLL mods | yes | yes | yes | no |
+
+fefw-recomp's launcher can reorder mods by renaming them `01-<name>`, `02-<name>`...; a merged mod renamed that way is renamed
+back to `zz-Merged` so it sorts last again (`launcher/src-tauri/src/mods.rs`, `reorder_top_level_mapped`). ObeliskChamber
+with the last mod winning sorts with `_stricmp` (`runtime/src/services/fs.cpp`, the romfs mod sort).
 
 Sources: yuzu `PatchManager::PatchRomFS` (sorts by name, the first layer has the file); fefw-recomp `docs/MODS.md`,
 `runtime/src/services/common.cpp` (`installed_mods`) and `fs_romfs.cpp` (each mod laid over the ones before);
@@ -73,8 +92,9 @@ given as its start (16 or more hex digits).
 ## The merged mod
 
 `00-Merged` (or `zz-Merged`) holds only the merged files plus:
-- `merged_by_obelisk_modmerge.txt`: the marker. Fateloom replaces or removes a folder only when it has this file.
-- `merge_inputs.txt`: what the merge was made from (mods, switches, the files' sizes and times, merged copies by content).
+- `merged_by_obelisk_modmerge.txt`: the marker. Fateloom replaces or removes a folder only when it has this file, and writes nothing until every file has merged.
+- `merge_inputs.txt`: what the merge was made from (the program and its mod order, mods, switches, every clashing file, the
+  files' sizes and times, merged copies by content).
   Fateloom compares it on every read to say when the merge is out of date; ObeliskChamber also checks it at start.
 - `picks.tsv`: the picks, each tied to the mod it was made against, kept when the merge is made again.
 - `dll_edits.tsv` (ObeliskChamber): the DLL mods' table edits the merged mod already holds.
