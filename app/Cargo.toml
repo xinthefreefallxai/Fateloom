@@ -1,0 +1,20 @@
+[package]
+name = "fateloom-app"
+description = "Fateloom's window app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "Fateloom"
+path = "src/main.rs"
+
+[dependencies]
+fateloom = { path = "../core" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.15"
+
+[build-dependencies]
+embed-resource = "3"
