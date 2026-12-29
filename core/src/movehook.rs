@@ -10,6 +10,8 @@ pub struct Code {
     /// Build ID, 64 lower-case hex digits.
     pub build: String,
     pub words: Vec<u32>,
+    /// (address below the start of `main`, size) of the code, the fixed data and the data; empty when not known.
+    pub parts: Vec<(u64, u64)>,
     /// `words` with what a rebuild moves blanked out (`plain`).
     plain: Vec<u32>,
     /// Where each four instructions in a row stand, made when first looked for.
@@ -74,7 +76,7 @@ fn plain(i: u32) -> u32 {
 impl Code {
     pub fn new(build: String, words: Vec<u32>) -> Code {
         let plain = words.iter().map(|i| plain(*i)).collect();
-        Code { build, words, plain, fours: OnceLock::new() }
+        Code { build, words, parts: Vec::new(), plain, fours: OnceLock::new() }
     }
 
     /// Reads `main`, stored plainly or with LZ4. A dump's own main can be packed another way (ZBIC): the recomps' Set up unpacks it.
@@ -99,7 +101,13 @@ impl Code {
             part(size)?.to_vec()
         };
         let build = b[0x40..0x60].iter().map(|c| format!("{c:02x}")).collect();
-        Ok(Code::new(build, text.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()))
+        let mut c = Code::new(build, text.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
+        let parts: Vec<(u64, u64)> = (0..3).map(|i| (at(0x14 + 0x10 * i) as u64, at(0x18 + 0x10 * i) as u64)).collect();
+        // one after the other, each on pages of its own; anything else is no layout to go by
+        if parts[0].0 == 0 && parts.windows(2).all(|p| p[0].0 + p[0].1 <= p[1].0 && p[1].0 % 0x1000 == 0) {
+            c.parts = parts;
+        }
+        Ok(c)
     }
 
     pub fn index(&self, addr: u64) -> Option<usize> {
@@ -299,7 +307,7 @@ pub fn check(s: &Scan, game: &Code, others: &[Code], whole: bool) -> (Vec<Checke
 }
 
 /// The settings file of the game program in its folder.
-fn setting(game_dir: &Path, section: &str, key: &str) -> Option<String> {
+pub(crate) fn setting(game_dir: &Path, section: &str, key: &str) -> Option<String> {
     let t = ["ObeliskChamber.ini", "fefw.ini"].iter().find_map(|f| std::fs::read(game_dir.join(f)).ok())?;
     let (mut inside, mut found) = (false, None);
     for l in String::from_utf8_lossy(&t).trim_start_matches('\u{feff}').lines() {

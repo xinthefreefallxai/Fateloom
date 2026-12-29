@@ -16,9 +16,41 @@ pub fn target(w: u32, at: u64) -> Option<u64> {
     }
 }
 
-fn page(w: u32, at: u64) -> Option<u64> {
+/// The page an adrp at `at` names.
+pub(crate) fn page(w: u32, at: u64) -> Option<u64> {
     let v = (w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3;
     (w & 0x9f00_0000 == 0x9000_0000).then(|| (at & !0xfff).wrapping_add_signed(((v << 11) as i32 >> 11) as i64 * 4096))
+}
+
+/// The place an instruction names by its distance: where a direct branch goes, what adr points at, or what a load from beside the
+/// code reads.
+pub fn reach(w: u32, at: u64) -> Option<u64> {
+    if w & 0x9f00_0000 == 0x1000_0000 {
+        let v = (w >> 5 & 0x7_ffff) << 2 | w >> 29 & 3;
+        Some(at.wrapping_add_signed(((v << 11) as i32 >> 11) as i64))
+    } else if w & 0x3b00_0000 == 0x1800_0000 {
+        Some(at.wrapping_add_signed(((w >> 5 << 13) as i32 >> 13) as i64 * 4))
+    } else {
+        target(w, at)
+    }
+}
+
+/// The same instruction at `at`, naming `to` instead (see `reach`). None when that is too far.
+pub fn aim(w: u32, at: u64, to: u64) -> Option<u32> {
+    let d = to.wrapping_sub(at) as i64;
+    let now = if w & 0x9f00_0000 == 0x1000_0000 {
+        w & 0x9f00_001f | (d as u32 & 3) << 29 | (d as u32 >> 2 & 0x7_ffff) << 5
+    } else {
+        let d = (d >> 2) as u32;
+        if w & 0x7c00_0000 == 0x1400_0000 {
+            w & 0xfc00_0000 | d & 0x3ff_ffff
+        } else if w & 0x7e00_0000 == 0x3600_0000 {
+            w & !(0x3fff << 5) | (d & 0x3fff) << 5
+        } else {
+            w & !(0x7_ffff << 5) | (d & 0x7_ffff) << 5
+        }
+    };
+    (reach(now, at) == Some(to)).then_some(now)
 }
 
 /// The instruction as text, with whole addresses for the places it names.

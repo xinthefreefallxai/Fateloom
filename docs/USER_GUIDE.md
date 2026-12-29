@@ -37,6 +37,17 @@
      - To switch a copy off, press **Take the copies away**. Don't use the game's mod menu for it: Fateloom writes the folder new.
      - Sometimes only one of the two can win, or neither. Fateloom says why.
 
+     **Two code patches change the same code** (ObeliskChamber): without a pick, Set up puts the last mod by name on top, and parts of the
+     other mod's change can stay around it. Fateloom shows each place with every mod's version side by side:
+     - Pick who wins at each place, or let one mod win everywhere. One mod's changes often need each other, so the same mod everywhere
+       is the safer pick. All the places the mods don't share are kept from both.
+     - If one mod was made to go on top of the other, leave it without a pick.
+     - Merge and run Set up as above. The picks are in a second mod folder, `zz-Fateloom code`.
+     - Two mods can also add code of their own in the same free space. Set up would leave the second one out. Fateloom moves its
+       code out of the way in a copy, so there is nothing to pick. When it can't, it says why.
+     - Update or take away the copies **before** you run Set up when you remove one of these mods. A leftover piece of a removed mod can
+       crash the game.
+
      For a mod made for another game version, Fateloom also needs that version's code. ObeliskChamber keeps it when you switch
      versions. Otherwise set it on the Overview: the file named `main`, in `exefs` where the PC port was set up with that version.
 6. Press **Weave**. Fateloom names the merged mod so that it wins those files over the single mods:
@@ -69,6 +80,7 @@ fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every t
 fateloom-cli code <mods folder> [--game <game folder>]              code patches and hooks, and where they clash
     [--game-code <main>] [--other-code <main of another version>]   the game's code to check hooks against, if not found
     [--win "<mod with the patch>@0x<address>=hook"]   who wins where a patch sits on a hook: hook or patch
+    [--win "<mod>@0x<address>"]   who wins where two patches change the same code ("@0x<address>" takes the pick back)
     [--resolve]   write or update the copies that keep the rest of both mods
 fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
 ```

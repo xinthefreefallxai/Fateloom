@@ -133,7 +133,8 @@ whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the orig
   the marker file. A pick that can't win for want of this code is kept, and nothing is written until it can or the player picks
   again.
 - **Load order:** of whole code files the first mod by name counts (`layered_picks`), so the copy sorts first. Of patches on the
-  same bytes the last mod counts, so a mod that overlaps a third mod's patches is not merged: the order would change.
+  same bytes the last mod counts, which the copy's place would change: see the next section for who counts then. Patch files for
+  another game version that overlap another mod's stay out of the copy.
 - **Not merged either:** a whole `main`, a code file another mod replaces too, whole code files in a folder that sorts before the
   copies, a mod with a file Fateloom can't read, and a patch on one of the port's own hook places (Set up refuses the copy too;
   only known when the port's hook list is found). The hook can't win over a change of several instructions in a row.
@@ -144,6 +145,32 @@ whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the orig
 - **The folder** carries `fateloom_code.txt`. Only a folder with it is replaced or removed, and Fateloom doesn't read it as a mod.
   Fateloom compares it with the mods on every read, and Weave refreshes it.
 - **fefw-recomp and EmblemWeave:** their Set up stops as long as the original mod is in the folder, so a copy doesn't help.
+
+### Two mods' patches on the same code
+
+`clash.rs` and `codefix.rs`, ObeliskChamber only, in `main`. Needs the game's own code, as above.
+
+- **What Set up does:** it applies the mods by name, ignoring case (`mod_sort_key`, `[mods] exefs_order`), and a later mod's bytes
+  stand over an earlier one's. So parts of the earlier mod's change can stay around the later one's.
+- **A clash in code** is a row of changed instructions of one mod that meets another mod's, unless they agree on every instruction
+  both write. An instruction written as the game has it counts only where another mod changes it. A mod that wins gets its whole
+  row, and where only the loser changed something, the game's own instruction comes back. Rows that meet through a third mod are one
+  clash.
+- **A clash in data** is just the bytes both write.
+- **Picks:** without one, nothing is written and Set up does as above. With one, the winner's piece is written again to
+  `zz-Fateloom code/exefs/<build>.ips`, which Set up applies last. A mod whose name sorts after that folder can't be handled. The
+  picks are in that folder's `fateloom_code.txt`.
+- **With a copy of ours in play** (a hook, or moved code) there is always a winner, by default the last mod by name, since the copy
+  comes first and the order would otherwise change.
+- **Added code in the same place:** the space behind the game's code up to the end of the page is free, and a second mod that writes
+  there is left out whole (`cave_owner`). Its copy has that code moved to where nobody else's is (`relocate`): direct branches, `adr`
+  and loads by distance are changed on both sides, and followed from the mod's own patches through the added code. Nothing is
+  moved when a way in or out can't be followed (a page address, a stored pointer, code reached only another way), when there is no
+  room, or when the free space behind the fixed data is what both want. An address the mod works out piece by piece in registers is
+  not seen.
+- **Not seen:** that one mod's changes in different places need each other, and two patches that change different instructions
+  without touching.
+- **Stale:** as with the copies, a mod that goes away must be taken out by Fateloom too before Set up runs, or its piece stays in.
 
 Not covered: patches removed since the last Set up (they are still in the game's `main`), hooks a DLL makes on its own, code outside `main`, and a function whose meaning changed around an unchanged hook.
 

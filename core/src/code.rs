@@ -224,6 +224,8 @@ pub struct Scan {
     pub about: Vec<(String, String)>,
     pub described: Vec<Described>,
     pub mods: Vec<String>,
+    /// The same mods in the order their code patches are applied: a later one's bytes stand over an earlier one's.
+    pub patch_order: Vec<String>,
     /// (mod, DLL file) for every code mod DLL directly in an exefs/.
     pub dlls: Vec<(String, String)>,
     /// Mods whose mod.ini says `merge_tables = off` (their table edits stay out of the merged mod).
@@ -279,6 +281,33 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
     // the host's load order (name bytes; Ryujinx ignoring case)
     out.sort_by(|a, b| crate::host::order(&a.0, &b.0));
     out
+}
+
+/// The order code patches are applied in. ObeliskChamber's Set up has one of its own (fefw_build.py `find_mod_dirs`, `mod_sort_key`):
+/// by the name inside a title's folder, ignoring case unless the game's settings say otherwise ([mods] exefs_order).
+fn patch_order(root: &Path, mods: &[String]) -> Vec<String> {
+    let mut v = mods.to_vec();
+    if crate::host::kind() == crate::host::Kind::ObeliskChamber {
+        let how = root.parent().and_then(|g| crate::movehook::setting(g, "mods", "exefs_order")).unwrap_or_default().to_lowercase();
+        let case = how == "case_sensitive" || how == "eden";
+        v.sort_by_cached_key(|m| {
+            let m = if case { m.clone() } else { m.to_lowercase() };
+            (in_title(&m).to_string(), m)
+        });
+    }
+    v
+}
+
+/// The mod's name inside a title's folder (`mod_name_in_title`).
+pub(crate) fn in_title(mod_name: &str) -> &str {
+    let (mut from, mut at) = (0, 0);
+    for p in mod_name.split('/') {
+        at += p.len() + 1;
+        if p.len() == 16 && p.bytes().all(|c| c.is_ascii_hexdigit()) {
+            from = at;
+        }
+    }
+    mod_name.get(from..).filter(|n| !n.is_empty()).unwrap_or(mod_name)
 }
 
 pub(crate) fn mod_rules_recomp(d: &Path) -> bool {
@@ -691,6 +720,7 @@ pub fn scan(mods_root: &Path) -> Scan {
             }
         }
     }
+    s.patch_order = patch_order(mods_root, &s.mods);
     s
 }
 
@@ -788,7 +818,7 @@ pub fn read_function_starts(text: &str) -> BTreeSet<u64> {
 /// `ours`: the game program's own sites for main's build (address, kind, what it is for), from `read_game_sites`.
 pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, ours: &[(u64, String, String)]) -> Report {
     let mut r = Report::default();
-    let order: BTreeMap<&str, usize> = s.mods.iter().enumerate().map(|(i, m)| (m.as_str(), i)).collect();
+    let order: BTreeMap<&str, usize> = s.patch_order.iter().enumerate().map(|(i, m)| (m.as_str(), i)).collect();
     // byte clashes: every pair of records from different mods in one code file
     let mut by_build: BTreeMap<&str, Vec<(u64, u64, usize)>> = BTreeMap::new();
     for (pi, p) in s.patches.iter().enumerate() {

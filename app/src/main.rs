@@ -10,6 +10,7 @@ mod work;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
 use fateloom::movehook::Verdict;
 use fateloom::code::kind_words;
+use fateloom::clash::Clash;
 use fateloom::codefix::{self, State, Winner};
 use fateloom::folder::Outcome;
 use fateloom::host::Kind;
@@ -45,6 +46,8 @@ enum Done {
 /// What the player asked for on the clash card.
 enum FixDo {
     Pick(String, u64, Winner),
+    /// Two patches on one piece of code: where, and the mod ("" for no pick).
+    Over(Vec<(u64, String)>),
     Write,
     Remove,
 }
@@ -78,7 +81,7 @@ impl App {
             cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
         };
         let settings = Settings::load();
-        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, code_picks: codefix::Picks::new(), picks_for: String::new(), busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
+        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, code_picks: codefix::Picks::default(), picks_for: String::new(), busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
         app.emulator_open = app.settings.host.is_emulator();
         if app.settings.check().is_ok() {
             app.start_scan(&cc.egui_ctx);
@@ -141,8 +144,10 @@ impl App {
                     self.picks.entry((sp.path.clone(), sp.sheet.clone(), sp.row.clone(), sp.what.clone())).or_insert(sp.choice.clone());
                 }
                 self.status = Some((true, format!("Read {} mods. {}", r.mods.iter().filter(|m| !m.merged_mod).count(), r.host_note).trim_end().to_string()));
-                for (k, w) in &r.code_picks {
-                    self.code_picks.entry(k.clone()).or_insert(*w);
+                {
+                    let mut all = r.code_picks.clone();
+                    all.extend(&self.code_picks);
+                    self.code_picks = all;
                 }
                 self.scan = Some(r);
                 self.picks_dirty = false;
@@ -634,10 +639,14 @@ impl App {
         };
         let mut out = None;
         let idle = self.busy.is_none();
-        if !s.fixes.is_empty() {
+        if !s.plan.fixes.is_empty() || !s.plan.clashes.is_empty() {
             ui.label(RichText::new("Pick who wins at each spot. Everything else both mods change is kept.").color(MUTED));
         }
-        for f in &s.fixes {
+        for f in &s.plan.fixes {
+            if let Some(m) = &f.moved {
+                ui.add_space(6.0);
+                ui.label(format!("{} and {} both add code of their own in the same free space. Fateloom moves {0}'s out of the way, so there is nothing to pick.", f.mod_name, m.with));
+            }
             for (a, x) in &f.spots {
                 let hooks = x.hooks.iter().cloned().collect::<Vec<_>>().join(" and ");
                 let view = s.code_views.get(&(f.mod_name.clone(), *a));
@@ -699,6 +708,9 @@ impl App {
             };
             ui.label(RichText::new(text).color(color));
         }
+        if let Some(p) = self.clash_list(ui, s, state) {
+            out = Some(p);
+        }
         match state {
             State::Needed => {
                 if ui.add_enabled(idle, egui::Button::new(RichText::new("Merge with these picks").color(DEEP)).fill(GOLD)).clicked() {
@@ -717,7 +729,98 @@ impl App {
             out = Some(FixDo::Remove);
         }
         if state != State::None {
-            ui.label(RichText::new("Your mods' own files are not changed. Afterwards run ObeliskChamber's Set up (Rebuild the game code), which names the original as left out: that is expected. Play a little with both to see that they get along.").color(MUTED).small());
+            ui.label(RichText::new("Your mods' own files are not changed. Afterwards run ObeliskChamber's Set up (Rebuild the game code), and it may name an original as left out: with a copy in place, that is expected. Play a little with both to see that they get along.").color(MUTED).small());
+        }
+        out
+    }
+
+    /// Pieces of code or data two mods' patches change, with a pick for each.
+    fn clash_list(&self, ui: &mut egui::Ui, s: &ScanResult, state: State) -> Option<FixDo> {
+        let mut out = None;
+        let idle = self.busy.is_none();
+        if let Some(why) = &s.plan.unseen {
+            ui.label(RichText::new(format!("Two mods' code patches overlap, but Fateloom couldn't compare them: {why}.")).color(GOLD));
+        }
+        let all = &s.plan.clashes;
+        // one mod for all of its places at once: a mod's changes often need each other
+        let mut groups: Vec<(&Vec<String>, usize)> = Vec::new();
+        for c in all {
+            match groups.iter_mut().find(|g| *g.0 == c.mods) {
+                Some(g) => g.1 += 1,
+                None => groups.push((&c.mods, 1)),
+            }
+        }
+        for (mods, n) in &groups {
+            ui.add_space(6.0);
+            ui.label(format!("{} change the same code in {n} place{}.", mods.join(" and "), if *n == 1 { "" } else { "s" }));
+            if *n > 1 {
+                ui.label(RichText::new("One mod's changes often need each other, so letting the same mod win everywhere is the safer pick.").color(MUTED).small());
+                ui.horizontal_wrapped(|ui| {
+                    for m in *mods {
+                        if ui.add_enabled(idle, egui::Button::new(format!("{m} wins everywhere"))).clicked() {
+                            out = Some(FixDo::Over(all.iter().filter(|c| c.mods == **mods && !c.no.contains_key(m)).map(|c| (c.at, m.clone())).collect()));
+                        }
+                    }
+                });
+            }
+        }
+        let mut one = |ui: &mut egui::Ui, c: &Clash| {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("0x{:x}{}", c.at, if c.code { "" } else { " (data)" })).monospace().color(GOLD));
+            ui.columns(c.mods.len(), |col| {
+                for (i, m) in c.mods.iter().enumerate() {
+                    let wins = c.winner.as_ref() == Some(m);
+                    Frame::new().fill(DEEP).stroke(Stroke::new(if wins { 2.0_f32 } else { 1.0 }, if wins { GOLD } else { PANEL_HI })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(&mut col[i], |ui| {
+                        ui.set_width(ui.available_width());
+                        thread_chip(ui, self.mod_color(m), m);
+                        if ui.add_enabled(idle && !c.no.contains_key(m), egui::RadioButton::new(wins, if wins { "Wins here" } else { "Let this one win" })).clicked() && c.pick.as_ref() != Some(m) {
+                            out = Some(FixDo::Over(vec![(c.at, m.clone())]));
+                        }
+                        if let Some(why) = c.no.get(m) {
+                            ui.label(RichText::new(format!("Can't win: {why}.")).color(GOLD).small());
+                        }
+                        for (_, own, by) in &c.lines {
+                            let new = by[i].is_some() && by[i] != *own;
+                            let t = by[i].as_ref().or(own.as_ref()).map_or("(not known)", |t| t.as_str());
+                            ui.label(RichText::new(t).monospace().size(12.0).color(if new { TEAL } else { MUTED }));
+                        }
+                        if c.more > 0 {
+                            ui.label(RichText::new(format!("and {} more", c.more)).color(MUTED).small());
+                        }
+                    });
+                }
+            });
+            let last = c.mods.last().map_or("", |m| m.as_str());
+            match (&c.pick, &c.winner) {
+                (Some(m), None) => {
+                    ui.label(RichText::new(format!("You picked {m}. Nothing is written until it can win again or you change the pick.")).color(CRIMSON).small());
+                }
+                (None, None) => {
+                    let rest = if c.mixed { " Parts of the other change stay around it, which can crash unless one mod was made to go on top of the other." } else { "" };
+                    ui.label(RichText::new(format!("No pick: Set up puts {last}'s change on top, because it loads last.{rest}")).color(MUTED).small());
+                }
+                (None, Some(m)) => {
+                    ui.label(RichText::new(format!("{m} wins here until you pick.")).color(MUTED).small());
+                }
+                (Some(m), Some(_)) if state == State::Current => {
+                    ui.label(RichText::new(format!("Merged: {m}'s change counts here.")).color(SAGE).small());
+                }
+                _ => {}
+            }
+            if c.pick.is_some() && ui.add_enabled(idle, egui::Button::new("Take the pick back")).clicked() {
+                out = Some(FixDo::Over(vec![(c.at, String::new())]));
+            }
+        };
+        const OPEN: usize = 10;
+        for c in all.iter().take(OPEN) {
+            one(ui, c);
+        }
+        if all.len() > OPEN {
+            egui::CollapsingHeader::new(format!("{} more places", all.len() - OPEN)).show(ui, |ui| {
+                for c in &all[OPEN..] {
+                    one(ui, c);
+                }
+            });
         }
         out
     }
@@ -741,7 +844,7 @@ impl App {
         for c in all.iter().filter(|c| c.verdict != Verdict::Fine) {
             let (what, color) = match &c.verdict {
                 Verdict::Changed(by) if by.iter().all(|m| s.code_fix(m, c.addr).is_some()) => continue,
-                Verdict::Changed(by) if by.iter().all(|m| s.fixes.iter().any(|f| f.mod_name == *m && f.blocked.is_none() && f.spots.contains_key(&c.addr))) => {
+                Verdict::Changed(by) if by.iter().all(|m| s.plan.fixes.iter().any(|f| f.mod_name == *m && f.blocked.is_none() && f.spots.contains_key(&c.addr))) => {
                     (format!("{} changes the exact spot this hook is on. Pick who wins above.", by.join(" and ")), GOLD)
                 }
                 Verdict::Changed(by) => (format!("{0} changes the exact spot this hook is on, so they can't be combined. {1}.", by.join(" and "), fateloom::host::on_patched_hook(&by.join(" and "))), CRIMSON),
@@ -775,7 +878,10 @@ impl App {
         card(ui, |ui| {
             subheading(ui, if clashes == 0 { "No code clashes" } else { "Clashes" });
             if clashes == 0 {
-                ui.label(RichText::new("No two mods hook the same place or patch the same bytes.").color(SAGE));
+                ui.label(RichText::new("No two mods hook the same place or patch the same bytes without a pick.").color(SAGE));
+            }
+            if !s.plan.clashes.is_empty() {
+                ui.label(RichText::new("Mods that patch the same code are below, with a pick for each place.").color(MUTED));
             }
             for x in &s.code.shared_sites {
                 ui.horizontal_wrapped(|ui| {
@@ -787,14 +893,14 @@ impl App {
                 let all_inline = x.by.iter().all(|(_, k, _)| k == "inline");
                 ui.label(RichText::new(if all_inline { "Every mod's hook runs, in load order." } else { "The hooks run in load order; the first that says it handled the call stops the ones after it." }).color(MUTED).small());
             }
-            for c in &s.code.byte_clashes {
+            for c in s.byte_clashes() {
                 ui.label(RichText::new(format!("{} and {} patch the same {} byte(s) from 0x{:x}: {} wins.", c.first.0, c.later.0, c.bytes, c.at, c.later.0)).color(CRIMSON));
             }
             for x in s.code.patches_over_sites.iter().filter(|x| s.code_fix(&x.patch.0, x.addr).is_none()) {
                 ui.label(RichText::new(format!("{} patches over {}'s hook at 0x{:x}.", x.patch.0, x.site.0, x.addr)).color(CRIMSON));
             }
         });
-        if !s.fixes.is_empty() || matches!(s.fix_state, Ok(State::Outdated) | Err(_)) {
+        if !s.plan.fixes.is_empty() || !s.plan.clashes.is_empty() || s.plan.unseen.is_some() || matches!(s.fix_state, Ok(State::Outdated) | Err(_)) {
             card(ui, |ui| fix = self.fix_card(ui, s));
         }
         if obelisk && !s.code_scan.sites.is_empty() {
@@ -856,7 +962,11 @@ impl App {
         match fix {
             Some(FixDo::Write) => self.run(ui.ctx(), "Making the copies...", |s, _, k| Done::Fix(work::fix_code(&s, &k).map(|r| r.unwrap_or_else(|| "Nothing to fix.".into())))),
             Some(FixDo::Pick(m, a, w)) => {
-                self.code_picks.insert((m, a), w);
+                self.code_picks.spots.insert((m, a), w);
+                self.start_scan(ui.ctx());
+            }
+            Some(FixDo::Over(v)) => {
+                self.code_picks.clashes.extend(v);
                 self.start_scan(ui.ctx());
             }
             Some(FixDo::Remove) => self.run(ui.ctx(), "Taking the copies away...", |s, _, _| Done::Fix(work::remove_copies(&s).map(|_| "Took the copies away. Run Set up (Rebuild the game code) before you play.".into()))),
