@@ -10,7 +10,7 @@ mod work;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
 use fateloom::movehook::Verdict;
 use fateloom::code::kind_words;
-use fateloom::codefix::State;
+use fateloom::codefix::{self, State, Winner};
 use fateloom::folder::Outcome;
 use fateloom::host::Kind;
 use std::sync::mpsc::{channel, Receiver};
@@ -42,6 +42,13 @@ enum Done {
     Fix(Result<String, String>),
 }
 
+/// What the player asked for on the clash card.
+enum FixDo {
+    Pick(String, u64, Winner),
+    Write,
+    Remove,
+}
+
 struct App {
     settings: Settings,
     page: Page,
@@ -49,6 +56,8 @@ struct App {
     picks: Picks,
     /// Picks changed since the last scan: the preview is out of date.
     picks_dirty: bool,
+    /// Who wins where a mod's patch sits on another mod's hook.
+    code_picks: codefix::Picks,
     /// The mods folder and program the picks were made for: picks never carry over to another folder.
     picks_for: String,
     busy: Option<&'static str>,
@@ -69,7 +78,7 @@ impl App {
             cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
         };
         let settings = Settings::load();
-        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, picks_for: String::new(), busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
+        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, code_picks: codefix::Picks::new(), picks_for: String::new(), busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
         app.emulator_open = app.settings.host.is_emulator();
         if app.settings.check().is_ok() {
             app.start_scan(&cc.egui_ctx);
@@ -77,23 +86,31 @@ impl App {
         app
     }
 
-    fn run(&mut self, ctx: &egui::Context, what: &'static str, f: impl FnOnce(Settings, Picks) -> Done + Send + 'static) {
+    fn run(&mut self, ctx: &egui::Context, what: &'static str, f: impl FnOnce(Settings, Picks, codefix::Picks) -> Done + Send + 'static) {
         if self.busy.is_some() {
             return;
         }
         self.settings.save();
+        // picks never go along to another mods folder: the read answers with them
+        if self.picks_of() != self.picks_for {
+            self.code_picks.clear();
+        }
         let (tx, rx) = channel();
-        let (s, p, c) = (self.settings.clone(), self.picks.clone(), ctx.clone());
+        let (s, p, k, c) = (self.settings.clone(), self.picks.clone(), self.code_picks.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let _ = tx.send(f(s, p));
+            let _ = tx.send(f(s, p, k));
             c.request_repaint();
         });
         self.rx = Some(rx);
         self.busy = Some(what);
     }
 
+    fn picks_of(&self) -> String {
+        format!("{:?}|{}", self.settings.host, work::clean(&self.settings.mods))
+    }
+
     fn start_scan(&mut self, ctx: &egui::Context) {
-        self.run(ctx, "Reading your mods...", |s, p| Done::Scan(work::scan(&s, &p)));
+        self.run(ctx, "Reading your mods...", |s, p, k| Done::Scan(work::scan(&s, &p, &k)));
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -113,9 +130,10 @@ impl App {
         self.busy = None;
         match done {
             Done::Scan(Ok(r)) => {
-                let for_now = format!("{:?}|{}", self.settings.host, work::clean(&self.settings.mods));
+                let for_now = self.picks_of();
                 if for_now != self.picks_for {
                     self.picks.clear();
+                    self.code_picks.clear();
                     self.picks_for = for_now;
                 }
                 // the picks the merged mod was made with show as chosen until the player changes them
@@ -123,6 +141,9 @@ impl App {
                     self.picks.entry((sp.path.clone(), sp.sheet.clone(), sp.row.clone(), sp.what.clone())).or_insert(sp.choice.clone());
                 }
                 self.status = Some((true, format!("Read {} mods. {}", r.mods.iter().filter(|m| !m.merged_mod).count(), r.host_note).trim_end().to_string()));
+                for (k, w) in &r.code_picks {
+                    self.code_picks.entry(k.clone()).or_insert(*w);
+                }
                 self.scan = Some(r);
                 self.picks_dirty = false;
             }
@@ -259,7 +280,7 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     if ui.button(RichText::new("Remove").color(CRIMSON)).clicked() {
                         self.confirm_remove = false;
-                        self.run(ctx, "Removing the merged mod...", |s, _| Done::Remove(work::remove(&s)));
+                        self.run(ctx, "Removing the merged mod...", |s, _, _| Done::Remove(work::remove(&s)));
                     }
                     if ui.button("Cancel").clicked() {
                         self.confirm_remove = false;
@@ -465,7 +486,7 @@ impl App {
             });
         });
         if do_merge {
-            self.run(ctx, "Weaving...", |s, p| Done::Merge(work::merge(&s, &p)));
+            self.run(ctx, "Weaving...", |s, p, k| Done::Merge(work::merge(&s, &p, &k)));
         }
         if do_remove {
             self.confirm_remove = true;
@@ -601,9 +622,9 @@ impl App {
         }
     }
 
-    /// Mods whose patches sit on another mod's hook. Some(true): write the fixed copies; Some(false): take them away.
-    fn fix_card(&self, ui: &mut egui::Ui, s: &ScanResult) -> Option<bool> {
-        subheading(ui, "Patch and hook on the same spot");
+    /// Mods whose patches sit on another mod's hook: both changes side by side, with a pick for each spot.
+    fn fix_card(&self, ui: &mut egui::Ui, s: &ScanResult) -> Option<FixDo> {
+        subheading(ui, "Two mods change the same spot");
         let state = match &s.fix_state {
             Ok(v) => *v,
             Err(e) => {
@@ -611,42 +632,89 @@ impl App {
                 return None;
             }
         };
+        let mut out = None;
+        let idle = self.busy.is_none();
+        if !s.fixes.is_empty() {
+            ui.label(RichText::new("Pick who wins at each spot. Everything else both mods change is kept.").color(MUTED));
+        }
         for f in &s.fixes {
-            for (a, by) in &f.spots {
-                ui.horizontal_wrapped(|ui| {
-                    thread_chip(ui, self.mod_color(&f.mod_name), &f.mod_name);
-                    for m in by {
-                        thread_chip(ui, self.mod_color(m), m);
-                    }
-                    ui.label(RichText::new(format!("0x{a:x}")).monospace().color(GOLD));
+            for (a, x) in &f.spots {
+                let hooks = x.hooks.iter().cloned().collect::<Vec<_>>().join(" and ");
+                let view = s.code_views.get(&(f.mod_name.clone(), *a));
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("0x{a:x}")).monospace().color(GOLD));
+                let (game, patched): (Vec<_>, Vec<_>) = view.iter().flat_map(|v| &v.lines).map(|(at, own, now)| {
+                    let own = own.clone().unwrap_or_else(|| "(not known)".into());
+                    ((at == a, own.clone(), false), (at == a, now.clone().unwrap_or(own), now.is_some()))
+                }).unzip();
+                ui.columns(2, |c| {
+                    let mut side = |ui: &mut egui::Ui, name: &str, w: Winner, lines: &[(bool, String, bool)], extra: &dyn Fn(&mut egui::Ui)| {
+                        let wins = x.winner == Some(w) && f.blocked.is_none();
+                        Frame::new().fill(DEEP).stroke(Stroke::new(if wins { 2.0_f32 } else { 1.0 }, if wins { GOLD } else { PANEL_HI })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            thread_chip(ui, self.mod_color(name), name);
+                            let r = ui.add_enabled(idle && x.can(w) && f.blocked.is_none(), egui::RadioButton::new(wins && x.pick.is_none_or(|p| p == w), if wins { "Wins here" } else { "Let this one win" }));
+                            if r.clicked() && x.pick != Some(w) {
+                                out = Some(FixDo::Pick(f.mod_name.clone(), *a, w));
+                            }
+                            extra(ui);
+                            for (here, t, new) in lines {
+                                let color = if *new { TEAL } else if *here { PARCH } else { MUTED };
+                                ui.label(RichText::new(format!("{} {t}", if *here { ">" } else { " " })).monospace().size(12.0).color(color));
+                            }
+                        });
+                    };
+                    side(&mut c[0], &hooks, Winner::Hook, &game, &|ui| {
+                        for t in s.code.code_mods.iter().filter(|m| x.hooks.contains(&m.name)).flat_map(|m| m.hooks.iter().filter(|h| h.addr == *a)) {
+                            ui.label(RichText::new(format!("At the marked line, it {}.", kind_words(&t.kind))).small());
+                            ui.label(RichText::new(if t.note.is_empty() { "The mod doesn't say what for." } else { &t.note }).italics().small());
+                        }
+                        if let Some(why) = &x.no_hook {
+                            ui.label(RichText::new(format!("Can't win: {why}.")).color(GOLD).small());
+                        }
+                    });
+                    side(&mut c[1], &f.mod_name, Winner::Patch, &patched, &|ui| {
+                        ui.label(RichText::new("Changes the coloured lines of the game's code.").small());
+                        if x.pick == Some(Winner::Patch) && x.no_patch.is_some() {
+                            ui.label(RichText::new("You picked this one. Nothing is written until it can win again or you pick the other.").color(CRIMSON).small());
+                        }
+                        if let Some(why) = &x.no_patch {
+                            ui.label(RichText::new(format!("Can't win: {why}.")).color(GOLD).small());
+                        }
+                        if let Some(v) = view.filter(|v| !v.added.is_empty()) {
+                            egui::CollapsingHeader::new(RichText::new("Code it added and runs from here").small()).id_salt((&f.mod_name, a)).show(ui, |ui| {
+                                for (_, t) in &v.added {
+                                    ui.label(RichText::new(t).monospace().size(12.0).color(TEAL));
+                                }
+                            });
+                        }
+                    });
                 });
             }
-            let hooks = f.spots.values().flatten().cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" and ");
             let (text, color) = match &f.blocked {
-                Some(why) => (format!("Fateloom can't fix this one: {why}. Set up leaves out all of {}'s code patches.", f.mod_name), CRIMSON),
-                None if state == State::Current => (format!("Fixed: Set up uses Fateloom's copy of {}'s code patches. At this spot {hooks} decides; everything else {} changes stays in.", f.mod_name, f.mod_name), SAGE),
-                None => (format!("Set up would leave out all of {}'s code patches. Fateloom can make a copy of them without this one change, so both mods run and {hooks} decides at this spot.", f.mod_name), GOLD),
+                Some(why) => (format!("Fateloom can't merge these: {why}. Set up leaves out all of {}'s code patches.", f.mod_name), CRIMSON),
+                None if f.nothing_left => (format!("This is all {}'s code patches change, so there is nothing else of it to keep.", f.mod_name), SAGE),
+                None if state == State::Current => (format!("Merged: Set up uses Fateloom's copy of {}'s code patches.", f.mod_name), SAGE),
+                None => (format!("Not merged yet: Set up would leave out all of {}'s code patches.", f.mod_name), GOLD),
             };
             ui.label(RichText::new(text).color(color));
         }
-        let mut out = None;
-        let idle = self.busy.is_none();
         match state {
             State::Needed => {
-                if ui.add_enabled(idle, egui::Button::new(RichText::new("Make both work").color(DEEP)).fill(GOLD)).clicked() {
-                    out = Some(true);
+                if ui.add_enabled(idle, egui::Button::new(RichText::new("Merge with these picks").color(DEEP)).fill(GOLD)).clicked() {
+                    out = Some(FixDo::Write);
                 }
             }
             State::Outdated => {
-                ui.label(RichText::new("Your mods changed since Fateloom made its copies.").color(GOLD));
+                ui.label(RichText::new("Your mods or picks changed since Fateloom made its copies.").color(GOLD));
                 if ui.add_enabled(idle, egui::Button::new(RichText::new("Update the copies").color(DEEP)).fill(GOLD)).clicked() {
-                    out = Some(true);
+                    out = Some(FixDo::Write);
                 }
             }
             State::Current | State::None => {}
         }
         if matches!(state, State::Current | State::Outdated) && ui.add_enabled(idle, egui::Button::new("Take the copies away")).clicked() {
-            out = Some(false);
+            out = Some(FixDo::Remove);
         }
         if state != State::None {
             ui.label(RichText::new("Your mods' own files are not changed. Afterwards run ObeliskChamber's Set up (Rebuild the game code), which names the original as left out: that is expected. Play a little with both to see that they get along.").color(MUTED).small());
@@ -674,7 +742,7 @@ impl App {
             let (what, color) = match &c.verdict {
                 Verdict::Changed(by) if by.iter().all(|m| s.code_fix(m, c.addr).is_some()) => continue,
                 Verdict::Changed(by) if by.iter().all(|m| s.fixes.iter().any(|f| f.mod_name == *m && f.blocked.is_none() && f.spots.contains_key(&c.addr))) => {
-                    (format!("{} changes the exact spot this hook is on. Fateloom can make both work, see above.", by.join(" and ")), GOLD)
+                    (format!("{} changes the exact spot this hook is on. Pick who wins above.", by.join(" and ")), GOLD)
                 }
                 Verdict::Changed(by) => (format!("{0} changes the exact spot this hook is on, so they can't be combined. {1}.", by.join(" and "), fateloom::host::on_patched_hook(&by.join(" and "))), CRIMSON),
                 Verdict::Moved(to) => (format!("Made for another game version. The same spot in yours is 0x{to:x}: the mod's maker can use that to update it."), GOLD),
@@ -786,8 +854,12 @@ impl App {
             });
         }
         match fix {
-            Some(true) => self.run(ui.ctx(), "Making the copies...", |s, _| Done::Fix(work::fix_code(&s).map(|r| r.unwrap_or_else(|| "Nothing to fix.".into())))),
-            Some(false) => self.run(ui.ctx(), "Taking the copies away...", |s, _| Done::Fix(work::remove_copies(&s).map(|_| "Took the copies away. Run Set up (Rebuild the game code) before you play.".into()))),
+            Some(FixDo::Write) => self.run(ui.ctx(), "Making the copies...", |s, _, k| Done::Fix(work::fix_code(&s, &k).map(|r| r.unwrap_or_else(|| "Nothing to fix.".into())))),
+            Some(FixDo::Pick(m, a, w)) => {
+                self.code_picks.insert((m, a), w);
+                self.start_scan(ui.ctx());
+            }
+            Some(FixDo::Remove) => self.run(ui.ctx(), "Taking the copies away...", |s, _, _| Done::Fix(work::remove_copies(&s).map(|_| "Took the copies away. Run Set up (Rebuild the game code) before you play.".into()))),
             None => {}
         }
     }

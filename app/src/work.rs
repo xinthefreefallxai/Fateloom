@@ -198,9 +198,34 @@ impl Settings {
         }
     }
 
-    /// The mods Set up would leave out because their patches sit on another mod's hook.
-    fn code_fixes(&self, scan: &code::Scan) -> Vec<codefix::Fix> {
-        codefix::plan(scan, &self.mods_root(), &self.game_sites(scan).0, build_of_mods(scan).as_deref())
+    /// The mods Set up would leave out because their patches sit on another mod's hook, with the player's picks (`picks` over the
+    /// ones the copies were made with), and what each patch does there.
+    fn code_fixes(&self, scan: &code::Scan, picks: &codefix::Picks) -> (Vec<codefix::Fix>, codefix::Picks, CodeViews) {
+        let root = self.mods_root();
+        let mut all = codefix::saved_picks(&root);
+        all.extend(picks.iter().map(|(k, v)| (k.clone(), *v)));
+        if self.kind() != Kind::ObeliskChamber || scan.sites.is_empty() || scan.patches.is_empty() {
+            return (Vec::new(), all, CodeViews::new());
+        }
+        let (ours, build) = (self.game_sites(scan).0, build_of_mods(scan));
+        // most mods folders have no such clash: only then is the game's code read
+        let plan = |game| codefix::plan(scan, &root, &ours, build.as_deref(), game, &all);
+        let mut fixes = plan(None);
+        let mut views = CodeViews::new();
+        if !fixes.is_empty() {
+            let exe = PathBuf::from(clean(&self.exe));
+            let dir = exe.parent().filter(|d| !d.as_os_str().is_empty());
+            let game = codefix::Original::find(&movehook::own_mains(&self.dump().roots, dir), scan, &root);
+            if game.is_some() {
+                fixes = plan(game.as_ref());
+            }
+            for f in &fixes {
+                for a in f.spots.keys() {
+                    views.insert((f.mod_name.clone(), *a), codefix::view(scan, f, *a, game.as_ref()));
+                }
+            }
+        }
+        (fixes, all, views)
     }
 
     /// Whether each hook still stands where it should in the code the game will run.
@@ -363,14 +388,19 @@ pub fn clean(p: &str) -> &str {
 
 pub type Picks = HashMap<(String, String, String, String), String>;
 
+/// What each patch on a hook does: (patching mod, hooked address).
+pub type CodeViews = std::collections::BTreeMap<(String, u64), codefix::View>;
+
 pub struct ScanResult {
     pub mods: Vec<ModLine>,
     pub tables: FolderReport,
     pub code_scan: code::Scan,
     pub code: code::Report,
     pub built_in_checked: bool,
-    /// Mods whose patches sit on another mod's hook, and how Fateloom's fixed copies of them stand.
+    /// Mods whose patches sit on another mod's hook, and how Fateloom's merged copies of them stand.
     pub fixes: Vec<codefix::Fix>,
+    pub code_picks: codefix::Picks,
+    pub code_views: CodeViews,
     pub fix_state: Result<codefix::State, String>,
     /// The hooks against the game's code; None with why it was not looked at.
     pub hook_check: Result<(Vec<Checked>, Vec<String>), String>,
@@ -404,7 +434,7 @@ fn capture_ready(s: &Settings) -> Option<PathBuf> {
     c.join(folder::DLL_EDITS).is_file().then_some(c)
 }
 
-pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
+pub fn scan(s: &Settings, picks: &Picks, code_picks: &codefix::Picks) -> Result<ScanResult, String> {
     s.check()?;
     let host_note = s.apply_host();
     let root = s.mods_root();
@@ -416,7 +446,7 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
     let (ours, sites_note) = s.game_sites(&code_scan);
     let code = code::report(&code_scan, build_of_mods(&code_scan).as_deref(), &Default::default(), &ours);
     let hook_check = s.hook_check(&code_scan);
-    let fixes = s.code_fixes(&code_scan);
+    let (fixes, code_picks, code_views) = s.code_fixes(&code_scan, code_picks);
     let fix_state = codefix::state(&code_scan, &root, &fixes);
     let mut mods = Vec::new();
     for (name, d) in code::find_mods(&root) {
@@ -436,7 +466,7 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
     let beats = if s.last_wins() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
     let ahead: Vec<String> = mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order_by(!s.last_wins(), if host::fefw_family() { &m.name } else { m.name.rsplit('/').next().unwrap_or(&m.name) }, out) == beats).map(|m| m.name.clone()).collect();
     let merged = root.join(out).join(MARKER).is_file().then(|| folder::changed_since_merge(&s.dump(), &root, out, !s.last_wins()));
-    Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), hook_check, fixes, fix_state, sites_note, merged, saved_picks: saved, capture_used: cap.is_some(), code_wants_tables: s.kind() == Kind::ObeliskChamber && s.obelisk_exe() && code_wants_tables(&root, out) && folder::exe_can_capture(Path::new(clean(&s.exe))), host_note, ahead })
+    Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), hook_check, fixes, code_picks, code_views, fix_state, sites_note, merged, saved_picks: saved, capture_used: cap.is_some(), code_wants_tables: s.kind() == Kind::ObeliskChamber && s.obelisk_exe() && code_wants_tables(&root, out) && folder::exe_can_capture(Path::new(clean(&s.exe))), host_note, ahead })
 }
 
 impl ScanResult {
@@ -447,7 +477,7 @@ impl ScanResult {
 
     /// The fix in place for a mod's patch on this hook.
     pub fn code_fix(&self, patcher: &str, addr: u64) -> Option<&codefix::Fix> {
-        self.fixes.iter().find(|f| self.fix_state == Ok(codefix::State::Current) && f.blocked.is_none() && f.mod_name == patcher && f.spots.contains_key(&addr))
+        self.fixes.iter().find(|f| (f.nothing_left || self.fix_state == Ok(codefix::State::Current)) && f.blocked.is_none() && f.mod_name == patcher && f.spots.contains_key(&addr))
     }
 }
 
@@ -468,7 +498,7 @@ pub fn code_wants_tables(root: &Path, out: &str) -> bool {
 
 /// Captures code mods' table edits first when the game's exe is set and a code mod wants its tables merged, then writes the
 /// merged mod.
-pub fn merge(s: &Settings, picks: &Picks) -> Result<MergeResult, String> {
+pub fn merge(s: &Settings, picks: &Picks, code_picks: &codefix::Picks) -> Result<MergeResult, String> {
     s.check()?;
     s.apply_host();
     let root = s.mods_root();
@@ -487,29 +517,29 @@ pub fn merge(s: &Settings, picks: &Picks) -> Result<MergeResult, String> {
     }
     let cap = if captured { Some(s.capture_dir()) } else { None };
     let report = folder::merge_folder(&s.dump(), &root, out, !s.last_wins(), true, cap.as_deref(), &pick_fn(picks, &saved))?;
-    Ok(MergeResult { report, captured, capture_error, code_fix: fix_code(s) })
+    Ok(MergeResult { report, captured, capture_error, code_fix: fix_code(s, code_picks) })
 }
 
-/// Writes (or takes away) the fixed copies of mods whose patches sit on another mod's hook. What was done, or None for nothing.
-pub fn fix_code(s: &Settings) -> Result<Option<String>, String> {
+/// Writes (or takes away) the merged copies of mods whose patches sit on another mod's hook. What was done, or None for nothing.
+pub fn fix_code(s: &Settings, picks: &codefix::Picks) -> Result<Option<String>, String> {
     s.apply_host();
     let root = s.mods_root();
     let scan = code::scan(&root);
-    let fixes = s.code_fixes(&scan);
+    let fixes = s.code_fixes(&scan, picks).0;
     match codefix::state(&scan, &root, &fixes)? {
         codefix::State::None | codefix::State::Current => return Ok(None),
         codefix::State::Needed | codefix::State::Outdated => {}
     }
     Ok(Some(match codefix::write(&scan, &root, &fixes)? {
         codefix::State::Current => {
-            let names: Vec<&str> = fixes.iter().filter(|f| f.blocked.is_none()).map(|f| f.mod_name.as_str()).collect();
-            format!("Wrote a fixed copy of the code patches of {}. Run Set up (Rebuild the game code) before you play.", names.join(", "))
+            let names: Vec<&str> = fixes.iter().filter(|f| f.blocked.is_none() && !f.nothing_left).map(|f| f.mod_name.as_str()).collect();
+            format!("Wrote a merged copy of the code patches of {}. Run Set up (Rebuild the game code) before you play.", names.join(", "))
         }
-        _ => "Took away the fixed copies of code patches: nothing needs them any more. Run Set up (Rebuild the game code) before you play.".into(),
+        _ => "Took away the merged copies of code patches: nothing needs them any more. Run Set up (Rebuild the game code) before you play.".into(),
     }))
 }
 
-/// Deletes the fixed copies of code patches, only when the folder carries Fateloom's marker. False when there is none.
+/// Deletes the merged copies of code patches, only when the folder carries Fateloom's marker. False when there is none.
 pub fn remove_copies(s: &Settings) -> Result<bool, String> {
     let dir = s.mods_root().join(codefix::FOLDER);
     if !dir.join(codefix::MARKER).is_file() {
@@ -527,7 +557,7 @@ pub fn remove(s: &Settings) -> Result<String, String> {
     }
     fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let had_copies = remove_copies(s)?;
-    Ok(format!("Removed {}{}", dir.display(), if had_copies { " and the fixed copies of code patches. Run Set up before you play." } else { "" }))
+    Ok(format!("Removed {}{}", dir.display(), if had_copies { " and the merged copies of code patches. Run Set up before you play." } else { "" }))
 }
 
 #[cfg(test)]

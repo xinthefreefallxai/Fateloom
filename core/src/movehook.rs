@@ -320,14 +320,29 @@ pub fn uses_whole_files(game_dir: Option<&Path>) -> bool {
     crate::host::kind() == crate::host::Kind::ObeliskChamber && !["0", "false", "off", "no"].contains(&says("layered_exefs").as_str()) && says("patch_rules") != "recomp"
 }
 
+/// Where `game_code` looks.
+fn game_mains(game_dir: &Path) -> Vec<PathBuf> {
+    let named = |k: &str| setting(game_dir, "fs", k).map(|v| game_dir.join(v));
+    let (main, exefs) = (named("main"), named("exefs"));
+    [main, exefs.map(|e| e.join("main")), Some(game_dir.join("exefs/main")), Some(game_dir.join("game/dump/exefs/main"))].into_iter().flatten().collect()
+}
+
+/// Where the game's own `main` may be, for `codefix::Original::find`: beside the player's own game files (an update's first), then the copy Set up keeps
+/// without mods (`build/exefs_base`), then the one the recomp runs.
+pub fn own_mains(romfs: &[PathBuf], game_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = romfs.iter().filter_map(|r| Some(r.parent()?.join("exefs/main"))).collect();
+    if let Some(d) = game_dir {
+        v.push(d.join("build/exefs_base/main"));
+        v.extend(game_mains(d));
+    }
+    v
+}
+
 /// The game's `main` that a recomp runs, from the folder of its exe: the one its settings file names ([fs] main, else [fs] exefs), else
 /// where Set up unpacks it. The first that can be read; None when there is none at all.
 pub fn game_code(game_dir: &Path) -> Result<Option<(PathBuf, Code)>, String> {
-    let named = |k: &str| setting(game_dir, "fs", k).map(|v| game_dir.join(v));
-    let (main, exefs) = (named("main"), named("exefs"));
-    let places = [main, exefs.map(|e| e.join("main")), Some(game_dir.join("exefs/main")), Some(game_dir.join("game/dump/exefs/main"))];
     let mut why = None;
-    for p in places.into_iter().flatten().filter(|p| p.is_file()) {
+    for p in game_mains(game_dir).into_iter().filter(|p| p.is_file()) {
         match Code::read(&p) {
             Ok(c) => return Ok(Some((p, c))),
             Err(e) => why = why.or(Some(e)),

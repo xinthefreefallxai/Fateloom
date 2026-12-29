@@ -20,6 +20,7 @@ pub mod host;
 pub mod model;
 pub mod sheet;
 pub mod merge;
+pub mod arm;
 pub mod codefix;
 pub mod movehook;
 pub mod table;

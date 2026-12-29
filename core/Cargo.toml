@@ -14,3 +14,6 @@ name = "fateloom-cli"
 path = "src/main.rs"
 
 [dependencies]
+# ARM64 instructions as text (0BSD)
+yaxpeax-arch = { version = "0.3", default-features = false }
+yaxpeax-arm = { version = "0.3", default-features = false }

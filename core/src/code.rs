@@ -454,7 +454,7 @@ pub fn parse_ips(b: &[u8]) -> Result<Vec<(u64, u64)>, String> {
     }
 }
 
-fn strip_comment(raw: &str, emulator: bool) -> &str {
+pub(crate) fn strip_comment(raw: &str, emulator: bool) -> &str {
     let b = raw.as_bytes();
     let mut q: Option<u8> = None;
     let mut i = 0;

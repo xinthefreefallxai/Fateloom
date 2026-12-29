@@ -16,23 +16,26 @@
    - **Code and hooks** lists where code patches and hooks clash. On a PC port, with its exe set on the Overview and its Set up
      done, each hook is also checked against the game's code:
      - **No other change found**: no mod's patch touches that spot.
-     - **A mod changes the exact spot**: on ObeliskChamber, press **Make both work** (see below). fefw-recomp's and
+     - **A mod changes the exact spot**: on ObeliskChamber, pick who wins there (see below). fefw-recomp's and
        EmblemWeave's Set up stops, so choose one of the two mods there.
      - **Made for another game version**: the spot may be somewhere else in your game. Fateloom shows the new address for the mod's maker. It doesn't
        change the mod: many mods hold more addresses inside their DLL, and those need updating too.
      - **No clear spot**: Fateloom can't tell where the hook belongs. Ask the mod's maker.
 
-     **Patch and hook on the same spot** (ObeliskChamber): one mod's code patch changes the exact place another mod hooks. Set up
-     would leave out all of the first mod's code patches. **Make both work** writes a copy of those patches without that one
-     change, in a mod folder named `00-Fateloom code`. Weave does the same. Then:
-     - Run Set up (Rebuild the game code). It still names the first mod as left out and uses the copy in its place.
-     - At that one spot the mod with the hook decides. If the other mod has an option that works there, the option does nothing.
+     **Two mods change the same spot** (ObeliskChamber): one mod's code patch changes the exact place another mod hooks. Set up
+     would leave out all of the first mod's code patches. Fateloom shows both changes side by side:
+     - On one side is the mod with the hook, with what its maker says it does. On the other is the game's code as the patch
+       changes it.
+     - Pick who wins there. The other mod's change at that spot does nothing; everything else both mods change is kept. The mod
+       with the hook wins until you pick.
+     - Press **Merge with these picks**, or Weave. Fateloom writes a copy of the patches in a mod folder named
+       `00-Fateloom code`. Your mods' own files stay as they are.
+     - Run Set up (Rebuild the game code). It still names the mod with the patches as left out and uses the copy in its place.
      - Play a little with both mods. Fateloom can't tell whether they get along in the game.
      - After you add, update, switch off or remove one of these mods, read your mods in Fateloom again and update the copies or
-       take them away, then run Set up. Until then the copy stays in the game, and it can keep
-       the first mod's own patches out.
+       take them away, then run Set up. Until then the copy stays in the game, and it can keep the first mod's own patches out.
      - To switch a copy off, press **Take the copies away**. Don't use the game's mod menu for it: Fateloom writes the folder new.
-     - Some can't be fixed this way, for example when the patch changes several instructions in a row there. Fateloom says why.
+     - Sometimes only one of the two can win, or neither. Fateloom says why.
 
      For a mod made for another game version, Fateloom also needs that version's code. ObeliskChamber keeps it when you switch
      versions. Otherwise set it on the Overview: the file named `main`, in `exefs` where the PC port was set up with that version.
@@ -65,7 +68,8 @@ mods is read too.
 fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
 fateloom-cli code <mods folder> [--game <game folder>]              code patches and hooks, and where they clash
     [--game-code <main>] [--other-code <main of another version>]   the game's code to check hooks against, if not found
-    [--resolve]   write or update the copies that let a patch and a hook on the same spot work together
+    [--win "<mod with the patch>@0x<address>=hook"]   who wins where a patch sits on a hook: hook or patch
+    [--resolve]   write or update the copies that keep the rest of both mods
 fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
 ```
 

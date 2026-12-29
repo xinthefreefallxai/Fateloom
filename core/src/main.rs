@@ -269,13 +269,31 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
     }
 }
 
-/// The mods whose patches sit on another mod's hook, and Fateloom's fixed copies of them; `write`: make them now.
-fn print_fixes(s: &fateloom::code::Scan, root: &Path, fixes: &[fateloom::codefix::Fix], write: bool) -> Result<fateloom::codefix::State, String> {
-    use fateloom::codefix::{self, State, FOLDER};
+/// The mods whose patches sit on another mod's hook, both changes at each spot, and Fateloom's copies; `write`: make them now.
+fn print_fixes(s: &fateloom::code::Scan, root: &Path, fixes: &[fateloom::codefix::Fix], game: Option<&fateloom::codefix::Original>, write: bool) -> Result<fateloom::codefix::State, String> {
+    use fateloom::codefix::{self, State, Winner, FOLDER};
     for f in fixes {
-        match &f.blocked {
-            Some(why) => println!("  {}: can't be fixed automatically: {why}", f.mod_name),
-            None => println!("  {}: can be fixed; at {} spot(s) the hook's version would count", f.mod_name, f.spots.len()),
+        for (a, x) in &f.spots {
+            let hooks = x.hooks.iter().cloned().collect::<Vec<_>>().join(", ");
+            println!("  0x{a:x}: {} patches what {hooks} hooks", f.mod_name);
+            let v = codefix::view(s, f, *a, game);
+            for (at, own, now) in &v.lines {
+                println!("    {}0x{at:x}  {:<34}{}", if at == a { "> " } else { "  " }, own.as_deref().unwrap_or("?"), now.as_ref().map(|n| format!("{}: {n}", f.mod_name)).unwrap_or_default());
+            }
+            for (at, t) in &v.added {
+                println!("      0x{at:x}  added by {}: {t}", f.mod_name);
+            }
+            for t in s.sites.iter().filter(|t| t.addr == *a && x.hooks.contains(&t.mod_name)) {
+                println!("    {} hooks it ({}): {}", t.mod_name, t.kind, if t.note.is_empty() { "the mod does not say what for" } else { &t.note });
+            }
+            for (name, w, why) in [(&hooks, Winner::Hook, &x.no_hook), (&f.mod_name, Winner::Patch, &x.no_patch)] {
+                println!("    {} {name}{}", if x.winner == Some(w) { "wins:" } else { "or:  " }, why.as_ref().map(|t| format!(" (not possible: {t})")).unwrap_or_default());
+            }
+        }
+        if let Some(why) = &f.blocked {
+            println!("  {}: can't be fixed: {why}", f.mod_name);
+        } else if f.nothing_left {
+            println!("  {}: changes nothing else, so nothing needs a copy", f.mod_name);
         }
     }
     let was = codefix::state(s, root, fixes)?;
@@ -287,8 +305,8 @@ fn print_fixes(s: &fateloom::code::Scan, root: &Path, fixes: &[fateloom::codefix
     match was {
         State::None => {}
         State::Current => println!("  {FOLDER} is up to date"),
-        State::Needed => println!("  pass --resolve to write the fixed copies"),
-        State::Outdated => println!("  {FOLDER} no longer fits your mods: pass --resolve to update it"),
+        State::Needed => println!("  pass --resolve to write the copies that let both mods run"),
+        State::Outdated => println!("  {FOLDER} no longer fits your mods or picks: pass --resolve to update it"),
     }
     Ok(was)
 }
@@ -322,7 +340,8 @@ fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, di
         let what = match &c.verdict {
             Verdict::Fine => continue,
             Verdict::Changed(by) if by.iter().all(|m| fixed.iter().any(|f| f.mod_name == *m && f.blocked.is_none() && f.spots.contains_key(&c.addr))) => {
-                format!("fixed: Fateloom's copy of {}'s patches leaves this instruction to the hook", by.join(" and "))
+                let patch = fixed.iter().any(|f| by.contains(&f.mod_name) && f.spots.get(&c.addr).is_some_and(|x| x.winner == Some(fateloom::codefix::Winner::Patch)));
+                if patch { format!("settled: {} wins here, so this hook never runs", by.join(" and ")) } else { format!("settled: this hook wins over {}", by.join(" and ")) }
             }
             Verdict::Changed(by) => format!("review: {0} changes the instruction it hooks; {1}", by.join(" and "), fateloom::host::on_patched_hook(&by.join(" and "))),
             Verdict::Moved(to) => format!("for another game version; the same place here is 0x{to:x}"),
@@ -335,7 +354,7 @@ fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, di
 }
 
 /// `code <mods folder> [--main <build id>] [--functions <file>] [--game <folder>] [--our-sites <file>] [--game-code <main>]
-/// [--other-code <main of another version>]... [--resolve]`: code conflicts between
+/// [--other-code <main of another version>]... [--win <mod>@0x<address>=hook|patch]... [--resolve]`: code conflicts between
 /// the installed mods. The game program's own hook places come from --our-sites, else from the install --game names.
 fn code_cmd(args: &[String]) -> ExitCode {
     use fateloom::code::{build_of_mods, find_game_sites, read_game_sites, kind_words, norm_build, read_function_starts, report, scan};
@@ -346,6 +365,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
     // a capture run's list (ObeliskChamber.exe --capture-edits): which DLL edits which table files
     let mut edits: Option<Vec<fateloom::folder::DllEdit>> = None;
     let mut funcs = std::collections::BTreeSet::new();
+    let mut new_picks = Vec::new();
     let (mut game_code, mut other_code, mut resolve) = (None::<std::path::PathBuf>, Vec::new(), false);
     let mut i = 1;
     while i < args.len() {
@@ -368,6 +388,20 @@ fn code_cmd(args: &[String]) -> ExitCode {
             },
             ("--game-code", Some(f)) => game_code = Some(std::path::PathBuf::from(f)),
             ("--other-code", Some(f)) => other_code.push(std::path::PathBuf::from(f)),
+            ("--win", Some(p)) => {
+                use fateloom::codefix::Winner;
+                let read = |p: &str| {
+                    let (at, who) = p.rsplit_once('=')?;
+                    let (name, addr) = at.rsplit_once('@')?;
+                    let who = match who { "hook" => Winner::Hook, "patch" => Winner::Patch, _ => return None };
+                    Some(((name.to_string(), u64::from_str_radix(addr.strip_prefix("0x")?, 16).ok()?), who))
+                };
+                let Some(p) = read(p) else {
+                    eprintln!("--win takes <mod with the patch>@0x<address>=hook or =patch");
+                    return ExitCode::from(2);
+                };
+                new_picks.push(p);
+            }
             ("--resolve", _) => {
                 resolve = true;
                 i += 1;
@@ -375,7 +409,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
             }
             ("--our-sites", Some(f)) => our_file = Some(std::path::PathBuf::from(f)),
             _ => {
-                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--game <game folder>] [--our-sites <hook list>] [--dll-edits <capture folder>] [--game-code <main>] [--other-code <main of another game version>]... [--resolve]");
+                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--game <game folder>] [--our-sites <hook list>] [--dll-edits <capture folder>] [--game-code <main>] [--other-code <main of another game version>]... [--win <mod>@0x<address>=hook|patch]... [--resolve]");
                 return ExitCode::from(2);
             }
         }
@@ -410,7 +444,16 @@ fn code_cmd(args: &[String]) -> ExitCode {
     if file.is_some() && ours.is_empty() {
         println!("  note: the hook list has no sites for this game version");
     }
-    let fixes = fateloom::codefix::plan(&s, Path::new(&args[0]), &ours, main_build.as_deref());
+    let root = Path::new(&args[0]);
+    let mut places: Vec<std::path::PathBuf> = game_code.iter().cloned().collect();
+    places.extend(fateloom::movehook::own_mains(&[], game.as_deref()));
+    let own_code = fateloom::codefix::Original::find(&places, &s, root);
+    let mut picks = fateloom::codefix::saved_picks(root);
+    picks.extend(new_picks);
+    let fixes = fateloom::codefix::plan(&s, root, &ours, main_build.as_deref(), own_code.as_ref(), &picks);
+    if let Some((m, a)) = picks.keys().find(|(m, a)| !fixes.iter().any(|f| f.mod_name == *m && f.spots.contains_key(a))) {
+        println!("  note: the pick for {m} at 0x{a:x} fits no clash here");
+    }
     let r = report(&s, main_build.as_deref(), &funcs, &ours);
     println!("mods with code: {}", r.code_mods.len());
     for m in &r.code_mods {
@@ -482,7 +525,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
     for x in &r.patches_over_sites {
         println!("  0x{:x}: {} ({}) patches {}'s site ({})", x.addr, x.patch.0, x.patch.1, x.site.0, x.site.1);
     }
-    let fixed = match print_fixes(&s, Path::new(&args[0]), &fixes, resolve) {
+    let fixed = match print_fixes(&s, root, &fixes, own_code.as_ref(), resolve) {
         Ok(state) => state == fateloom::codefix::State::Current,
         Err(e) => {
             eprintln!("{e}");

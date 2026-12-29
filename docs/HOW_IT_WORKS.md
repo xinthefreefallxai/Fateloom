@@ -114,20 +114,31 @@ hook, see the next section).
 ### A patch on another mod's hook
 
 `codefix.rs`, ObeliskChamber only. Set up leaves out every patch of a mod that writes a hooked instruction
-(`apply_exefs_patches`). `codefix.rs` writes a copy of that mod's code patches and whole code files to
-`00-Fateloom code/<mod>/exefs`, without the bytes it writes to the hooked instructions. Set up still leaves the original out and
-applies the copy, so everything else both mods do is in, and at that instruction the hook runs over the game's own code.
+(`apply_exefs_patches`). The player picks who counts at that spot, and Fateloom writes a copy of the patching mod's code patches and
+whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the original out and applies the copy.
 
-- **Why the hook's version:** running the hook and then the patched instruction does both changes at once, which neither mod
-  expects. The patch is the one that can be left out without touching the hook mod's DLL.
+- **The hook wins** (the default): the copy leaves out the bytes it writes to the hooked instruction, so the hook runs over the
+  game's own code there.
+- **The patch wins:** Set up accepts no write on a hooked instruction, so the copy goes around it. The instruction before it becomes
+  a branch to the free end of the last page of the game's code, where that instruction, the patched one and a branch back stand
+  (`exefs/fateloom/<build>.ips`; `arm.rs` moves them). The hook stays set and never runs. Not possible when the game reaches the
+  spot any other way (a direct branch to it, a function's start), when the instruction before is hooked, changed by another mod or
+  a call, when one of the two can't be moved, when the spot is the comparison before a jump table (the lifter reads the number of
+  cases there), when there is no free space, or when another midhook is within 0x4000 bytes: the way around cuts the game's
+  function in two, and the lifter may then not call that hook.
+- **Why not both:** running the hook and then the patched instruction does both changes at once, which neither mod expects.
+- **The game's own code** is needed for the patch to win: the `main` beside the player's game files, the copy Set up keeps without
+  mods (`build/exefs_base`), or the one the recomp runs. Set up writes the mods' patches into that last one and lists them in
+  `exefs_mods.txt`; it is used only when it holds just what those mods' files say now, and what our own copies replaced is in
+  the marker file. A pick that can't win for want of this code is kept, and nothing is written until it can or the player picks
+  again.
 - **Load order:** of whole code files the first mod by name counts (`layered_picks`), so the copy sorts first. Of patches on the
-  same bytes the last mod counts, so a mod that overlaps a third mod's patches is not fixed: the order would change.
-- **Not fixed either:** a change of several instructions in a row around the hook, a whole `main`, a code file another mod replaces
-  too, whole code files in a folder that sorts before the copies, a `.pchtxt` line that writes more than the hooked instruction, a
-  mod with a file Fateloom can't read, a mod that changes nothing else, and a patch on one of the port's own hook places (Set up
-  refuses the copy too; only known when the port's hook list is found).
-- **Not seen:** related changes a few instructions away from the hook. The copy keeps those, so the pair still needs a try in the
-  game.
+  same bytes the last mod counts, so a mod that overlaps a third mod's patches is not merged: the order would change.
+- **Not merged either:** a whole `main`, a code file another mod replaces too, whole code files in a folder that sorts before the
+  copies, a mod with a file Fateloom can't read, and a patch on one of the port's own hook places (Set up refuses the copy too;
+  only known when the port's hook list is found). The hook can't win over a change of several instructions in a row.
+- **Not seen:** related changes a few instructions away from the spot (the copy keeps those), and a jump to the spot through an
+  address worked out while the game runs.
 - **Stale copies:** if the hook mod goes away and Set up runs before Fateloom does, the copy is applied before the original. The
   original's change at the hook can then stay out, because both want the same free space for added code.
 - **The folder** carries `fateloom_code.txt`. Only a folder with it is replaced or removed, and Fateloom doesn't read it as a mod.
