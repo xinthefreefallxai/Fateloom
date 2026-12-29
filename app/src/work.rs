@@ -206,8 +206,7 @@ impl Settings {
         let Some(dir) = Path::new(clean(&self.exe)).parent().filter(|d| !d.as_os_str().is_empty()) else {
             return Err(format!("Set {program}'s exe on the Overview to check your mods' hooks against the game's code."));
         };
-        let main = movehook::find_main(dir).ok_or_else(|| format!("The hooks are not checked against the game's code: {program}'s Set up has not unpacked it yet."))?;
-        let game = Code::read(&main)?;
+        let (_, game) = movehook::game_code(dir)?.ok_or_else(|| format!("The hooks are not checked against the game's code: {program}'s Set up has not unpacked it yet."))?;
         let mut others = Vec::new();
         let mut note = None;
         if !clean(&self.other_code).is_empty() {
@@ -216,6 +215,7 @@ impl Settings {
                 Err(e) => note = Some(e),
             }
         }
+        others.extend(movehook::kept_versions(dir, scan, &game));
         let (all, mut notes) = movehook::check(scan, &game, &others);
         notes.extend(note);
         Ok((all, notes))

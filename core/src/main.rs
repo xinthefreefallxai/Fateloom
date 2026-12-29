@@ -270,16 +270,27 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
 }
 
 /// The hooks against the code the game will run.
-fn print_hook_check(s: &fateloom::code::Scan, game: Option<std::path::PathBuf>, others: &[std::path::PathBuf]) -> Result<(), String> {
-    use fateloom::movehook::{check, Code, Verdict};
-    let Some(game) = game else {
+fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, dir: Option<&std::path::Path>, others: &[std::path::PathBuf]) -> Result<(), String> {
+    use fateloom::movehook::{check, game_code, kept_versions, Code, Verdict};
+    let found = match (main, dir) {
+        (Some(m), _) => Some((m.to_path_buf(), Code::read(m)?)),
+        (None, Some(d)) => game_code(d).unwrap_or_else(|e| {
+            println!("note: {e}");
+            None
+        }),
+        _ => None,
+    };
+    let Some((path, game)) = found else {
         println!("hooks against the game's code: not checked (pass --game <folder of the game's exe> after its Set up, or --game-code <main>)");
         return Ok(());
     };
-    let others = others.iter().map(|p| Code::read(p)).collect::<Result<Vec<_>, _>>()?;
-    let (all, notes) = check(s, &Code::read(&game)?, &others);
+    let mut others = others.iter().map(|p| Code::read(p)).collect::<Result<Vec<_>, _>>()?;
+    if let Some(d) = dir {
+        others.extend(kept_versions(d, s, &game));
+    }
+    let (all, notes) = check(s, &game, &others);
     let fine = all.iter().filter(|c| c.verdict == Verdict::Fine).count();
-    println!("hooks against the game's code ({}): {fine} of {} fine", game.display(), all.len());
+    println!("hooks against the game's code ({}): {fine} of {} fine", path.display(), all.len());
     for n in notes {
         println!("  note: {n}");
     }
@@ -439,7 +450,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
         println!("  0x{:x}: {} ({}) patches {}'s site ({})", x.addr, x.patch.0, x.patch.1, x.site.0, x.site.1);
     }
     if fateloom::host::loads_code_mods() && !s.sites.is_empty() {
-        if let Err(e) = print_hook_check(&s, game_code.or_else(|| game.as_deref().and_then(fateloom::movehook::find_main)), &other_code) {
+        if let Err(e) = print_hook_check(&s, game_code.as_deref(), game.as_deref(), &other_code) {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }

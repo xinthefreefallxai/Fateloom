@@ -21,8 +21,8 @@
        change the mod: many mods hold more addresses inside their DLL, and those need updating too.
      - **No clear spot**: Fateloom can't tell where the hook belongs. Ask the mod's maker.
 
-     For a mod made for another game version, also set that version's code file on the Overview: the file named `main`, in
-     `exefs` where the PC port was set up with that version.
+     For a mod made for another game version, Fateloom also needs that version's code. ObeliskChamber keeps it when you switch
+     versions. Otherwise set it on the Overview: the file named `main`, in `exefs` where the PC port was set up with that version.
 6. Press **Weave**. Fateloom names the merged mod so that it wins those files over the single mods:
 
 | Where you play | Which mod wins a file | Merged mod | Switching a mod off |

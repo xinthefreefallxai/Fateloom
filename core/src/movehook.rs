@@ -194,16 +194,23 @@ pub struct Checked {
 pub fn check(s: &Scan, game: &Code, others: &[Code]) -> (Vec<Checked>, Vec<String>) {
     let mut notes = Vec::new();
     // a mod can bring a whole main: the first one that is for this version counts, as on Eden (patch_manager.cpp PatchExeFSMods)
+    let same = |a: &str| crate::code::same_build(a, &game.build);
     let mut whole: Option<(&str, Code)> = None;
     for (m, f) in s.whole.iter().filter(|(_, f)| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("main"))) {
         match Code::read(f) {
             Ok(c) if c.build != game.build => notes.push(format!("{m} brings a whole main for another version of the game")),
-            Ok(c) if whole.is_none() => whole = Some((m, c)),
+            Ok(c) if whole.is_none() => {
+                // ObeliskChamber's Set up writes such a file, and patches, into the main on disk
+                let patched = |i: usize| s.patches.iter().any(|p| same(&p.build) && p.ranges.iter().any(|(at, n)| *at < 4 * i as u64 + 0x104 && at + n > 4 * i as u64 + 0x100));
+                if (0..game.words.len().max(c.words.len())).all(|i| game.words.get(i) == c.words.get(i) || patched(i)) {
+                    notes.push(format!("the game was set up with {m}'s whole main already in it, so what {m} changes can't be told apart here"));
+                }
+                whole = Some((m, c));
+            }
             Ok(_) => notes.push(format!("{m} brings a whole main too; the one of {} counts", whole.as_ref().unwrap().0)),
             Err(e) => notes.push(e),
         }
     }
-    let same = |a: &str| crate::code::same_build(a, &game.build);
     let mut out = Vec::new();
     for st in &s.sites {
         let here = same(&st.build);
@@ -258,9 +265,53 @@ pub fn check(s: &Scan, game: &Code, others: &[Code]) -> (Vec<Checked>, Vec<Strin
     (out, notes)
 }
 
-/// Where a recomp keeps the game's `main` that its Set up unpacked, from the folder of its exe.
-pub fn find_main(game_dir: &Path) -> Option<PathBuf> {
-    ["exefs/main", "game/dump/exefs/main"].iter().map(|r| game_dir.join(r)).find(|p| p.is_file())
+/// The game's `main` that a recomp runs, from the folder of its exe: the one its settings file names ([fs] main, else [fs] exefs), else
+/// where Set up unpacks it. The first that can be read; None when there is none at all.
+pub fn game_code(game_dir: &Path) -> Result<Option<(PathBuf, Code)>, String> {
+    let (mut main, mut exefs) = (None, None);
+    for ini in ["ObeliskChamber.ini", "fefw.ini"] {
+        let Ok(t) = std::fs::read(game_dir.join(ini)) else { continue };
+        let mut fs = false;
+        for l in String::from_utf8_lossy(&t).trim_start_matches('\u{feff}').lines() {
+            let l = l.split([';', '#']).next().unwrap_or("").trim();
+            if l.starts_with('[') {
+                fs = l.eq_ignore_ascii_case("[fs]");
+            } else if let Some((k, v)) = l.split_once('=').filter(|_| fs) {
+                let v = v.trim().trim_matches('"');
+                let to = match k.trim().to_ascii_lowercase().as_str() {
+                    "main" => &mut main,
+                    "exefs" => &mut exefs,
+                    _ => continue,
+                };
+                if !v.is_empty() {
+                    *to = Some(game_dir.join(v));
+                }
+            }
+        }
+        break; // the program has one settings file
+    }
+    let places = [main, exefs.map(|e| e.join("main")), Some(game_dir.join("exefs/main")), Some(game_dir.join("game/dump/exefs/main"))];
+    let mut why = None;
+    for p in places.into_iter().flatten().filter(|p| p.is_file()) {
+        match Code::read(&p) {
+            Ok(c) => return Ok(Some((p, c))),
+            Err(e) => why = why.or(Some(e)),
+        }
+    }
+    why.map_or(Ok(None), Err)
+}
+
+/// The mains of other game versions that ObeliskChamber keeps after a switch between versions, for the versions the mods' hooks
+/// name (`build/versions/<build ID>/exefs/main`: fefw_build.py, build_paths).
+pub fn kept_versions(game_dir: &Path, s: &Scan, game: &Code) -> Vec<Code> {
+    let Ok(rd) = std::fs::read_dir(game_dir.join("build/versions")) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| {
+            let id = e.file_name().to_string_lossy().into_owned();
+            !crate::code::same_build(&id, &game.build) && s.sites.iter().any(|t| crate::code::same_build(&t.build, &id))
+        })
+        .filter_map(|e| Code::read(&e.path().join("exefs/main")).ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -393,6 +444,10 @@ mod tests {
         assert_eq!(v, [Verdict::Fine, Verdict::Moved(addr(2516)), Verdict::Changed(vec!["big".into()])]);
         assert!(notes.len() == 1 && notes[0].starts_with("other "), "{notes:?}");
 
+        // Set up already wrote it into the game's main
+        let set_up = Code::new(game.build.clone(), w.clone());
+        assert!(check(&s, &set_up, &[]).1.iter().any(|n| n.contains("already in it")));
+
         let mut bad = file(0xaa, &w, true);
         bad.truncate(5000);
         std::fs::write(root.join("big/exefs/main"), &bad).unwrap();
@@ -400,6 +455,31 @@ mod tests {
         bad[0xc] = 0x81;
         std::fs::write(root.join("big/exefs/main"), &bad).unwrap();
         assert!(Code::read(&root.join("big/exefs/main")).err().unwrap().contains("Set up"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_the_games_code() {
+        let root = std::env::temp_dir().join(format!("fateloom_gamecode_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let old = root.join("build/versions").join("BB".repeat(20)).join("exefs");
+        for d in [&root.join("exefs"), &root.join("mine"), &old] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        assert!(game_code(&root).unwrap().is_none());
+        std::fs::write(root.join("exefs/main"), b"NSO0").unwrap();
+        assert!(game_code(&root).is_err());
+        std::fs::write(root.join("exefs/main"), file(0xaa, &[1; 20], false)).unwrap();
+        assert_eq!(game_code(&root).unwrap().unwrap().0, root.join("exefs/main"));
+        std::fs::write(root.join("mine/main"), file(0xaa, &[1; 20], false)).unwrap();
+        std::fs::write(root.join("ObeliskChamber.ini"), "[gfx]\nexefs = no\n[fs]\nexefs = mine ; here\nmain =\n").unwrap();
+        let (p, game) = game_code(&root).unwrap().unwrap();
+        assert_eq!(p, root.join("mine/main"));
+        std::fs::write(old.join("main"), file(0xbb, &[1; 20], false)).unwrap();
+        let mut s = Scan::default();
+        assert!(kept_versions(&root, &s, &game).is_empty());
+        s.sites = vec![site("m", &"bb".repeat(20), addr(1))];
+        assert_eq!(kept_versions(&root, &s, &game).len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

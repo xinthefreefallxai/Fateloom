@@ -93,12 +93,14 @@ given as its start (16 or more hex digits).
 
 `movehook.rs` compares each `.sites` hook with the code the game will run. It only reports; no mod is changed.
 
-- **The game's code** is the `main` the recomp's Set up unpacked: `exefs/main` in the folder of its exe (release package) or
-  `game/dump/exefs/main` (source tree). Set up unpacks the game's own packed file; Fateloom reads plain and LZ4 files only.
+- **The game's code** is the `main` the recomp runs: the one its settings file names (`[fs] main`, else `[fs] exefs`), else the one
+  Set up unpacked, `exefs/main` in the folder of its exe (release package) or `game/dump/exefs/main` (source tree). Set up
+  writes the mods' patches into that file, so patches are looked up by address, not by comparing code. Set up unpacks the game's own packed file; Fateloom reads plain and LZ4 files only.
 - **Changed by another mod:** a patch of another mod for the same build covers the hooked instruction, or another mod's whole
   `main` has something else there. A mod's own patches don't count.
 - **Moved:** another mod's whole `main` has the place at another address, or the hook is for another game version and the player
-  gave that version's `main`. A mod with hooks for the game's own version is checked by those alone.
+  gave that version's `main`, or ObeliskChamber kept it after a version switch (`build/versions/<build ID>/exefs/main`,
+  `game-build/release/fefw_build.py`, `build_paths`). A mod with hooks for the game's own version is checked by those alone.
 - **Finding a place again** (`locate`): call targets, page addresses and load offsets are left out of each instruction, since a
   new build changes them. The place is where the most instructions in a row are the same (up to 64 each way, at least 12), and
   it must be the only such place, seen from both sides. Between equal places, how far the code around the hook moved decides.
