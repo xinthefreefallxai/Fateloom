@@ -258,6 +258,9 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
         if depth == 1 && d.join(crate::codefix::MARKER).is_file() {
             return;
         }
+        if crate::hookmod::is_ours(d) {
+            return; // Fateloom's own hook helper is no mod of the player's
+        }
         if depth > 0 && ["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| d.join(k).is_dir()) {
             out.push((name.to_string(), d.to_path_buf()));
             return;

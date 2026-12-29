@@ -1,0 +1,3 @@
+# Windows (MSVC): no Visual C++ redistributable needed, above all for fateloom_hooks.dll, which the game loads on the player's PC
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

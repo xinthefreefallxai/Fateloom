@@ -181,6 +181,65 @@ hold already stays as it is.
 
 Not covered: patches removed since the last Set up (they are still in the game's `main`), hooks a DLL makes on its own, code outside `main`, and a function whose meaning changed around an unchanged hook.
 
+## Hook helper
+
+`hooks/` builds `fateloom_hooks.dll`, a code mod that Fateloom puts into `00-Fateloom hooks/exefs/` (`core/src/hookmod.rs`). It
+changes no file of another mod and needs nothing from the recomp.
+
+The clash it solves: entry hooks and midhooks at one address run in the order they were registered, and the first that returns
+nonzero ("handled") ends the chain (ObeliskChamber, fefw-recomp and EmblemWeave `runtime/src/core/hooks.cpp`,
+`runtime/include/nxrt/hooks.h`). Mods register in folder name order (`runtime/src/services/mods_dll.cpp` load_dll_mods, start_all).
+Inline hooks all run, so they need nothing.
+
+How it gets between (`hooks/src/win.rs`): its folder sorts first, so its `nxmod_early` runs before the next mod loads. It registers
+with `LdrRegisterDllNotification`; in each DLL loaded after it that exports `nxmod_init`, it points that export and `nxmod_early`
+at stubs of its own, in memory. When the runtime calls them it swaps the four hook functions in the mod's own `NxModApi` table and
+calls the real function. Every hook is still registered with the runtime one to one, during its own mod's start, so ids,
+`hook_remove` and the runtime's clean-up of a mod that declines work as before.
+
+The order (`hooks/src/chain.rs`), from what each hook is seen to answer:
+
+| Goes | What it was seen to do | Why there |
+|---|---|---|
+| First | Handled the call after running the game's function itself (`call_guest` came back through this place) | Everything else runs once, inside it |
+| Next | Always let the game carry on, or not called yet | Loses nothing by going before a replacement |
+| Last | Handled the call without the place being reached again | It hides only another one like it; there the player's choice goes first, then the load order |
+
+### Two that replace the same function
+
+When a hook handles a call without running the game's function, and another mod's hook there is known to do the same, both are asked,
+each with the registers the call came with. `hooks/src/join.rs` picks the answer the way the tables are merged: the game's own
+answer is the base, a mod that gives the same one changed nothing, and the one that did change it wins. Two different changes of one
+answer: the player's choice, then the load order, and the place is reported as `differ`.
+
+This happens by itself only at an entry hook of a function that only reads (`hooks/src/reads.rs`): its ARM64 code, and that of every
+function it calls, is followed in the game's memory, and has no store outside the stack, no atomic, no call through a pointer or
+into another module, and no system instruction. Then running it once more for its answer changes nothing. A hook of another mod
+inside that code also rules it out. Everywhere else only the first runs, unless the player lets all run (`both` in
+`hooks_first.tsv`); then the one that counts runs last, so what it writes stays.
+
+Limits: `call_guest` gives back x0 only, so for an answer in a vector register (decimal numbers) the game's own is not known, and
+two different answers there count as `differ`. The check reads the code as it is in memory: a code patch the port compiled in but
+did not write there is not seen, nor are the port's own hooks inside the function, which run once more when the game's version is asked.
+Only the game's function is checked: both mods' replacements run, with whatever else they do.
+
+A hook that ran before one that wraps is not run again inside it, so each hook gets one turn for each call. The exception is a hook
+seen to call the function for a purpose of its own and then let the game carry on: the others see that call too.
+
+Until something is seen, the order is the runtime's own, so of two mods that replace the same thing either may win once while the
+helper learns. `hooks_seen.tsv` keeps what was learned for the next start;
+`hooks_first.tsv` holds the player's choices. Both know a mod by its folder's name without a launcher's `NN-` number. A midhook that runs the rest of the function itself counts as replacing: the
+lifter gives the site's own function no callout, so the place is not reached again (`recomp/nxrecomp/program.py` lift_function; EmblemWeave's calls it at a function's
+start, and there it counts as wrapping).
+
+EmblemWeave catches a C++ exception out of a hook, goes on with the next and drops the hook at the third (its `hooks.cpp`
+invoke_site_hook). After its first exception a hook therefore runs from its own registration, so the later ones count against
+the right mod; the first may be logged against another. EmblemWeave's start-up notice about mods at the same place still names
+the runtime's own order.
+
+Not covered: function pointers a mod swaps in the game's own tables (`make_writable` and `make_function`), code patches, native Linux code mods (`.so`), and mods that load before the helper (reported).
+`hooks/tests/runtime.rs` runs the built DLL between a made-up runtime and made-up mods; CI runs it on Windows.
+
 ## The merged mod
 
 `00-Merged` (or `zz-Merged`) holds only the merged files plus:
