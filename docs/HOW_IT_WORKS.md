@@ -55,8 +55,11 @@ also the string pool.
 - **Patches of data files** (`romfs_ext/<path>.ips`, ObeliskChamber and the Eden family). Their places are byte offsets in the file they
   were made for, and the game applies them to the merged file, where rows have moved. So each mod's patch is applied to its own copy, or to
   the game's file, and merged as that mod's copy. The merged mod ships a patch without any change under the same name: of two patches
-  for one file the game uses the winning mod's (`RomfsExt` in ObeliskChamber's `runtime/src/services/fs_romfs.cpp`). A patch that fits both game versions'
-  files is taken as made for the current one, or for the older one when that changes fewer rows.
+  for one file the game uses the winning mod's (`RomfsExt` in ObeliskChamber's `runtime/src/services/fs_romfs.cpp`). A patch can be
+  made for the game's file, the one from before the update, or as an add-on for another mod's file (the winner's, where the game runs
+  it). It is put on each, and the best fit counts: the fewest records that begin or end with a byte that is there already (a tool that
+  compares two files writes none on the right one), then the fewest rows changed. When that is even, it is taken as made for the
+  game's file, and the report says so if the others would give something else.
 - **Files taken out** (`romfs_ext/<path>.stub`). One mod's stub takes a file or folder out whoever has a copy, a merged one too, so the
   file is not merged and the report names the mod.
 

@@ -537,7 +537,7 @@ impl App {
                         }
                         let older: Vec<&str> = s.tables.older.iter().filter(|(_, p)| *p == f.path).map(|(m, _)| m.as_str()).collect();
                         if !older.is_empty() {
-                            ui.label(RichText::new(format!("Made for the game version before the update: {}. Only the mod's own changes are used, so the update's changes stay.", older.join(", "))).color(MUTED));
+                            ui.label(RichText::new(format!("Made for the game version before the update: {}. Only the mod's own changes are used, so the update's other changes stay. Where both changed the same value, the mod's is used.", older.join(", "))).color(MUTED));
                         }
                         for c in conflicts {
                             let key = (f.path.clone(), c.sheet.clone(), c.row.clone(), c.what.clone());

@@ -29,9 +29,11 @@ Fateloom warns you when a mod's name would sort past the merged mod, since that 
 What merges and what doesn't:
 - Tables (`GameData/*.bin`) are compared row by row against the game's own copy. Every row that only one mod changes or adds
   is kept.
-- A table made for the game version before the update keeps only the mod's own changes, so the update's changes stay. This needs the
+- A table made for the game version before the update keeps only the mod's own changes, so the update's other changes stay. Where both changed the same value,
+  the mod's is used. This needs the
   game files from before the update (step 4). Fateloom weaves such a table even when only one mod changes it.
-- Small patches of data files (`romfs_ext`, `.ips`) are woven in like any other change. This is for ObeliskChamber and the Eden family.
+- Small patches of data files (`romfs_ext`, `.ips`) are woven in like any other change. Fateloom says so when it
+  can't tell which copy of the table a patch was made for. This is for ObeliskChamber and the Eden family.
 - When a mod takes a file out of the game (`romfs_ext`, `.stub`), no mod's copy of it counts. Fateloom names the mod; switch it off
   to keep the file.
 - Mods for a DLC, or for another game, in the same mods folder are left alone on the PC ports.
@@ -52,6 +54,7 @@ fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every t
         [--older <romfs before the update>]                         and keep the update's changes for older mods
 fateloom-cli code <mods folder> [--game <game folder>]              code patches and hooks, and where they clash
 fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
+        (add the same --patch <update romfs> you merged with)
 ```
 
 ## ObeliskChamber only
