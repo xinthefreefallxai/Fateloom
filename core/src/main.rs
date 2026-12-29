@@ -423,7 +423,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
                     match who {
                         "hook" => one.spots.insert((name.into(), addr), Winner::Hook).is_none(),
                         "patch" => one.spots.insert((name.into(), addr), Winner::Patch).is_none(),
-                        "" => one.clashes.insert(addr, name.into()).is_none(),
+                        "" => one.clashes.insert(addr, (addr + 4, name.into())).is_none(),
                         _ => return None,
                     };
                     Some(one)
@@ -479,11 +479,13 @@ fn code_cmd(args: &[String]) -> ExitCode {
     let root = Path::new(&args[0]);
     let mut places: Vec<std::path::PathBuf> = game_code.iter().cloned().collect();
     places.extend(fateloom::movehook::own_mains(&[], game.as_deref()));
-    let own_code = fateloom::codefix::Original::find(&places, &s, root);
+    // the version the recomp is set up with comes before the one of a file named here
+    let set_up = game.as_deref().and_then(fateloom::movehook::running_build).or_else(|| game_code.as_deref().and_then(fateloom::movehook::Code::build_of));
+    let own_code = fateloom::codefix::Original::find(&places, set_up.as_deref(), &s, root);
     let mut picks = fateloom::codefix::saved_picks(root);
     picks.extend(&new_picks);
     let plan = fateloom::codefix::plan(&s, root, &ours, main_build.as_deref(), own_code.as_ref(), &picks);
-    let lost = picks.clashes.iter().filter(|(a, m)| !m.is_empty() && !plan.clashes.iter().any(|c| c.at == **a && c.mods.contains(m))).map(|(a, m)| (m, a));
+    let lost = picks.clashes.iter().filter(|(a, (end, m))| !m.is_empty() && !plan.clashes.iter().any(|c| c.meets(**a, *end) && c.mods.contains(m))).map(|(a, (_, m))| (m, a));
     if let Some((m, a)) = picks.spots.keys().map(|(m, a)| (m, a)).filter(|(m, a)| !plan.fixes.iter().any(|f| f.mod_name == **m && f.spots.contains_key(a))).chain(lost).next() {
         println!("  note: the pick for {m} at 0x{a:x} fits no clash here");
     }

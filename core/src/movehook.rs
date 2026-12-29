@@ -111,6 +111,13 @@ impl Code {
         Ok(c)
     }
 
+    /// The build ID alone.
+    pub fn build_of(p: &Path) -> Option<String> {
+        let mut b = [0; 0x100];
+        std::io::Read::read_exact(&mut std::fs::File::open(p).ok()?, &mut b).ok()?;
+        b.starts_with(b"NSO0").then(|| b[0x40..0x60].iter().map(|c| format!("{c:02x}")).collect())
+    }
+
     pub fn index(&self, addr: u64) -> Option<usize> {
         let o = addr.checked_sub(crate::code::MAIN_BASE).filter(|o| o % 4 == 0)? / 4;
         (o < self.words.len() as u64).then_some(o as usize)
@@ -345,6 +352,11 @@ pub fn own_mains(romfs: &[PathBuf], game_dir: Option<&Path>) -> Vec<PathBuf> {
         v.extend(game_mains(d));
     }
     v
+}
+
+/// The game version a recomp is set up with.
+pub fn running_build(game_dir: &Path) -> Option<String> {
+    game_mains(game_dir).iter().find_map(|p| Code::build_of(p))
 }
 
 /// The game's `main` that a recomp runs, from the folder of its exe: the one its settings file names ([fs] main, else [fs] exefs), else

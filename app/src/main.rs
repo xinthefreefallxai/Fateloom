@@ -47,7 +47,7 @@ enum Done {
 enum FixDo {
     Pick(String, u64, Winner),
     /// Two patches on one piece of code: where, and the mod ("" for no pick).
-    Over(Vec<(u64, String)>),
+    Over(Vec<(u64, (u64, String))>),
     Write,
     Remove,
 }
@@ -758,7 +758,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     for m in *mods {
                         if ui.add_enabled(idle, egui::Button::new(format!("{m} wins everywhere"))).clicked() {
-                            out = Some(FixDo::Over(all.iter().filter(|c| c.mods == **mods && !c.no.contains_key(m)).map(|c| (c.at, m.clone())).collect()));
+                            out = Some(FixDo::Over(all.iter().filter(|c| c.mods == **mods && !c.no.contains_key(m)).map(|c| (c.at, (c.end, m.clone()))).collect()));
                         }
                     }
                 });
@@ -774,7 +774,7 @@ impl App {
                         ui.set_width(ui.available_width());
                         thread_chip(ui, self.mod_color(m), m);
                         if ui.add_enabled(idle && !c.no.contains_key(m), egui::RadioButton::new(wins, if wins { "Wins here" } else { "Let this one win" })).clicked() && c.pick.as_ref() != Some(m) {
-                            out = Some(FixDo::Over(vec![(c.at, m.clone())]));
+                            out = Some(FixDo::Over(vec![(c.at, (c.end, m.clone()))]));
                         }
                         if let Some(why) = c.no.get(m) {
                             ui.label(RichText::new(format!("Can't win: {why}.")).color(GOLD).small());
@@ -808,7 +808,7 @@ impl App {
                 _ => {}
             }
             if c.pick.is_some() && ui.add_enabled(idle, egui::Button::new("Take the pick back")).clicked() {
-                out = Some(FixDo::Over(vec![(c.at, String::new())]));
+                out = Some(FixDo::Over(vec![(c.at, (c.end, String::new()))]));
             }
         };
         const OPEN: usize = 10;

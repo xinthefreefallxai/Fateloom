@@ -128,8 +128,8 @@ whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the orig
   function in two, and the lifter may then not call that hook.
 - **Why not both:** running the hook and then the patched instruction does both changes at once, which neither mod expects.
 - **The game's own code** is needed for the patch to win: the `main` beside the player's game files (packed as in the dump:
-  `zbic.rs` unpacks it and checks its hash), a copy without mods that Set up made (`build/exefs_base`, gone when it is done), or the
-  one the recomp runs. Set up writes the mods' patches into that last one and lists them in
+  `zbic.rs` unpacks it and checks the hash the file gives), a copy without mods that Set up made (`build/exefs_base`, gone when it is done), or the
+  one the recomp runs. Only a file for the game version the recomp is set up with counts. Set up writes the mods' patches into that last one and lists them in
   `exefs_mods.txt`; it is used only when it holds just what those mods' files say now, and what our own copies replaced is in
   the marker file. A pick that can't win for want of this code is kept, and nothing is written until it can or the player picks
   again.
@@ -162,9 +162,11 @@ hold already stays as it is.
 - **A clash in data** is just the bytes both write.
 - **Picks:** without one, nothing is written and Set up does as above. With one, the winner's piece is written again to
   `zz-Fateloom code/exefs/<build>.ips`, which Set up applies last. A mod whose name sorts after that folder can't be handled. The
-  picks are in that folder's `fateloom_code.txt`, by address; a pick still counts when the clash grows around it.
+  picks are in that folder's `fateloom_code.txt`, by address; a pick still counts while the clash
+  overlaps the place it was made for.
 - **Not compared:** a mod with a patch outside the code and data (what Set up does then depends on the file and the settings), or with
-  text in a `.pchtxt`. Its overlaps are only listed.
+  text in a `.pchtxt`. Its overlaps are only listed, nobody can win a clash it is part of, and a mod that shares free space with it isn't
+  compared either.
 - **With a copy of ours in play** (a hook, or moved code) there is always a winner, by default the last mod by name, since the copy
   comes first and the order would otherwise change.
 - **Added code in the same place:** the space behind the game's code up to the end of the page is free, and a second mod that writes

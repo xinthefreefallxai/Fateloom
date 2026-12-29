@@ -46,6 +46,10 @@ pub struct Clash {
 }
 
 impl Clash {
+    pub fn meets(&self, at: u64, end: u64) -> bool {
+        at < self.end && end > self.at
+    }
+
     /// What makes the winner count. Nothing without one.
     pub(crate) fn wins(&self) -> Option<&Bytes> {
         let w = self.winner.as_ref()?;
@@ -67,8 +71,12 @@ fn word(b: &Bytes, own: Option<u32>, a: u64) -> Option<Option<u32>> {
     any.then(|| now.into_iter().collect::<Option<Vec<u8>>>().map(|v| u32::from_le_bytes(v.try_into().unwrap())))
 }
 
-/// Everything two of the mods don't agree on. `layers`: a later one counts over an earlier one. `picks`: start of a clash and the mod picked there ("" for none).
-pub(crate) fn find(layers: &[Layer], game: &Original, picks: &BTreeMap<u64, String>) -> Vec<Clash> {
+/// A mod Fateloom can't compare, and where it writes: (address, length), in order.
+pub(crate) type Odd<'a> = (&'a str, Vec<(u64, u64)>);
+
+/// Everything two of the mods don't agree on. `layers`: a later one counts over an earlier one. `odd`: mods whose patches are there too, but not in
+/// `layers`. `picks`: as in `codefix::Picks`.
+pub(crate) fn find(layers: &[Layer], game: &Original, odd: &[Odd], picks: &BTreeMap<u64, (u64, String)>) -> Vec<Clash> {
     let mut out = in_code(layers, game);
     out.extend(in_data(layers, game));
     for c in &mut out {
@@ -77,11 +85,14 @@ pub(crate) fn find(layers: &[Layer], game: &Original, picks: &BTreeMap<u64, Stri
                 c.no = c.mods.iter().map(|m| (m.clone(), why.clone())).collect();
             }
         }
+        if let Some((m, _)) = odd.iter().find(|(_, r)| r.iter().any(|(o, n)| *o < c.end && o + n > c.at)) {
+            c.no = c.mods.iter().map(|x| (x.clone(), format!("{m} changes this place too, and has a patch that Fateloom can't compare"))).collect();
+        }
         // a clash can start elsewhere since it was picked: another version of a mod, or one more mod
         c.pick = match picks.get(&c.at) {
-            Some(p) => Some(p).filter(|p| c.mods.contains(p)).cloned(),
+            Some((_, p)) => Some(p).filter(|p| c.mods.contains(p)).cloned(),
             None => {
-                let mut old = picks.range(c.at..c.end).map(|(_, p)| p).filter(|p| c.mods.contains(p));
+                let mut old = picks.iter().filter(|(at, (end, p))| c.meets(**at, *end) && c.mods.contains(p)).map(|(_, (_, p))| p);
                 old.next().filter(|p| old.all(|o| o == *p)).cloned()
             }
         };

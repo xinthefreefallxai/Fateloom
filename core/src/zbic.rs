@@ -326,7 +326,7 @@ fn block(b: &[u8], start: usize, out: &mut Vec<u8>, carry: &mut Carry) -> Get<()
     let [Some(ll), Some(of), Some(ml)] = &carry.tables else { return None };
     let mut bits = Bits::new(b.get(at..)?)?;
     let mut s = [ll, of, ml].map(|t| bits.take(t.log) as usize);
-    let mut lits = &lits[..];
+    let (mut lits, whole) = (&lits[..], out.len());
     for i in 0..count {
         let (l, o, m) = (ll.cells[s[0]], of.cells[s[1]], ml.cells[s[2]]);
         if o.0 > 31 {
@@ -360,6 +360,10 @@ fn block(b: &[u8], start: usize, out: &mut Vec<u8>, carry: &mut Carry) -> Get<()
             for (k, c) in [(0, l), (2, m), (1, o)] {
                 s[k] = c.2 as usize + bits.take(c.1 as u32) as usize;
             }
+        }
+        // no block holds more than 128 KiB
+        if bits.left < 0 || out.len() - whole + plain + long > 1 << 17 {
+            return None;
         }
         out.extend(lits.get(..plain)?);
         lits = &lits[plain..];
@@ -396,6 +400,9 @@ pub fn unpack(mut b: &[u8], size: usize) -> Get<Vec<u8>> {
             b = &b[3..];
             let used = if kind == 1 { 1 } else { n };
             let d = b.get(..used)?;
+            if kind < 2 && n > size - out.len() {
+                return None;
+            }
             match kind {
                 0 => out.extend(d),
                 1 => out.resize(out.len() + n, d[0]),
@@ -501,6 +508,9 @@ mod tests {
         let t = text();
         assert!(unpack(&p, t.len()) == Some(t.clone()));
         assert_eq!(unpack(&p, t.len() + 1), None);
+        // one byte over and over, far more than the file says it holds
+        let bomb = [&MAGIC.to_le_bytes()[..], &[0x20, 0], &[0xfb, 0xff, 0xff, 7]].concat();
+        assert_eq!(unpack(&bomb, 100), None);
         // damaged input is refused or gives something else, and never panics
         for i in 0..p.len() {
             for x in [1, 0x10, 0x80, 0xff] {

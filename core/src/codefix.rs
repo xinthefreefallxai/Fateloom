@@ -47,8 +47,8 @@ pub enum Winner {
 pub struct Picks {
     /// A patch on a hook: (patching mod, hooked address).
     pub spots: BTreeMap<(String, u64), Winner>,
-    /// Two patches on one piece of code: where it starts, and the mod; "" for as Set up does it.
-    pub clashes: BTreeMap<u64, String>,
+    /// Two patches on one piece of code: where it starts and ends, and the mod; "" for as Set up does it.
+    pub clashes: BTreeMap<u64, (u64, String)>,
 }
 
 impl Picks {
@@ -113,6 +113,8 @@ pub struct Plan {
     pub clashes: Vec<Clash>,
     /// Why patches that overlap were not compared.
     pub unseen: Option<String>,
+    /// Mods that Fateloom can't compare with others.
+    odd: BTreeSet<String>,
     /// The game version looked at, and the mods whose patches count in it.
     build: String,
     looked: BTreeSet<String>,
@@ -202,12 +204,13 @@ impl Original {
         }
     }
 
-    /// The first of these files that shows the game's own code, one without any mod's patches before one with them. Set up writes the mods' patches into the copy it makes, and lists those
+    /// The first of these files that shows the game's own code, one without any mod's patches before one with them.
+    /// `build`: the version the game is set up with; a file for another one is no use. Set up writes the mods' patches into the copy it makes, and lists those
     /// mods beside it (`write_exefs_record`). Such a copy still does when it holds just what those mods' files say now: then all
     /// that is not theirs is the game's.
-    pub fn find(places: &[PathBuf], s: &Scan, mods_root: &Path) -> Option<Original> {
+    pub fn find(places: &[PathBuf], build: Option<&str>, s: &Scan, mods_root: &Path) -> Option<Original> {
         let mut patched = None;
-        for p in places.iter().filter(|p| p.is_file()) {
+        for p in places.iter().filter(|p| p.is_file() && build.is_none_or(|b| Code::build_of(p).is_some_and(|x| same_build(&x, b)))) {
             match Original::read(p, s, mods_root) {
                 Some(o) if o.clean() => return Some(o),
                 o => patched = patched.or(o),
@@ -309,8 +312,8 @@ fn record(mods_root: &Path) -> Option<Record> {
     let last = fs::read_to_string(mods_root.join(LAST).join(MARKER)).unwrap_or_default();
     r.needs_clean = !last.is_empty();
     for l in last.lines() {
-        if let ["clash", at, _, who] = l.split('\t').collect::<Vec<_>>()[..] {
-            hex(at).map(|a| r.picks.clashes.insert(a, who.into()));
+        if let ["clash", at, end, _, who] = l.split('\t').collect::<Vec<_>>()[..] {
+            hex(at).zip(hex(end)).map(|(a, e)| r.picks.clashes.insert(a, (e, who.into())));
         }
     }
     for l in t.lines() {
@@ -507,6 +510,18 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         let beyond = (fix.is_none() && sorts_last(m)).then(|| format!("the folder name of {m} sorts after \"{LAST}\", so Set up would apply it over any pick; rename the mod's folder"));
         layers.push(Layer { name: m.clone(), bytes: all, copied: fix.is_some(), beyond });
     }
+    // where they write, as addresses
+    let places = |m: &str| -> Vec<(u64, u64)> {
+        let r: Vec<(u64, u64)> = s.patches.iter().filter(|p| p.mod_name == m && same_build(&p.build, &build)).flat_map(|p| p.ranges.iter().map(|(o, n)| (o.saturating_add(MAIN_BASE).saturating_sub(0x100), *n))).collect();
+        spans(&r, 1)
+    };
+    // who has the free space can't be told either where one of them is in it
+    let space = [(game.text_end(), game.text_limit()), game.data_gap()];
+    let in_space = |r: &[(u64, u64)]| common(r, &space.iter().filter(|g| g.0 < g.1).map(|g| (g.0, g.1 - g.0)).collect::<Vec<_>>());
+    while let Some(k) = layers.iter().position(|l| !l.copied && odd.iter().any(|m| !common(&in_space(&places(&l.name)), &places(m)).is_empty())) {
+        let l = layers.remove(k);
+        odd.extend(s.patch_order.iter().find(|m| **m == l.name).map(|m| m.as_str()));
+    }
     for f in plan.fixes.iter_mut().filter(|f| f.blocked.is_none()) {
         let meets = |m: &str| s.patches.iter().any(|p| p.mod_name == f.mod_name && !f.leave.contains(&p.path) && s.patches.iter().any(|q| q.mod_name == m && same_build(&p.build, &q.build) && !common(&spans(&p.ranges, 4), &spans(&q.ranges, 4)).is_empty()));
         if odd.contains(&f.mod_name.as_str()) && s.patch_order.iter().any(|m| *m != f.mod_name && meets(m)) {
@@ -515,6 +530,7 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
             f.blocked = Some(format!("{m} patches some of the same places, and has a patch that Fateloom can't compare"));
         }
     }
+    plan.odd = odd.iter().map(|m| m.to_string()).collect();
     layers.retain(|l| !l.copied || plan.fixes.iter().any(|f| f.mod_name == l.name && f.blocked.is_none()));
     // stable: the rest stays in Set up's order
     layers.sort_by_cached_key(|l| if l.copied { (0, copy_name(&l.name).to_lowercase()) } else { (1, String::new()) });
@@ -561,9 +577,10 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
     }
     // who counts where they overlap is settled by our last folder, so by the names the player knows
     layers.sort_by_key(|l| s.patch_order.iter().position(|m| *m == l.name));
-    plan.build = build;
+    let odd: Vec<clash::Odd> = odd.iter().map(|m| (*m, places(m))).collect();
+    plan.build = build.clone();
     plan.clashes = loop {
-        let found = clash::find(&layers, game, &picks.clashes);
+        let found = clash::find(&layers, game, &odd, &picks.clashes);
         // a copy can't come in without a word on who counts where it overlaps
         let Some((name, why)) = found.iter().filter(|c| c.winner.is_none() && c.pick.is_none()).find_map(|c| {
             let l = layers.iter().find(|l| l.copied && c.mods.contains(&l.name))?;
@@ -580,7 +597,7 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
     plan
 }
 
-const NO_CLEAN: &str = "Fateloom needs the game's code as it was before any mod: the file named main in your game dump's exefs folder. Keep that folder beside the romfs folder set on the Overview";
+const NO_CLEAN: &str = "Fateloom needs the game's code as it was before any mod: the file named main in your game dump's exefs folder, for the game version you play. Keep that folder beside the romfs folder set on the Overview";
 
 const NO_GAME: &str = "Fateloom can't see the game's own code. Set the game's exe on the Overview; if it is set, run its Set up once and read your mods again";
 
@@ -995,7 +1012,7 @@ fn last(plan: &Plan) -> Folder {
         let (Some(b), Some(w)) = (c.wins(), &c.winner) else { continue };
         all.extend(b);
         // a winner nobody picked is not remembered as a pick
-        note += &format!("{}\t0x{:x}\t{}\t{w}\n", if c.pick.is_some() { "clash" } else { "unpicked" }, c.at, c.mods.join(", "));
+        note += &format!("{}\t0x{:x}\t0x{:x}\t{}\t{w}\n", if c.pick.is_some() { "clash" } else { "unpicked" }, c.at, c.end, c.mods.join(", "));
     }
     if all.is_empty() {
         return Folder::new();
@@ -1051,10 +1068,21 @@ pub enum State {
     Outdated,
 }
 
-/// Our folders hold something that can't be made again without the game's own code, so they stay as they are.
+/// Our folders hold something that Fateloom can't check or make again now, so they stay as they are.
 fn kept(mods_root: &Path, plan: &Plan) -> Option<String> {
-    let why = plan.unseen.as_ref().filter(|_| record(mods_root).is_some_and(|r| r.needs_clean))?;
-    Some(format!("Fateloom left its copies of code patches as they are, because it can't check them: {why}"))
+    let r = record(mods_root)?;
+    let copy = |f: &&Fix| f.blocked.is_some() && mods_root.join(FOLDER).join(copy_name(&f.mod_name)).is_dir();
+    let why = match &plan.unseen {
+        Some(why) if r.needs_clean || plan.fixes.iter().any(|f| copy(&f)) => why.clone(),
+        Some(_) => return None,
+        None => {
+            // a mod picked before that can't be compared since
+            let lost = |(at, (end, m)): (&u64, &(u64, String))| plan.odd.contains(m) && !plan.clashes.iter().any(|c| c.meets(*at, *end) && c.mods.contains(m));
+            let (_, (_, m)) = r.picks.clashes.iter().find(|x| lost(*x))?;
+            format!("{m} was picked to win, and now has a patch that Fateloom can't compare")
+        }
+    };
+    Some(format!("Fateloom left its copies of code patches as they are, because it can't check them: {why}. To start over, take the copies away"))
 }
 
 /// A pick that can't win right now: the copies are not written over with something the player didn't choose.
@@ -1365,7 +1393,7 @@ mod tests {
         };
         let list = format!("applied\t{FOLDER}/Patch\nleft out\tPatch\twhy\n");
         put(&built, &list);
-        let find = |s: &Scan| Original::find(std::slice::from_ref(&main), s, &root);
+        let find = |s: &Scan| Original::find(std::slice::from_ref(&main), None, s, &root);
         let s = crate::code::scan(&root);
         let game = find(&s).unwrap();
         assert_eq!((game.word(0x7100000ffc), game.word(0x7100001000), game.word(0x7100002f00)), (Some(0xcb16_0348), Some(0xf100_051f), None));
@@ -1519,7 +1547,7 @@ mod tests {
         let s = crate::code::scan(&root);
         let game = nops(0xc00);
         let look = |who: &str| {
-            let picks = Picks { clashes: [(0x7100001000, who.to_string())].into(), ..Picks::default() };
+            let picks = Picks { clashes: [(0x7100001000, (0x7100001004, who.to_string()))].into(), ..Picks::default() };
             plan(&s, &root, &[], None, Some(&game), &picks)
         };
         let p = look("");
@@ -1532,7 +1560,7 @@ mod tests {
             let p = look(who);
             assert_eq!(write(&s, &root, &p), Ok(State::Current));
             assert_eq!(state(&s, &root, &p), Ok(State::Current));
-            assert_eq!(saved_picks(&root).clashes[&0x7100001000], who);
+            assert_eq!(saved_picks(&root).clashes[&0x7100001000], (0x710000100c, who.to_string()));
             let b = applied(&root, &["A", "B", LAST]);
             assert_eq!([0, 4, 8].map(|k| at(&b, 0x7100001000 + k)), want);
             assert_eq!((at(&b, 0x7100001100), at(&b, 0x7100001200)), (one, two));
@@ -1545,7 +1573,7 @@ mod tests {
         assert!(plan(&s, &root, &[], None, None, &Picks::default()).unseen.is_some());
         fs::rename(root.join("B"), root.join("zzz")).unwrap();
         let s = crate::code::scan(&root);
-        let picks = Picks { clashes: [(0x7100001000, "A".to_string())].into(), ..Picks::default() };
+        let picks = Picks { clashes: [(0x7100001000, (0x7100001004, "A".to_string()))].into(), ..Picks::default() };
         let p = plan(&s, &root, &[], None, Some(&game), &picks);
         assert_eq!((p.clashes[0].winner.clone(), p.clashes[0].no.len()), (None, 2));
         assert!(write(&s, &root, &p).unwrap_err().contains("sorts after"));
@@ -1568,7 +1596,7 @@ mod tests {
         // data: only the bytes both write
         let root = patches("data", &[("A", &[(0x4100, &[1; 16])]), ("B", &[(0x4104, &[2; 4])])]);
         let s = crate::code::scan(&root);
-        let picks = Picks { clashes: [(0x7100004004, "A".to_string())].into(), ..Picks::default() };
+        let picks = Picks { clashes: [(0x7100004004, (0x7100004008, "A".to_string()))].into(), ..Picks::default() };
         let p = plan(&s, &root, &[], None, Some(&game), &picks);
         assert_eq!((p.clashes.len(), p.clashes[0].code, p.clashes[0].end - p.clashes[0].at), (1, false, 4));
         write(&s, &root, &p).unwrap();
@@ -1624,7 +1652,7 @@ mod tests {
             (s, p)
         };
         let game = nops(0xc00);
-        let picks = Picks { clashes: [(0x7100001000, "B".to_string())].into(), ..Picks::default() };
+        let picks = Picks { clashes: [(0x7100001000, (0x7100001008, "B".to_string()))].into(), ..Picks::default() };
         let (s, p) = look(Some(&game), &picks);
         write(&s, &root, &p).unwrap();
         // no code, and code that Set up has written the mods into
@@ -1679,6 +1707,55 @@ mod tests {
         assert!(p.fixes[0].blocked.as_ref().unwrap().contains("can't follow"));
     }
 
+    #[test]
+    fn nothing_is_dropped_without_a_word() {
+        let (one, two) = (0x5280_0020u32, 0x5280_0040u32);
+        let game = nops(0xc00);
+        let look = |root: &Path, g: &Original, picks: &Picks| {
+            let s = crate::code::scan(root);
+            let p = plan(&s, root, &[], None, Some(g), picks);
+            (s, p)
+        };
+        let mut patched = nops(0xc00);
+        patched.written = vec![(0x1100, 4)];
+        // a copy that was made with the game's code at hand, and shares equal bytes with another mod
+        let root = patches("equal", &[("Hook", &[]), ("A", &[(0x1100, &code(&[one])), (0x2100, &code(&[one]))]), ("B", &[(0x2100, &code(&[one]))])]);
+        fs::write(root.join("Hook/exefs/h.sites"), format!("@nsobid {ID}\ninline 0x7100001000\n")).unwrap();
+        let (s, p) = look(&root, &game, &Picks::default());
+        assert_eq!((write(&s, &root, &p), p.clashes.len()), (Ok(State::Current), 0));
+        let (s, p) = look(&root, &patched, &Picks::default());
+        assert!(write(&s, &root, &p).is_err() && root.join(FOLDER).is_dir());
+        // a picked place that starts later with a new version of the mod, then one that can't be compared
+        let root = patches("later", &[("A", &[(0x1100, &code(&[one; 2]))]), ("B", &[(0x1104, &code(&[two]))])]);
+        let (s, p) = look(&root, &game, &Picks { clashes: [(0x7100001000, (0x7100001008, "A".to_string()))].into(), ..Picks::default() });
+        write(&s, &root, &p).unwrap();
+        fs::write(root.join(format!("A/exefs/{ID}.ips")), ips(&[(0x1104, &code(&[one]))])).unwrap();
+        let (s, p) = look(&root, &game, &saved_picks(&root));
+        assert_eq!((p.clashes[0].at, p.clashes[0].winner.as_deref()), (0x7100001004, Some("A")));
+        write(&s, &root, &p).unwrap();
+        let text = format!("@nsobid-{ID}\n@flag offset_shift 0x100\n@enabled\n00001800 \"text\"\n");
+        fs::write(root.join("A/exefs/c.pchtxt"), &text).unwrap();
+        let (s, p) = look(&root, &game, &saved_picks(&root));
+        assert!(write(&s, &root, &p).unwrap_err().contains("A was picked") && root.join(LAST).is_dir());
+        // a mod that can't be compared in the middle of a clash: nobody can be picked over it
+        let root = patches("third", &[("A", &[(0x1100, &code(&[one; 3]))]), ("B", &[(0x1104, &code(&[two]))]), ("C", &[(0x1108, &code(&[two]))])]);
+        fs::write(root.join("C/exefs/c.pchtxt"), &text).unwrap();
+        let (_, p) = look(&root, &game, &Picks::default());
+        assert_eq!((p.clashes.len(), p.clashes[0].no.len()), (1, 2));
+        // and one in the free space: who has it is not known, so the other isn't compared either
+        let mut small = nops(0xbf0);
+        small.code.parts = vec![(0, 0x2fc0), (0x4000, 0x100), (0x5000, 0x100)];
+        let root = patches("space", &[("A", &[(0x30d0, &[1; 4])]), ("B", &[(0x30d0, &[2; 4]), (0x1100, &code(&[one]))]), ("Z", &[(0x1100, &code(&[two]))])]);
+        fs::write(root.join("A/exefs/c.pchtxt"), &text).unwrap();
+        let (_, p) = look(&root, &small, &Picks::default());
+        assert!(p.clashes.is_empty() && p.fixes.is_empty() && !p.compared(&p.build, "B", "Z"));
+        // a file for another game version than the one set up is passed over
+        let f = root.join("main");
+        fs::write(&f, [b"NSO0".as_slice(), &[0; 0x3c], &[0xcd; 0x20], &[0; 0xa0]].concat()).unwrap();
+        assert_eq!(Code::build_of(&f), Some("cd".repeat(32)));
+        assert!(Original::find(&[f], Some(ID), &crate::code::scan(&root), &root).is_none());
+    }
+
     /// A patch on a hook that also shares code with a third mod: the copy is made, and the pick settles the rest.
     #[test]
     fn a_copy_and_a_clash_together() {
@@ -1688,7 +1765,7 @@ mod tests {
         let s = crate::code::scan(&root);
         let game = nops(0xc00);
         for (who, want) in [("", two), ("Patch", one), ("Third", two)] {
-            let picks = Picks { clashes: [(0x7100002000, who.to_string())].into(), ..Picks::default() };
+            let picks = Picks { clashes: [(0x7100002000, (0x7100002004, who.to_string()))].into(), ..Picks::default() };
             let p = plan(&s, &root, &[], None, Some(&game), &picks);
             assert_eq!((p.fixes[0].blocked.clone(), p.clashes.len()), (None, 1));
             assert_eq!(p.clashes[0].winner.as_deref(), Some(if who.is_empty() { "Third" } else { who }));

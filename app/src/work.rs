@@ -215,7 +215,7 @@ impl Settings {
         if !found.fixes.is_empty() || found.unseen.is_some() {
             let exe = PathBuf::from(clean(&self.exe));
             let dir = exe.parent().filter(|d| !d.as_os_str().is_empty());
-            let game = codefix::Original::find(&movehook::own_mains(&self.dump().roots, dir), scan, &root);
+            let game = codefix::Original::find(&movehook::own_mains(&self.dump().roots, dir), dir.and_then(movehook::running_build).as_deref(), scan, &root);
             if game.is_some() {
                 found = plan(game.as_ref());
             }
