@@ -271,7 +271,7 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
 
 /// The hooks against the code the game will run.
 fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, dir: Option<&std::path::Path>, others: &[std::path::PathBuf]) -> Result<(), String> {
-    use fateloom::movehook::{check, game_code, kept_versions, Code, Verdict};
+    use fateloom::movehook::{check, game_code, kept_versions, uses_whole_files, Code, Verdict};
     let found = match (main, dir) {
         (Some(m), _) => Some((m.to_path_buf(), Code::read(m)?)),
         (None, Some(d)) => game_code(d).unwrap_or_else(|e| {
@@ -288,7 +288,7 @@ fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, di
     if let Some(d) = dir {
         others.extend(kept_versions(d, s, &game));
     }
-    let (all, notes) = check(s, &game, &others);
+    let (all, notes) = check(s, &game, &others, uses_whole_files(dir));
     let fine = all.iter().filter(|c| c.verdict == Verdict::Fine).count();
     println!("hooks against the game's code ({}): {fine} of {} fine", path.display(), all.len());
     for n in notes {
@@ -297,9 +297,8 @@ fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, di
     for c in &all {
         let what = match &c.verdict {
             Verdict::Fine => continue,
-            Verdict::Changed(by) => format!("review: {} changes the instruction it hooks", by.join(" and ")),
-            Verdict::Moved(to) if c.other_version => format!("for another game version; the same place here is 0x{to:x}"),
-            Verdict::Moved(to) => format!("the place moved to 0x{to:x}"),
+            Verdict::Changed(by) => format!("review: {0} changes the instruction it hooks; {1}", by.join(" and "), fateloom::host::on_patched_hook(&by.join(" and "))),
+            Verdict::Moved(to) => format!("for another game version; the same place here is 0x{to:x}"),
             Verdict::Gone => "review: no place in this code is clearly the same".into(),
             Verdict::OtherVersion => "for another game version (pass that version's main with --other-code to look for the place)".into(),
         };
@@ -308,7 +307,8 @@ fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, di
     Ok(())
 }
 
-/// `code <mods folder> [--main <build id>] [--functions <file>] [--game <folder>] [--our-sites <file>]`: code conflicts between
+/// `code <mods folder> [--main <build id>] [--functions <file>] [--game <folder>] [--our-sites <file>] [--game-code <main>]
+/// [--other-code <main of another version>]...`: code conflicts between
 /// the installed mods. The game program's own hook places come from --our-sites, else from the install --game names.
 fn code_cmd(args: &[String]) -> ExitCode {
     use fateloom::code::{build_of_mods, find_game_sites, read_game_sites, kind_words, norm_build, read_function_starts, report, scan};

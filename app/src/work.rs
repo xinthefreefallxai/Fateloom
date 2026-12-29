@@ -4,7 +4,7 @@
 use fateloom::code::{self, build_of_mods, find_game_sites, read_game_sites};
 use fateloom::folder::{self, Dump, FolderReport, SavedPick, MARKER};
 use fateloom::host::{self, Host, Kind};
-use fateloom::movehook::{self, Checked, Code};
+use fateloom::movehook::{self, Checked, Code, Verdict};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -216,7 +216,10 @@ impl Settings {
             }
         }
         others.extend(movehook::kept_versions(dir, scan, &game));
-        let (all, mut notes) = movehook::check(scan, &game, &others);
+        let (all, mut notes) = movehook::check(scan, &game, &others, movehook::uses_whole_files(Some(dir)));
+        if note.is_none() && !clean(&self.other_code).is_empty() && all.iter().any(|c| c.verdict == Verdict::OtherVersion) {
+            note = Some("The other version's code file on the Overview is not for the version some of these hooks are made for.".into());
+        }
         notes.extend(note);
         Ok((all, notes))
     }

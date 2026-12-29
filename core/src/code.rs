@@ -598,6 +598,8 @@ pub fn scan(mods_root: &Path) -> Scan {
             s.tables_live.push(name.clone());
         }
         let emulator = !mod_rules_recomp(&d);
+        // `exefs = off` in mod.ini: Set up leaves out the patches and whole files, not the hook sites (fefw_build.py ModInputs)
+        let patches_on = crate::folder::part_on(&d, "exefs");
         let mut files = Vec::new();
         files_below(&ex, &mut files);
         for f in files {
@@ -607,7 +609,12 @@ pub fn scan(mods_root: &Path) -> Scan {
             let lower = fname.to_lowercase();
             let stem = fname.split('.').next().unwrap_or("");
             if (["main", "sdk", "rtld"].contains(&lower.as_str()) || lower.strip_prefix("subsdk").is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())) && f.parent() == Some(ex.as_path()) {
-                s.whole.push((name.clone(), f.clone()));
+                // a mod read by the recomp rules brings no whole files (fefw_build.py layered_picks)
+                if patches_on && emulator {
+                    s.whole.push((name.clone(), f.clone()));
+                }
+            } else if !patches_on && [".ips", ".ips32", ".pchtxt"].iter().any(|e| lower.ends_with(e)) {
+                continue;
             } else if lower.ends_with(".ips") || lower.ends_with(".ips32") {
                 let Some(build) = norm_build(stem) else {
                     s.problems.push(format!("{where_}: the name is not a build ID"));

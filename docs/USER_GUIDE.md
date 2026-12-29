@@ -15,9 +15,10 @@
      Any number of mods can change one table: everything only one of them changes or adds is kept.
    - **Code and hooks** lists where code patches and hooks clash. On a PC port, with its exe set on the Overview and its Set up
      done, each hook is also checked against the game's code:
-     - **On the game's own code**: nothing in the way at that spot.
-     - **Another mod changes the exact spot**: the two may not work together. Try the game with both, or use one of them.
-     - **Moved**: the spot is somewhere else in your game. Fateloom shows the new address for the mod's maker. It doesn't
+     - **No other change found**: no mod's patch touches that spot.
+     - **A mod changes the exact spot**: the two can't be combined, so choose one of them. ObeliskChamber's Set up leaves out
+       the mod with the patch; fefw-recomp's and EmblemWeave's Set up stops.
+     - **Made for another game version**: the spot may be somewhere else in your game. Fateloom shows the new address for the mod's maker. It doesn't
        change the mod: many mods hold more addresses inside their DLL, and those need updating too.
      - **No clear spot**: Fateloom can't tell where the hook belongs. Ask the mod's maker.
 

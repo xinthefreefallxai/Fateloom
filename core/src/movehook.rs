@@ -2,6 +2,7 @@
 //!
 //! Nothing here comes from the game: both versions are read from the player's own files.
 use crate::code::Scan;
+use std::sync::OnceLock;
 use std::path::{Path, PathBuf};
 
 /// The code part of a code file (an NSO), as the game runs it.
@@ -11,6 +12,8 @@ pub struct Code {
     pub words: Vec<u32>,
     /// `words` with what a rebuild moves blanked out (`plain`).
     plain: Vec<u32>,
+    /// Where each four instructions in a row stand, made when first looked for.
+    fours: OnceLock<Vec<(u32, u32)>>,
 }
 
 /// An LZ4 block, `size` bytes when unpacked.
@@ -71,7 +74,7 @@ fn plain(i: u32) -> u32 {
 impl Code {
     pub fn new(build: String, words: Vec<u32>) -> Code {
         let plain = words.iter().map(|i| plain(*i)).collect();
-        Code { build, words, plain }
+        Code { build, words, plain, fours: OnceLock::new() }
     }
 
     /// Reads `main`, stored plainly or with LZ4. A dump's own main can be packed another way (ZBIC): the recomps' Set up unpacks it.
@@ -88,7 +91,7 @@ impl Code {
         }
         let part = |n: usize| from.checked_add(n).and_then(|to| b.get(from..to)).ok_or_else(|| e("cut short"));
         let text = if flags & 1 != 0 {
-            if size > 1 << 30 {
+            if size > stored.saturating_mul(256) { // more than LZ4 can pack
                 return Err(e("not a game code file"));
             }
             lz4(part(stored)?, size).ok_or_else(|| e("damaged"))?
@@ -116,11 +119,29 @@ fn run(old: &[u32], a: usize, new: &[u32], b: usize) -> usize {
     back + old[a..].iter().zip(&new[b..]).take(REACH).take_while(|(x, y)| x == y).count()
 }
 
-/// The places in `new` that look most like `a` in `old`, with how long the match is.
+/// Four instructions in a row as one number.
+fn four(w: &[u32]) -> u32 {
+    w[..4].iter().fold(0, |h: u32, x| (h ^ x).wrapping_mul(0x9e37_79b1).rotate_left(13))
+}
+
+/// The places in `new` that look most like `a` in `old` (at least `ENOUGH` in a row), with how long the match is.
 fn alike(old: &Code, a: usize, new: &Code) -> (usize, Vec<usize>) {
-    let want = old.plain[a];
-    let (mut best, mut at) = (0, Vec::new());
-    for (b, _) in new.plain.iter().enumerate().filter(|(_, w)| **w == want) {
+    let index = new.fours.get_or_init(|| {
+        let mut v: Vec<(u32, u32)> = new.plain.windows(4).enumerate().map(|(i, w)| (four(w), i as u32)).collect();
+        v.sort_unstable();
+        v
+    });
+    // of ENOUGH in a row, four stand from the place on, or four end just before it
+    let mut maybe = Vec::new();
+    for from in [Some(a), a.checked_sub(4)].into_iter().flatten().filter(|f| f + 4 <= old.plain.len()) {
+        let key = four(&old.plain[from..]);
+        let first = index.partition_point(|x| x.0 < key);
+        maybe.extend(index[first..].iter().take_while(|x| x.0 == key).map(|x| x.1 as usize + (a - from)));
+    }
+    maybe.sort_unstable();
+    maybe.dedup();
+    let (mut best, mut at) = (ENOUGH, Vec::new());
+    for b in maybe.into_iter().filter(|b| new.plain.get(*b) == Some(&old.plain[a])) {
         let n = run(&old.plain, a, &new.plain, b);
         if n > best {
             (best, at) = (n, vec![b]);
@@ -131,32 +152,31 @@ fn alike(old: &Code, a: usize, new: &Code) -> (usize, Vec<usize>) {
     (best, at)
 }
 
-/// Where the instruction at `addr` of `old` is in `new`. None when nothing there is alike enough, or several places are.
+/// Where the instruction at `addr` of `old` is in `new`. None when nothing there is alike enough, or it can't be told which place it is.
 pub fn locate(old: &Code, addr: u64, new: &Code) -> Option<u64> {
     let a = old.index(addr)?;
-    let (n, at) = alike(old, a, new);
     let guest = |b: usize| crate::code::MAIN_BASE + 4 * b as u64;
-    // and the other way round, so a place that is gone is not taken for one that only looks like it
-    let back = |b: usize| alike(new, b, old).1.contains(&a);
-    if n < ENOUGH {
-        return None;
-    }
+    let (_, at) = alike(old, a, new);
+    // seen from the other side too: a place that is gone must not be taken for its twin
+    let back = |b: usize| alike(new, b, old).1;
     if let [one] = at[..] {
-        return back(one).then(|| guest(one));
+        if back(one) == [a] {
+            return Some(guest(one));
+        }
     }
-    // several are the same: the one that stands where the code around it went
+    // several are the same, there or here: the one that stands where the code around it went
     let mut shifts = Vec::new();
     for far in [256usize, 512, 1024, 2048] {
         for x in [a.checked_sub(far), Some(a + far)].into_iter().flatten().filter(|x| *x < old.words.len()) {
             let (n, y) = alike(old, x, new);
-            if y.len() == 1 && n >= 2 * ENOUGH {
+            if y.len() == 1 && n >= 2 * ENOUGH && alike(new, y[0], old).1 == [x] {
                 shifts.push(y[0] as i64 - x as i64);
             }
         }
     }
     let fits: Vec<usize> = at.into_iter().filter(|b| shifts.contains(&(*b as i64 - a as i64))).collect();
     match fits[..] {
-        [one] if back(one) => Some(guest(one)),
+        [one] if back(one).contains(&a) => Some(guest(one)),
         _ => None,
     }
 }
@@ -166,9 +186,9 @@ pub fn locate(old: &Code, addr: u64, new: &Code) -> Option<u64> {
 pub enum Verdict {
     /// The instruction it hooks is the game's own, at the same address.
     Fine,
-    /// These mods change the very instruction it hooks.
+    /// These mods change the very instruction it hooks; the programs' Set up refuses that (`host::on_patched_hook`).
     Changed(Vec<String>),
-    /// The same place is at this address in the code the game will run.
+    /// The hook is for another version of the game; the same place is at this address in the one played.
     Moved(u64),
     /// That code has no place that is clearly the same.
     Gone,
@@ -183,113 +203,128 @@ pub struct Checked {
     pub at: String,
     pub kind: String,
     pub addr: u64,
-    /// The hook is for another version of the game than `game`.
-    pub other_version: bool,
     pub verdict: Verdict,
 }
 
-/// Checks every hook in the mods' `.sites` files. `game`: the main the game program was set up with; `others`: mains of other
-/// versions. A mod with hooks for the game's version is checked by those alone. A mod's own patches are its maker's business.
-/// The second list says what could not be read.
-pub fn check(s: &Scan, game: &Code, others: &[Code]) -> (Vec<Checked>, Vec<String>) {
-    let mut notes = Vec::new();
-    // a mod can bring a whole main: the first one that is for this version counts, as on Eden (patch_manager.cpp PatchExeFSMods)
-    let same = |a: &str| crate::code::same_build(a, &game.build);
-    let mut whole: Option<(&str, Code)> = None;
-    for (m, f) in s.whole.iter().filter(|(_, f)| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("main"))) {
-        match Code::read(f) {
-            Ok(c) if c.build != game.build => notes.push(format!("{m} brings a whole main for another version of the game")),
-            Ok(c) if whole.is_none() => {
-                // ObeliskChamber's Set up writes such a file, and patches, into the main on disk
-                let patched = |i: usize| s.patches.iter().any(|p| same(&p.build) && p.ranges.iter().any(|(at, n)| *at < 4 * i as u64 + 0x104 && at + n > 4 * i as u64 + 0x100));
-                if (0..game.words.len().max(c.words.len())).all(|i| game.words.get(i) == c.words.get(i) || patched(i)) {
-                    notes.push(format!("the game was set up with {m}'s whole main already in it, so what {m} changes can't be told apart here"));
-                }
-                whole = Some((m, c));
-            }
-            Ok(_) => notes.push(format!("{m} brings a whole main too; the one of {} counts", whole.as_ref().unwrap().0)),
-            Err(e) => notes.push(e),
-        }
+/// The whole `main` a mod brings, if the game program uses it: its mod and what it holds. Notes say why one is not used.
+///
+/// Only ObeliskChamber uses one (game-build/release/fefw_build.py, `layered_picks` and `collect_layered`): the first by name of the mods
+/// read by the emulator's rules, whatever it is for; it is left out when it is for another build. Its changed bytes are written as
+/// patches, so no code moves. fefw-recomp and EmblemWeave patch main by IPS and pchtxt only.
+fn whole_main<'a>(s: &'a Scan, game: &Code, used: bool, notes: &mut Vec<String>) -> Option<(&'a str, Code)> {
+    let mut found = s.whole.iter().filter(|(_, f)| f.file_name().is_some_and(|n| n.eq_ignore_ascii_case("main")));
+    if !used {
+        notes.extend(found.map(|(m, _)| format!("{m} brings a whole main file, which this program does not use")));
+        return None;
     }
+    let (m, f) = found.next()?;
+    notes.extend(found.map(|(o, _)| format!("{o} brings a whole main file too; only {m}'s counts, as it comes first")));
+    let c = match Code::read(f) {
+        Ok(c) if c.build == game.build && c.words.len() >= game.words.len() => c,
+        Ok(c) if c.build == game.build => {
+            notes.push(format!("{m}'s whole main file is shorter than the game's, so {m} is left out"));
+            return None;
+        }
+        Ok(_) => {
+            notes.push(format!("{m}'s whole main file is for another version of the game, so {m} is left out"));
+            return None;
+        }
+        Err(e) => {
+            notes.push(e);
+            return None;
+        }
+    };
+    // Set up writes such a file, and patches, into the main on disk
+    let patched = |i: usize| {
+        let o = 4 * i as u64 + 0x100;
+        s.patches.iter().any(|p| crate::code::same_build(&p.build, &game.build) && covers(&p.ranges, o))
+    };
+    if game.words.iter().zip(&c.words).enumerate().all(|(i, (x, y))| x == y || patched(i)) {
+        notes.push(format!("Set up already put {m}'s whole main file into the game's code. A hook added since then can't be checked against it"));
+    }
+    Some((m, c))
+}
+
+/// Whether one of a patch's (offset, length) records writes into the instruction at file offset `o`.
+fn covers(ranges: &[(u64, u64)], o: u64) -> bool {
+    ranges.iter().any(|(at, n)| *at < o + 4 && at.saturating_add(*n) > o)
+}
+
+/// Checks every hook in the mods' `.sites` files. `game`: the main the game program was set up with; `others`: mains of other
+/// versions; `whole`: the program uses a mod's whole `main` (`uses_whole_files`). A mod with hooks for the game's version is
+/// checked by those alone. The second list says what the player should know besides.
+pub fn check(s: &Scan, game: &Code, others: &[Code], whole: bool) -> (Vec<Checked>, Vec<String>) {
+    let mut notes = Vec::new();
+    let whole = whole_main(s, game, whole, &mut notes);
+    let same = |a: &str| crate::code::same_build(a, &game.build);
     let mut out = Vec::new();
     for st in &s.sites {
         let here = same(&st.build);
         if !here && s.sites.iter().any(|o| o.mod_name == st.mod_name && same(&o.build)) {
             continue;
         }
-        let played = whole.as_ref().filter(|(m, _)| *m != st.mod_name);
-        let moved = |from: &Code, to: &Code, addr: u64| match locate(from, addr, to) {
-            Some(b) => Verdict::Moved(b),
-            None => Verdict::Gone,
-        };
-        let mut verdict = if here {
-            match game.index(st.addr) {
-                Some(_) => Verdict::Fine,
-                None => Verdict::Gone,
-            }
+        // the place in the game's code
+        let at = if here {
+            game.index(st.addr).map(|_| st.addr).ok_or(Verdict::Gone)
         } else {
             match others.iter().find(|c| crate::code::same_build(&st.build, &c.build)) {
-                Some(old) => moved(old, game, st.addr),
-                None => Verdict::OtherVersion,
+                Some(old) => locate(old, st.addr, game).ok_or(Verdict::Gone),
+                None => Err(Verdict::OtherVersion),
             }
         };
-        let in_game = match verdict {
-            Verdict::Fine => Some(st.addr),
-            Verdict::Moved(b) => Some(b),
-            _ => None,
-        };
-        if let Some(a) = in_game {
+        let verdict = at.map_or_else(|v| v, |a| {
+            let i = game.index(a).unwrap();
             let mut by: Vec<String> = Vec::new();
-            if let Some((m, c)) = played {
-                let i = game.index(a).unwrap();
-                if !c.words.get(i).is_some_and(|_| run(&game.plain, i, &c.plain, i) >= ENOUGH && c.words[i] == game.words[i]) {
-                    match locate(game, a, c) {
-                        Some(b) if b != a => verdict = Verdict::Moved(b),
-                        _ => by.push(m.to_string()),
-                    }
-                }
+            if let Some((m, _)) = whole.as_ref().filter(|(_, c)| c.words[i] != game.words[i]) {
+                by.push(m.to_string());
             }
-            // patches count from the start of the file with its 0x100-byte header
-            let o = a - crate::code::MAIN_BASE + 0x100;
-            for p in s.patches.iter().filter(|p| p.mod_name != st.mod_name && same(&p.build)) {
-                if p.ranges.iter().any(|(at, n)| *at < o + 4 && at + n > o) && !by.contains(&p.mod_name) {
+            // patches count from the start of the file with its 0x100-byte header; a mod's own patch gets in its hook's way too
+            for p in s.patches.iter().filter(|p| same(&p.build) && covers(&p.ranges, 4 * i as u64 + 0x100)) {
+                if !by.contains(&p.mod_name) {
                     by.push(p.mod_name.clone());
                 }
             }
-            if !by.is_empty() {
-                verdict = Verdict::Changed(by);
+            match (by.is_empty(), here) {
+                (false, _) => Verdict::Changed(by),
+                (true, true) => Verdict::Fine,
+                (true, false) => Verdict::Moved(a),
             }
-        }
-        out.push(Checked { mod_name: st.mod_name.clone(), at: st.at.clone(), kind: st.kind.clone(), addr: st.addr, other_version: !here, verdict });
+        });
+        out.push(Checked { mod_name: st.mod_name.clone(), at: st.at.clone(), kind: st.kind.clone(), addr: st.addr, verdict });
+    }
+    if out.len() > 1 && s.sites.iter().all(|t| !same(&t.build)) {
+        notes.push("Every hook here is for another game version than the one that is set up: is this the mods folder you play with?".into());
     }
     (out, notes)
+}
+
+/// The settings file of the game program in its folder.
+fn setting(game_dir: &Path, section: &str, key: &str) -> Option<String> {
+    let t = ["ObeliskChamber.ini", "fefw.ini"].iter().find_map(|f| std::fs::read(game_dir.join(f)).ok())?;
+    let (mut inside, mut found) = (false, None);
+    for l in String::from_utf8_lossy(&t).trim_start_matches('\u{feff}').lines() {
+        let l = l.split([';', '#']).next().unwrap_or("").trim();
+        if let Some(s) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            inside = s.trim().eq_ignore_ascii_case(section);
+        } else if let Some((_, v)) = l.split_once('=').filter(|(k, _)| inside && k.trim().eq_ignore_ascii_case(key)) {
+            found = Some(v.trim().trim_matches('"').to_string());
+        }
+    }
+    found.filter(|v| !v.is_empty())
+}
+
+/// Whether the program puts a mod's whole code files into the game: ObeliskChamber, unless its settings say no
+/// (fefw_build.py `layered_exefs`, and `layered_picks` for `[mods] patch_rules = recomp`).
+pub fn uses_whole_files(game_dir: Option<&Path>) -> bool {
+    let says = |k: &str| game_dir.and_then(|d| setting(d, "mods", k)).unwrap_or_default().to_lowercase();
+    crate::host::kind() == crate::host::Kind::ObeliskChamber && !["0", "false", "off", "no"].contains(&says("layered_exefs").as_str()) && says("patch_rules") != "recomp"
 }
 
 /// The game's `main` that a recomp runs, from the folder of its exe: the one its settings file names ([fs] main, else [fs] exefs), else
 /// where Set up unpacks it. The first that can be read; None when there is none at all.
 pub fn game_code(game_dir: &Path) -> Result<Option<(PathBuf, Code)>, String> {
-    let (mut main, mut exefs) = (None, None);
-    for ini in ["ObeliskChamber.ini", "fefw.ini"] {
-        let Ok(t) = std::fs::read(game_dir.join(ini)) else { continue };
-        let mut fs = false;
-        for l in String::from_utf8_lossy(&t).trim_start_matches('\u{feff}').lines() {
-            let l = l.split([';', '#']).next().unwrap_or("").trim();
-            if l.starts_with('[') {
-                fs = l.eq_ignore_ascii_case("[fs]");
-            } else if let Some((k, v)) = l.split_once('=').filter(|_| fs) {
-                let v = v.trim().trim_matches('"');
-                let to = match k.trim().to_ascii_lowercase().as_str() {
-                    "main" => &mut main,
-                    "exefs" => &mut exefs,
-                    _ => continue,
-                };
-                if !v.is_empty() {
-                    *to = Some(game_dir.join(v));
-                }
-            }
-        }
-        break; // the program has one settings file
-    }
+    let named = |k: &str| setting(game_dir, "fs", k).map(|v| game_dir.join(v));
+    let (main, exefs) = (named("main"), named("exefs"));
     let places = [main, exefs.map(|e| e.join("main")), Some(game_dir.join("exefs/main")), Some(game_dir.join("game/dump/exefs/main"))];
     let mut why = None;
     for p in places.into_iter().flatten().filter(|p| p.is_file()) {
@@ -365,6 +400,13 @@ mod tests {
         let new = Code::new("b".repeat(64), w);
         assert_eq!(locate(&old, addr(3100), &new), Some(addr(3140)));
         assert_eq!(locate(&old, addr(6100), &new), Some(addr(6140)));
+        // the first copy is taken out, or changed a little: never the other copy
+        let mut gone = old.words.clone();
+        gone.splice(3000..3200, []);
+        assert_eq!(locate(&old, addr(3100), &Code::new("b".repeat(64), gone)), None);
+        let mut bit = old.words.clone();
+        bit[3110] ^= 1;
+        assert_ne!(locate(&old, addr(3100), &Code::new("b".repeat(64), bit)), Some(addr(6100)));
         // nothing around them to go by
         let twice: Vec<u32> = code('a', 200).words.into_iter().cycle().take(400).collect();
         let c = Code::new("c".repeat(64), twice);
@@ -387,14 +429,20 @@ mod tests {
         ];
         let patch = |m: &str, i: u64| PatchFile { mod_name: m.into(), file: String::new(), build: a.clone(), ranges: vec![(0x100 + 4 * i + 2, 1)] };
         s.patches = vec![patch("patcher", 2000), patch("one", 1000)];
-        let (r, notes) = check(&s, &game, &[old]);
+        let (r, notes) = check(&s, &game, &[old], true);
         assert!(notes.is_empty());
         let by = Verdict::Changed(vec!["patcher".into()]);
-        let want = [Verdict::Fine, by.clone(), Verdict::Gone, Verdict::Changed(vec!["one".into()]), Verdict::Changed(vec!["one".into()]), by, Verdict::Gone, Verdict::OtherVersion];
+        let own = Verdict::Changed(vec!["one".into()]);
+        let want = [own.clone(), by.clone(), Verdict::Gone, own.clone(), own, by, Verdict::Gone, Verdict::OtherVersion];
         assert_eq!(r.iter().map(|c| c.verdict.clone()).collect::<Vec<_>>(), want);
-        assert_eq!(r.iter().map(|c| c.other_version).collect::<Vec<_>>(), [false, false, false, false, true, true, true, true]);
         s.patches.clear();
-        assert_eq!(check(&s, &game, &[code('d', 9)]).0[4].verdict, Verdict::OtherVersion);
+        assert_eq!(check(&s, &game, &[code('d', 9)], true).0[4].verdict, Verdict::OtherVersion);
+        s.sites.retain(|x| x.mod_name.starts_with("old"));
+        let mut w = game.words.clone();
+        w.splice(50..50, vec![0xd503_201f; 8]);
+        let (r, notes) = check(&s, &game, &[Code::new(b, w)], true);
+        assert_eq!(r[0].verdict, Verdict::Moved(addr(1000)));
+        assert!(notes[0].contains("another game version"));
     }
 
     fn file(build: u8, words: &[u32], packed: bool) -> Vec<u8> {
@@ -426,32 +474,44 @@ mod tests {
     fn a_whole_main_of_a_mod() {
         let root = std::env::temp_dir().join(format!("fateloom_movehook_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for m in ["big", "other", "hook"] {
+        for m in ["big", "later", "hook"] {
             std::fs::create_dir_all(root.join(m).join("exefs")).unwrap();
         }
         let game = Code::new("aa".repeat(32), code('a', 4000).words);
         let mut w = game.words.clone();
         w[3000] = 0xd503_201f;
-        w.splice(2000..2000, vec![0xd503_201f; 16]);
         std::fs::write(root.join("big/exefs/main"), file(0xaa, &w, true)).unwrap();
-        std::fs::write(root.join("other/exefs/Main"), file(0xbb, &w, false)).unwrap();
-        std::fs::write(root.join("other/exefs/sdk"), file(0xcc, &w, false)).unwrap();
-        std::fs::write(root.join("hook/exefs/x.sites"), format!("@nsobid {}\ninline {:#x}\ninline {:#x}\ninline {:#x}\n", "AA".repeat(20), addr(1000), addr(2500), addr(3000))).unwrap();
+        std::fs::write(root.join("later/exefs/Main"), file(0xaa, &[7; 4000], false)).unwrap();
+        std::fs::write(root.join("later/exefs/sdk"), file(0xcc, &w, false)).unwrap();
+        std::fs::write(root.join("hook/exefs/x.sites"), format!("@nsobid {}\ninline {:#x}\ninline {:#x}\n", "AA".repeat(20), addr(1000), addr(3000))).unwrap();
         let s = crate::code::scan(&root);
         assert_eq!(s.whole.len(), 3);
-        let (r, notes) = check(&s, &game, &[]);
-        let v: Vec<_> = r.into_iter().map(|c| c.verdict).collect();
-        assert_eq!(v, [Verdict::Fine, Verdict::Moved(addr(2516)), Verdict::Changed(vec!["big".into()])]);
-        assert!(notes.len() == 1 && notes[0].starts_with("other "), "{notes:?}");
-
+        let verdicts = |s: &Scan, g: &Code, used: bool| {
+            let (r, notes) = check(s, g, &[], used);
+            (r.into_iter().map(|c| c.verdict).collect::<Vec<_>>(), notes)
+        };
+        let (v, notes) = verdicts(&s, &game, true);
+        assert_eq!(v, [Verdict::Fine, Verdict::Changed(vec!["big".into()])]);
+        assert!(notes.len() == 1 && notes[0].starts_with("later "), "{notes:?}");
+        // a program that takes no whole files
+        let (v, notes) = verdicts(&s, &game, false);
+        assert_eq!((v, notes.len()), (vec![Verdict::Fine; 2], 2));
         // Set up already wrote it into the game's main
-        let set_up = Code::new(game.build.clone(), w.clone());
-        assert!(check(&s, &set_up, &[]).1.iter().any(|n| n.contains("already in it")));
+        assert!(verdicts(&s, &Code::new(game.build.clone(), w.clone()), true).1.iter().any(|n| n.contains("already put")));
+        // the first one counts even when it is for another version: then none is used
+        std::fs::write(root.join("big/exefs/main"), file(0xbb, &w, true)).unwrap();
+        let (v, notes) = verdicts(&s, &game, true);
+        assert_eq!((v, notes.len()), (vec![Verdict::Fine; 2], 2));
+        // switched off in mod.ini: its files are out, the hooks of a mod stay
+        std::fs::write(root.join("big/mod.ini"), "exefs = off\n").unwrap();
+        std::fs::write(root.join("hook/mod.ini"), "exefs = off\n").unwrap();
+        let off = crate::code::scan(&root);
+        assert_eq!((off.whole.len(), off.sites.len()), (2, 2));
 
         let mut bad = file(0xaa, &w, true);
         bad.truncate(5000);
         std::fs::write(root.join("big/exefs/main"), &bad).unwrap();
-        assert_eq!(check(&crate::code::scan(&root), &game, &[]).1.len(), 2);
+        assert_eq!(verdicts(&s, &game, true).1.len(), 2);
         bad[0xc] = 0x81;
         std::fs::write(root.join("big/exefs/main"), &bad).unwrap();
         assert!(Code::read(&root.join("big/exefs/main")).err().unwrap().contains("Set up"));
@@ -480,6 +540,9 @@ mod tests {
         assert!(kept_versions(&root, &s, &game).is_empty());
         s.sites = vec![site("m", &"bb".repeat(20), addr(1))];
         assert_eq!(kept_versions(&root, &s, &game).len(), 1);
+        assert!(uses_whole_files(Some(&root)));
+        std::fs::write(root.join("ObeliskChamber.ini"), "[mods]\nlayered_exefs = Off\n").unwrap();
+        assert!(!uses_whole_files(Some(&root)));
         let _ = std::fs::remove_dir_all(&root);
     }
 

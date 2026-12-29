@@ -605,15 +605,15 @@ impl App {
             }
         };
         let fine = all.iter().filter(|c| c.verdict == Verdict::Fine).count();
-        ui.label(RichText::new(if fine == all.len() { format!("All {fine} hooks stand on the game's own code.") } else { format!("{fine} of {} hooks stand on the game's own code.", all.len()) }).color(if fine == all.len() { SAGE } else { GOLD }));
+        let good = fine == all.len() && notes.is_empty();
+        ui.label(RichText::new(format!("{fine} of {} hooks: no other change found at their spot in the game's code.", all.len())).color(if good { SAGE } else { GOLD }));
         for n in notes {
             ui.label(RichText::new(n).color(MUTED).small());
         }
         for c in all.iter().filter(|c| c.verdict != Verdict::Fine) {
             let (what, color) = match &c.verdict {
-                Verdict::Changed(by) => (format!("Needs a look: {} changes the exact spot this hook is on, so the two may not work together.", by.join(" and ")), CRIMSON),
-                Verdict::Moved(to) if c.other_version => (format!("Made for another game version. The same spot in yours is 0x{to:x}: the mod's maker can use that to update it."), GOLD),
-                Verdict::Moved(to) => (format!("Another mod's code file moved this spot to 0x{to:x}: the hook would run in the wrong place."), CRIMSON),
+                Verdict::Changed(by) => (format!("{0} changes the exact spot this hook is on, so they can't be combined. {1}.", by.join(" and "), fateloom::host::on_patched_hook(&by.join(" and "))), CRIMSON),
+                Verdict::Moved(to) => (format!("Made for another game version. The same spot in yours is 0x{to:x}: the mod's maker can use that to update it."), GOLD),
                 Verdict::Gone => ("Needs a look: no spot in the game's code is clearly the one this hook was made for.".into(), CRIMSON),
                 Verdict::OtherVersion => ("Made for another game version. Set that version's code file on the Overview to look for the spot in yours.".into(), GOLD),
                 Verdict::Fine => continue,
