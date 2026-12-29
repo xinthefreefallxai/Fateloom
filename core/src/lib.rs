@@ -8,6 +8,7 @@
 //! - `merge`: any number of mods' copies of a table merged sheet by sheet against the game's (conflicts, picks, keep both).
 //! - `code`: code conflicts in the mods folder (same bytes patched, same hook site, a patch over a site, one function changed
 //!   by several mods).
+//! - `movehook`: the game's code: whether each hook still stands where it should, and where a moved place went.
 //! - `folder`: a whole mods folder: every RomFS clash merged in load order into one more mod, `00-Merged`.
 //! - `host`: where the player plays (ObeliskChamber or an emulator) and that host's rules for a mods folder.
 //! - `model`: a table as named objects (records, arrays, strings), for comparing two copies wherever each put things.
@@ -18,4 +19,5 @@ pub mod host;
 pub mod model;
 pub mod sheet;
 pub mod merge;
+pub mod movehook;
 pub mod table;

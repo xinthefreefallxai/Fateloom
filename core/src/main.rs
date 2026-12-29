@@ -269,6 +269,34 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
     }
 }
 
+/// The hooks against the code the game will run.
+fn print_hook_check(s: &fateloom::code::Scan, game: Option<std::path::PathBuf>, others: &[std::path::PathBuf]) -> Result<(), String> {
+    use fateloom::movehook::{check, Code, Verdict};
+    let Some(game) = game else {
+        println!("hooks against the game's code: not checked (pass --game <folder of the game's exe> after its Set up, or --game-code <main>)");
+        return Ok(());
+    };
+    let others = others.iter().map(|p| Code::read(p)).collect::<Result<Vec<_>, _>>()?;
+    let (all, notes) = check(s, &Code::read(&game)?, &others);
+    let fine = all.iter().filter(|c| c.verdict == Verdict::Fine).count();
+    println!("hooks against the game's code ({}): {fine} of {} fine", game.display(), all.len());
+    for n in notes {
+        println!("  note: {n}");
+    }
+    for c in &all {
+        let what = match &c.verdict {
+            Verdict::Fine => continue,
+            Verdict::Changed(by) => format!("review: {} changes the instruction it hooks", by.join(" and ")),
+            Verdict::Moved(to) if c.other_version => format!("for another game version; the same place here is 0x{to:x}"),
+            Verdict::Moved(to) => format!("the place moved to 0x{to:x}"),
+            Verdict::Gone => "review: no place in this code is clearly the same".into(),
+            Verdict::OtherVersion => "for another game version (pass that version's main with --other-code to look for the place)".into(),
+        };
+        println!("  {} 0x{:x} ({}): {what}", c.kind, c.addr, c.at);
+    }
+    Ok(())
+}
+
 /// `code <mods folder> [--main <build id>] [--functions <file>] [--game <folder>] [--our-sites <file>]`: code conflicts between
 /// the installed mods. The game program's own hook places come from --our-sites, else from the install --game names.
 fn code_cmd(args: &[String]) -> ExitCode {
@@ -280,6 +308,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
     // a capture run's list (ObeliskChamber.exe --capture-edits): which DLL edits which table files
     let mut edits: Option<Vec<fateloom::folder::DllEdit>> = None;
     let mut funcs = std::collections::BTreeSet::new();
+    let (mut game_code, mut other_code) = (None::<std::path::PathBuf>, Vec::new());
     let mut i = 1;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
@@ -299,9 +328,11 @@ fn code_cmd(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             },
+            ("--game-code", Some(f)) => game_code = Some(std::path::PathBuf::from(f)),
+            ("--other-code", Some(f)) => other_code.push(std::path::PathBuf::from(f)),
             ("--our-sites", Some(f)) => our_file = Some(std::path::PathBuf::from(f)),
             _ => {
-                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--game <game folder>] [--our-sites <hook list>] [--dll-edits <capture folder>]");
+                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--game <game folder>] [--our-sites <hook list>] [--dll-edits <capture folder>] [--game-code <main>] [--other-code <main of another game version>]...");
                 return ExitCode::from(2);
             }
         }
@@ -406,6 +437,12 @@ fn code_cmd(args: &[String]) -> ExitCode {
     println!("patches over another mod's hook site: {}", r.patches_over_sites.len());
     for x in &r.patches_over_sites {
         println!("  0x{:x}: {} ({}) patches {}'s site ({})", x.addr, x.patch.0, x.patch.1, x.site.0, x.site.1);
+    }
+    if fateloom::host::loads_code_mods() && !s.sites.is_empty() {
+        if let Err(e) = print_hook_check(&s, game_code.or_else(|| game.as_deref().and_then(fateloom::movehook::find_main)), &other_code) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
     }
     if funcs.is_empty() {
         println!("functions changed by several mods: not checked (pass --functions <funcs.h or list>)");

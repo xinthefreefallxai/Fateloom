@@ -13,7 +13,16 @@
      mod's value; pick the one to use. Until you pick, the mod that wins files in your load order wins. For rows without a name
      of their own (for example AssetTable's), **Keep both** keeps every mod's version, the winning one lowest.
      Any number of mods can change one table: everything only one of them changes or adds is kept.
-   - **Code and hooks** lists where code patches and hooks clash.
+   - **Code and hooks** lists where code patches and hooks clash. On a PC port, with its exe set on the Overview and its Set up
+     done, each hook is also checked against the game's code:
+     - **On the game's own code**: nothing in the way at that spot.
+     - **Another mod changes the exact spot**: the two may not work together. Try the game with both, or use one of them.
+     - **Moved**: the spot is somewhere else in your game. Fateloom shows the new address for the mod's maker. It doesn't
+       change the mod: many mods hold more addresses inside their DLL, and those need updating too.
+     - **No clear spot**: Fateloom can't tell where the hook belongs. Ask the mod's maker.
+
+     For a mod made for another game version, also set that version's code file on the Overview: the file named `main`, in
+     `exefs` where the PC port was set up with that version.
 6. Press **Weave**. Fateloom names the merged mod so that it wins those files over the single mods:
 
 | Where you play | Which mod wins a file | Merged mod | Switching a mod off |
@@ -42,6 +51,7 @@ mods is read too.
 ```
 fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
 fateloom-cli code <mods folder> [--game <game folder>]              code patches and hooks, and where they clash
+    [--game-code <main>] [--other-code <main of another version>]   the game's code to check hooks against, if not found
 fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
 ```
 

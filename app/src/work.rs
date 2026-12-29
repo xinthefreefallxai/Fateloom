@@ -4,6 +4,7 @@
 use fateloom::code::{self, build_of_mods, find_game_sites, read_game_sites};
 use fateloom::folder::{self, Dump, FolderReport, SavedPick, MARKER};
 use fateloom::host::{self, Host, Kind};
+use fateloom::movehook::{self, Checked, Code};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,8 @@ pub struct Settings {
     pub exe: String,
     /// The game program's own hook list (a .sites file), when the player points to one; empty = look beside the exe.
     pub sites: String,
+    /// Another game version's `main`, to look for the places of hooks made for that version; empty = don't.
+    pub other_code: String,
     /// [fs] mod_priority = last: the mod sorted last wins, and the merged mod is zz-Merged (ObeliskChamber only).
     pub last_wins: bool,
     /// Where the player plays: the mods folder is read by that program's rules.
@@ -97,6 +100,7 @@ impl Settings {
                     "romfs_patch" => s.romfs_patch = v,
                     "exe" => s.exe = v,
                     "sites" => s.sites = v,
+                    "other_code" => s.other_code = v,
                     "mod_priority" => s.last_wins = v == "last",
                     "plays_on" => s.host = Choice::from_key(&v),
                     _ => {}
@@ -108,13 +112,14 @@ impl Settings {
 
     pub fn save(&self) {
         let t = format!(
-            "# Fateloom settings\nplays_on = {}\nmods = {}\nromfs = {}\nromfs_patch = {}\nexe = {}\nsites = {}\nmod_priority = {}\n",
+            "# Fateloom settings\nplays_on = {}\nmods = {}\nromfs = {}\nromfs_patch = {}\nexe = {}\nsites = {}\nother_code = {}\nmod_priority = {}\n",
             self.host.key(),
             self.mods,
             self.romfs,
             self.romfs_patch,
             self.exe,
             self.sites,
+            self.other_code,
             if self.last_wins { "last" } else { "first" }
         );
         let _ = fs::write(Self::file(), t);
@@ -190,6 +195,30 @@ impl Settings {
                 Err(e) => (Vec::new(), e),
             },
         }
+    }
+
+    /// Whether each hook still stands where it should in the code the game will run.
+    fn hook_check(&self, scan: &code::Scan) -> Result<(Vec<Checked>, Vec<String>), String> {
+        if self.host.is_emulator() || scan.sites.is_empty() {
+            return Ok(Default::default());
+        }
+        let program = self.program_name();
+        let Some(dir) = Path::new(clean(&self.exe)).parent().filter(|d| !d.as_os_str().is_empty()) else {
+            return Err(format!("Set {program}'s exe on the Overview to check your mods' hooks against the game's code."));
+        };
+        let main = movehook::find_main(dir).ok_or_else(|| format!("The hooks are not checked against the game's code: {program}'s Set up has not unpacked it yet."))?;
+        let game = Code::read(&main)?;
+        let mut others = Vec::new();
+        let mut note = None;
+        if !clean(&self.other_code).is_empty() {
+            match Code::read(Path::new(clean(&self.other_code))) {
+                Ok(c) => others.push(c),
+                Err(e) => note = Some(e),
+            }
+        }
+        let (all, mut notes) = movehook::check(scan, &game, &others);
+        notes.extend(note);
+        Ok((all, notes))
     }
 
     /// Whether the exe set is ObeliskChamber's (only it can capture code mods' table edits; the field may still hold fefw.exe).
@@ -331,6 +360,8 @@ pub struct ScanResult {
     pub code_scan: code::Scan,
     pub code: code::Report,
     pub built_in_checked: bool,
+    /// The hooks against the game's code; None with why it was not looked at.
+    pub hook_check: Result<(Vec<Checked>, Vec<String>), String>,
     /// Which hook list the game's own hook places came from, or why none was read.
     pub sites_note: String,
     /// None: no merged mod. Some(None): up to date. Some(Some(why)): out of date.
@@ -372,6 +403,7 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
     let code_scan = code::scan(&root);
     let (ours, sites_note) = s.game_sites(&code_scan);
     let code = code::report(&code_scan, build_of_mods(&code_scan).as_deref(), &Default::default(), &ours);
+    let hook_check = s.hook_check(&code_scan);
     let mut mods = Vec::new();
     for (name, d) in code::find_mods(&root) {
         let dlls = code_scan.dlls.iter().filter(|(m, _)| *m == name).map(|(_, f)| f.clone()).collect();
@@ -390,7 +422,7 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
     let beats = if s.last_wins() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
     let ahead: Vec<String> = mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order_by(!s.last_wins(), if host::fefw_family() { &m.name } else { m.name.rsplit('/').next().unwrap_or(&m.name) }, out) == beats).map(|m| m.name.clone()).collect();
     let merged = root.join(out).join(MARKER).is_file().then(|| folder::changed_since_merge(&s.dump(), &root, out, !s.last_wins()));
-    Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), sites_note, merged, saved_picks: saved, capture_used: cap.is_some(), code_wants_tables: s.kind() == Kind::ObeliskChamber && s.obelisk_exe() && code_wants_tables(&root, out) && folder::exe_can_capture(Path::new(clean(&s.exe))), host_note, ahead })
+    Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), hook_check, sites_note, merged, saved_picks: saved, capture_used: cap.is_some(), code_wants_tables: s.kind() == Kind::ObeliskChamber && s.obelisk_exe() && code_wants_tables(&root, out) && folder::exe_can_capture(Path::new(clean(&s.exe))), host_note, ahead })
 }
 
 pub struct MergeResult {

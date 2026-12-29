@@ -8,6 +8,7 @@ mod theme;
 mod work;
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
+use fateloom::movehook::Verdict;
 use fateloom::code::kind_words;
 use fateloom::folder::Outcome;
 use fateloom::host::Kind;
@@ -271,6 +272,7 @@ impl App {
             changed |= ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(w)).changed();
             if ui.button("Browse...").clicked() {
                 let picked = match pick_file {
+                    Some((_, [])) => rfd::FileDialog::new().pick_file(), // a file without an extension
                     Some((name, ext)) => rfd::FileDialog::new().add_filter(name, ext).pick_file(),
                     None => rfd::FileDialog::new().pick_folder(),
                 };
@@ -370,6 +372,7 @@ impl App {
             }
             if !emu {
                 Self::folder_row(ui, "The game's own hook list (a .sites file; optional, leave empty to find it beside the exe)", "", &mut self.settings.sites, Some(("hook list", &["sites"])));
+                Self::folder_row(ui, "Another game version's code file, \"main\" (optional: finds where hooks made for that version belong in yours)", "", &mut self.settings.other_code, Some(("main", &[])));
             }
             if self.settings.host == Choice::ObeliskChamber {
                 Self::folder_row(ui, "ObeliskChamber.exe (to weave code mods' table edits in, and to find its hook list; optional)", "", &mut self.settings.exe, Some(("ObeliskChamber.exe", &["exe"])));
@@ -591,6 +594,38 @@ impl App {
         }
     }
 
+    /// The mods' hooks against the code the game will run.
+    fn hook_check_card(&self, ui: &mut egui::Ui, s: &ScanResult) {
+        subheading(ui, "Hooks and the game's code");
+        let (all, notes) = match &s.hook_check {
+            Ok(r) => r,
+            Err(why) => {
+                ui.label(RichText::new(why).color(MUTED));
+                return;
+            }
+        };
+        let fine = all.iter().filter(|c| c.verdict == Verdict::Fine).count();
+        ui.label(RichText::new(if fine == all.len() { format!("All {fine} hooks stand on the game's own code.") } else { format!("{fine} of {} hooks stand on the game's own code.", all.len()) }).color(if fine == all.len() { SAGE } else { GOLD }));
+        for n in notes {
+            ui.label(RichText::new(n).color(MUTED).small());
+        }
+        for c in all.iter().filter(|c| c.verdict != Verdict::Fine) {
+            let (what, color) = match &c.verdict {
+                Verdict::Changed(by) => (format!("Needs a look: {} changes the exact spot this hook is on, so the two may not work together.", by.join(" and ")), CRIMSON),
+                Verdict::Moved(to) if c.other_version => (format!("Made for another game version. The same spot in yours is 0x{to:x}: the mod's maker can use that to update it."), GOLD),
+                Verdict::Moved(to) => (format!("Another mod's code file moved this spot to 0x{to:x}: the hook would run in the wrong place."), CRIMSON),
+                Verdict::Gone => ("Needs a look: no spot in the game's code is clearly the one this hook was made for.".into(), CRIMSON),
+                Verdict::OtherVersion => ("Made for another game version. Set that version's code file on the Overview to look for the spot in yours.".into(), GOLD),
+                Verdict::Fine => continue,
+            };
+            ui.horizontal_wrapped(|ui| {
+                thread_chip(ui, self.mod_color(&c.mod_name), &c.mod_name);
+                ui.label(RichText::new(format!("0x{:x}", c.addr)).monospace().color(GOLD));
+            });
+            ui.label(RichText::new(what).color(color).small());
+        }
+    }
+
     fn code_page(&mut self, ui: &mut egui::Ui) {
         heading(ui, "Code and hooks");
         let obelisk = !self.settings.host.is_emulator();
@@ -626,6 +661,9 @@ impl App {
                 ui.label(RichText::new(format!("{} patches over {}'s hook at 0x{:x}.", x.patch.0, x.site.0, x.addr)).color(CRIMSON));
             }
         });
+        if obelisk && !s.code_scan.sites.is_empty() {
+            card(ui, |ui| self.hook_check_card(ui, s));
+        }
         for m in &s.code.code_mods {
             // an emulator loads only patch files; DLL code mods are ObeliskChamber's
             if !obelisk && m.patch_files == 0 {

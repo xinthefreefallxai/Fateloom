@@ -219,6 +219,8 @@ pub struct Scan {
     pub tables_live: Vec<String>,
     pub patches: Vec<PatchFile>,
     pub sites: Vec<Site>,
+    /// (mod, path) for every whole code file (`main`, `sdk`, `subsdk0`, `rtld`) directly in an exefs/.
+    pub whole: Vec<(String, PathBuf)>,
     /// Files that could not be read, with why.
     pub problems: Vec<String>,
 }
@@ -604,7 +606,9 @@ pub fn scan(mods_root: &Path) -> Scan {
             let fname = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let lower = fname.to_lowercase();
             let stem = fname.split('.').next().unwrap_or("");
-            if lower.ends_with(".ips") || lower.ends_with(".ips32") {
+            if (["main", "sdk", "rtld"].contains(&lower.as_str()) || lower.strip_prefix("subsdk").is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())) && f.parent() == Some(ex.as_path()) {
+                s.whole.push((name.clone(), f.clone()));
+            } else if lower.ends_with(".ips") || lower.ends_with(".ips32") {
                 let Some(build) = norm_build(stem) else {
                     s.problems.push(format!("{where_}: the name is not a build ID"));
                     continue;

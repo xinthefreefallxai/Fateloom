@@ -37,6 +37,8 @@ The format:
 - List every address your DLL hooks: the sites of your own `.sites` file, and also any place you hook that Obelisk Chamber or
   another mod provides. Those hooks are in no other file, so `hooks.txt` is the only way Fateloom can see them before the
   game runs.
+- When a game update moves your hooks, `fateloom-cli code <mods folder> --game-code <new main> --other-code <old main>` suggests
+  the new address of each hook in your `.sites` files. Check each one, and update the addresses inside your DLL as well.
 - Write what the hook changes for the player ("Raises the support cap for pairs with Kai"), not how ("midhook, sets w25").
 - Without `hooks.txt` Fateloom falls back to the comments in your `.sites` file (the text after `#` on a site's line, or the
   comment lines just above it), and without those it says the mod does not describe the hook.

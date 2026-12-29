@@ -89,6 +89,23 @@ The list beside the exe is the one the game was built with: the port's sites, th
 a build ID in its heading comment, else its folder's name; a list for another version gives no sites. A build ID may be
 given as its start (16 or more hex digits).
 
+### Hooks against the game's code
+
+`movehook.rs` compares each `.sites` hook with the code the game will run. It only reports; no mod is changed.
+
+- **The game's code** is the `main` the recomp's Set up unpacked: `exefs/main` in the folder of its exe (release package) or
+  `game/dump/exefs/main` (source tree). Set up unpacks the game's own packed file; Fateloom reads plain and LZ4 files only.
+- **Changed by another mod:** a patch of another mod for the same build covers the hooked instruction, or another mod's whole
+  `main` has something else there. A mod's own patches don't count.
+- **Moved:** another mod's whole `main` has the place at another address, or the hook is for another game version and the player
+  gave that version's `main`. A mod with hooks for the game's own version is checked by those alone.
+- **Finding a place again** (`locate`): call targets, page addresses and load offsets are left out of each instruction, since a
+  new build changes them. The place is where the most instructions in a row are the same (up to 64 each way, at least 12), and
+  it must be the only such place, seen from both sides. Between equal places, how far the code around the hook moved decides.
+  Anything else is "no place is clearly the same".
+
+Not covered: hooks a DLL makes on its own, code outside `main`, and a function whose meaning changed around an unchanged hook.
+
 ## The merged mod
 
 `00-Merged` (or `zz-Merged`) holds only the merged files plus:
