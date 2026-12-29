@@ -24,11 +24,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --release --workspace
+      # the hook helper gets between a runtime and its mods in memory: only a real Windows shows it works
+      - run: cargo test --release -p fateloom-hooks
       - name: Package
         shell: pwsh
         run: |
           New-Item -ItemType Directory out | Out-Null
-          Copy-Item target/release/Fateloom.exe, target/release/fateloom-cli.exe, README.md, LICENSE, CHANGELOG.md out/
+          Copy-Item target/release/Fateloom.exe, target/release/fateloom-cli.exe, target/release/fateloom_hooks.dll, README.md, LICENSE, CHANGELOG.md out/
           New-Item -ItemType Directory out/docs | Out-Null
           Copy-Item docs/USER_GUIDE.md, docs/MOD_MAKERS.md out/docs/
           Compress-Archive -Path out/* -DestinationPath Fateloom-windows.zip
