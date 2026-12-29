@@ -419,9 +419,9 @@ fn code_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL>]`
+/// `hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL> | --all-run <kind>|<address> | --one-runs <kind>|<address>]`
 fn hooks_cmd(args: &[String]) -> ExitCode {
-    use fateloom::hookmod::{before_it, choose, find, install, is_off, read_first, read_seen, remove, stable, shipped, Does};
+    use fateloom::hookmod::{before_it, choose, find, install, is_off, read_first, read_seen, remove, run_both, stable, shipped, Does, Together};
     let mods = Path::new(&args[0]);
     let done = match args.get(1).map(String::as_str) {
         None => Ok(()),
@@ -448,8 +448,14 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
             }
             choose(&dir, p, who)
         })(),
+        Some(how @ ("--all-run" | "--one-runs")) if args.len() == 3 => (|| {
+            let dir = find(mods).ok_or("the hook helper is not in this mods folder (add it with --add)")?;
+            let seen = read_seen(&dir);
+            let p = seen.iter().find(|p| p.two_replace() && format!("{}|0x{:x}", p.kind, p.addr) == args[2].to_ascii_lowercase()).ok_or("no two mods replace anything there (run `hooks` alone for the list)")?;
+            run_both(&dir, p, how == "--all-run")
+        })(),
         _ => {
-            eprintln!("usage: fateloom-cli hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL>]");
+            eprintln!("usage: fateloom-cli hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL> | --all-run <kind>|<address> | --one-runs <kind>|<address>]");
             return ExitCode::from(2);
         }
     };
@@ -472,7 +478,7 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
     for p in &seen {
         println!("  {}|0x{:x}", p.kind, p.addr);
         for (w, d) in &p.who {
-            let chosen = first.get(&(p.kind.clone(), p.addr)) == Some(&stable(w).to_string());
+            let chosen = first.get(&(p.kind.clone(), p.addr)).is_some_and(|c| c.first.as_deref() == Some(stable(w)));
             println!("    {w}: {}{}", match d {
                 Does::Wraps => "adds to what the game does",
                 Does::Watches => "lets the game carry on",
@@ -481,8 +487,16 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
                 Does::Inline => "always runs",
             }, if chosen { " (your choice to go first)" } else { "" });
         }
-        if p.needs_choice() {
-            println!("    only the first that replaces it gets its way: choose with --first");
+        if p.two_replace() {
+            println!("    {}", match p.together {
+                Some(Together::Merged) => "they work together: no two changed the same result so far",
+                Some(Together::Differ) => "they gave different results for the same call; the first counts there: choose with --first",
+                Some(Together::One) => "this may change the game's state, so only the first runs: choose with --first, or let all run with --all-run",
+                None => "not known yet whether they work together",
+            });
+            if first.get(&(p.kind.clone(), p.addr)).is_some_and(|c| c.both) {
+                println!("    your choice: all of them run (--one-runs takes that back)");
+            }
         }
     }
     ExitCode::SUCCESS

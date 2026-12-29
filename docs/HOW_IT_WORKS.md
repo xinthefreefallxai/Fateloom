@@ -113,6 +113,23 @@ The order (`hooks/src/chain.rs`), from what each hook is seen to answer:
 | Next | Always let the game carry on, or not called yet | Loses nothing by going before a replacement |
 | Last | Handled the call without the place being reached again | It hides only another one like it; there the player's choice goes first, then the load order |
 
+### Two that replace the same function
+
+When a hook handles a call without running the game's function, and another mod's hook there is known to do the same, both are asked,
+each with the registers the call came with. `hooks/src/join.rs` picks the answer the way the tables are merged: the game's own
+answer is the base, a mod that gives the same one changed nothing, and the one that did change it wins. Two different changes of one
+answer: the player's choice, then the load order, and the place is reported as `differ`.
+
+This happens by itself only at an entry hook of a function that only reads (`hooks/src/reads.rs`): its ARM64 code, and that of every
+function it calls, is followed in the game's memory, and has no store outside the stack, no atomic, no call through a pointer or
+into another module, and no system instruction. Then running it once more for its answer changes nothing. A hook of another mod
+inside that code also rules it out. Everywhere else only the first runs, unless the player lets all run (`both` in
+`hooks_first.tsv`).
+
+Limits: `call_guest` gives back x0 only, so for an answer in a vector register (decimal numbers) the game's own is not known, and
+two different answers there count as `differ`. The check reads the code as it is in memory: a code patch the port compiled in but
+did not write there is not seen.
+
 A hook that ran before one that wraps is not run again inside it, so each hook gets one turn for each call. The exception is a hook
 seen to call the function for a purpose of its own and then let the game carry on: the others see that call too.
 
@@ -127,7 +144,7 @@ invoke_site_hook). After its first exception a hook therefore runs from its own 
 the right mod; the first may be logged against another. EmblemWeave's start-up notice about mods at the same place still names
 the runtime's own order.
 
-Not covered: code patches, native Linux code mods (`.so`), and mods that load before the helper (reported).
+Not covered: function pointers a mod swaps in the game's own tables (`make_writable` and `make_function`), code patches, native Linux code mods (`.so`), and mods that load before the helper (reported).
 `hooks/tests/runtime.rs` runs the built DLL between a made-up runtime and made-up mods; CI runs it on Windows.
 
 ## The merged mod

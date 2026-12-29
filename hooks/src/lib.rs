@@ -12,5 +12,7 @@
 //! hook is still registered with the runtime under the mod that made it, one to one, so ids, removal and "declined to start" work
 //! as before.
 pub mod chain;
+pub mod join;
+pub mod reads;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win;

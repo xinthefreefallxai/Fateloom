@@ -48,6 +48,8 @@ The format:
 - To add to a game function, hook its entry, run the original with `call_guest`, put its result in `c->x[0]` and return 1,
   rather than writing the whole function again. Then other mods' hooks there still run, inside yours. The call comes back
   through your own hook: keep a per-thread flag and return 0 while it is set, or the game loops until it crashes.
+- If you do replace a whole function, answer every case you don't change exactly as the game would. The hook helper then lets your
+  version and another mod's both count, wherever the game's function only looks something up.
 - Players can add Fateloom's hook helper, which orders the hooks at a shared place by what they answer.
 
 ## `mod.ini`: `merge_tables = off`

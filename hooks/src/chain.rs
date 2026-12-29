@@ -7,15 +7,20 @@
 //! - *takes over*: it answered "handled" without the other hooks having had a turn. Goes last, so it hides nobody but another hook
 //!   that takes over; between those, the player's choice goes first, then the load order.
 //!
+//! Where two mods take over one call, both are asked, each with the registers the game called with, and `join::pick` decides whose
+//! answer counts. That is done by itself for a function that only reads (`reads`), and elsewhere only where the player said so
+//! (`both`): two replacements of a function that changes the game would each make the change.
+//!
 //! A mod's own hooks at one place keep the order it made them in. What was learned is kept for the next start (`learned_text`).
 //!
 //! A midhook that runs the rest of the function does not come back through the place (the lifter gives the site's own function no
 //! callout, recomp/nxrecomp/program.py lift_function `pc != entry`), so there it counts as taking over.
+use crate::{join, reads};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering::*};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering::*};
+use std::sync::{Mutex, OnceLock};
 
 /// `int fn(Ctx* c, uint64_t addr, void* user)`. "C-unwind": a C++ exception of the game may pass through.
 pub type SiteFn = unsafe extern "C-unwind" fn(*mut c_void, u64, *mut c_void) -> i32;
@@ -73,7 +78,30 @@ pub struct Site {
     kind: Kind,
     addr: u64,
     now: AtomicPtr<Chain>,
+    /// The player wants every mod that takes over here to run.
+    both: AtomicBool,
+    /// Two mods gave the game different changes of one answer.
+    differed: AtomicBool,
+    /// The addresses of the function's code, when it only reads.
+    reads: OnceLock<Option<Vec<u64>>>,
+    /// `HOOKS` when `asks` was worked out, plus 1.
+    asked: AtomicU64,
+    /// No other hook is inside that code, so the game's own version can be run once more without anyone noticing.
+    asks: AtomicBool,
 }
+
+/// What this needs of the runtime.
+pub struct Game {
+    pub call: unsafe extern "C-unwind" fn(*mut c_void, u64, *const u64, i32) -> u64,
+    /// One instruction of the game's code.
+    pub read: fn(u64) -> Option<u32>,
+}
+static GAME: OnceLock<Game> = OnceLock::new();
+pub fn set_game(g: Game) {
+    let _ = GAME.set(g);
+}
+/// Hooks made so far, inline ones too.
+static HOOKS: AtomicU64 = AtomicU64::new(0);
 
 /// One state of a place, never changed once published and never freed (a guest thread may still be reading it; there is a new one
 /// only when a hook comes, goes or shows something new).
@@ -122,6 +150,8 @@ thread_local! {
     static RUNNING: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
     /// The hook that threw in this pass.
     static THREW: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
+    /// The place whose own function is being run for its answer, and the last registration passed over there: no hook has a turn.
+    static OWN: Cell<(*const Site, u64)> = const { Cell::new((std::ptr::null(), 0)) };
 }
 
 #[derive(Default)]
@@ -130,6 +160,8 @@ struct Book {
     seen: BTreeMap<(Kind, u64, String), &'static Seen>,
     /// The mod the player wants to go first among those that take over.
     first: HashMap<(Kind, u64), String>,
+    /// Where the player wants all of those to run.
+    both: std::collections::BTreeSet<(Kind, u64)>,
     /// Inline hooks all run, so they need nothing; listed for the report.
     inline: BTreeMap<u64, Vec<String>>,
     /// Hooks made so far.
@@ -169,6 +201,25 @@ impl Site {
     fn chain(&self) -> &'static Chain {
         unsafe { &*self.now.load(Acquire) }
     }
+
+    /// The function here only reads and can be run for its own answer.
+    fn only_reads(&self) -> bool {
+        let Some(game) = GAME.get().filter(|_| self.kind == Kind::Entry) else { return false };
+        let code = self.reads.get_or_init(|| {
+            NEWS.store(true, Relaxed);
+            reads::only_reads(self.addr, &game.read)
+        });
+        let Some(code) = code else { return false };
+        let now = HOOKS.load(Acquire) + 1;
+        if self.asked.load(Acquire) != now {
+            let inside = |a: u64| code.binary_search(&a).is_ok();
+            let free = book(|b| !b.sites.keys().any(|(k, a)| (*k, *a) != (self.kind, self.addr) && inside(*a)) && !b.inline.keys().any(|a| inside(*a)));
+            self.asks.store(free, Relaxed);
+            self.asked.store(now, Release);
+            NEWS.store(true, Relaxed);
+        }
+        self.asks.load(Relaxed)
+    }
 }
 
 /// A mod's name without the number a launcher put before its folder to order it (`03-Better Shops/x.dll`: ObeliskChamber's
@@ -186,9 +237,20 @@ pub fn add(mod_name: &str, mod_at: usize, kind: Kind, addr: u64, f: SiteFn, user
     book(|b| {
         let site = *b.sites.entry((kind, addr)).or_insert_with(|| {
             let none = Box::leak(Box::new(Chain { registered: Vec::new(), run: Vec::new() }));
-            Box::leak(Box::new(Site { kind, addr, now: AtomicPtr::new(none) }))
+            let both = AtomicBool::new(b.both.contains(&(kind, addr)));
+            Box::leak(Box::new(Site {
+                kind,
+                addr,
+                now: AtomicPtr::new(none),
+                both,
+                differed: AtomicBool::new(false),
+                reads: OnceLock::new(),
+                asked: AtomicU64::new(0),
+                asks: AtomicBool::new(false),
+            }))
         });
         b.made += 1;
+        HOOKS.fetch_add(1, Release);
         let seen = b.seen(kind, addr, mod_name);
         let e: &'static Entry =
             Box::leak(Box::new(Entry { site, mod_name: mod_name.to_string(), mod_at, call: f, user, seen, live: AtomicBool::new(true), seq: b.made, own_turn: AtomicBool::new(false) }));
@@ -248,10 +310,20 @@ unsafe fn lead(chain: &'static Chain, site: &'static Site, after: Option<&Entry>
         RUNNING.set(std::ptr::null()); // left over from an exception that passed through
     }
     let outer = RUNNING.get();
+    // where two mods may take over this call: the registers it came with, and what each of them answered
+    let takers = |from: usize| chain.run[from..].iter().filter(|e| e.live.load(Relaxed) && !e.own_turn.load(Relaxed) && e.seen.mask.load(Relaxed) & TAKES_OVER != 0);
+    let two = takers(from).any(|e| takers(from).any(|o| o.mod_at != e.mod_at));
+    let start = (two && (site.both.load(Relaxed) || site.only_reads())).then(|| join::save(c));
+    let mut answers: Vec<(usize, i32, join::Regs)> = Vec::new();
     for (i, e) in chain.run.iter().enumerate().skip(from) {
         if !e.live.load(Relaxed) || e.own_turn.load(Relaxed) || had.iter().any(|h| std::ptr::eq(*h, *e)) {
             continue;
         }
+        if !answers.is_empty() && answers.iter().any(|a| a.0 == e.mod_at) {
+            continue; // its first hook that handles the call ends it for this mod, as without us
+        }
+        // hooks that only watch may change the registers for those behind them; one that takes over may not
+        let before = start.map(|_| join::save(c));
         let at = USED.get();
         if at < DEPTH {
             let mut fr = FRAMES.get();
@@ -274,10 +346,37 @@ unsafe fn lead(chain: &'static Chain, site: &'static Site, after: Option<&Entry>
         };
         learn(e, CALLED | what);
         if r != 0 {
-            return r;
+            match before {
+                Some(b) if !entered || !answers.is_empty() => {
+                    answers.push((e.mod_at, r, join::save(c)));
+                    join::load(c, &b);
+                }
+                _ => return r,
+            }
+        } else if let Some(b) = before.filter(|_| !answers.is_empty()) {
+            join::load(c, &b);
         }
     }
-    0
+    if answers.is_empty() {
+        return 0;
+    }
+    let given: Vec<join::Regs> = answers.iter().map(|a| a.2).collect();
+    let (at, hides) = join::pick(&join::save(c), &given, || site.only_reads().then(|| own_answer(site, c)));
+    if hides && !site.differed.swap(true, Relaxed) {
+        NEWS.store(true, Relaxed);
+    }
+    join::load(c, &given[at]);
+    answers[at].1
+}
+
+/// What the game's own function answers (x0), with the registers in `c`; they are the same afterwards (mod_api.h call_guest).
+unsafe fn own_answer(site: &'static Site, c: *mut c_void) -> u64 {
+    let args: [u64; 8] = std::array::from_fn(|i| c.cast::<u64>().add(i).read());
+    let (own, pass) = (OWN.replace((site, 0)), PASS.get());
+    let x0 = (GAME.get().unwrap().call)(c, site.addr, args.as_ptr(), 8);
+    OWN.set(own);
+    PASS.set(pass);
+    x0
 }
 
 /// What the runtime calls for every registration: `user` is the `Entry`. The first one it calls at a shared place runs all the
@@ -289,6 +388,14 @@ unsafe fn lead(chain: &'static Chain, site: &'static Site, after: Option<&Entry>
 pub unsafe extern "C-unwind" fn call(c: *mut c_void, addr: u64, user: *mut c_void) -> i32 {
     let e: &'static Entry = &*(user as *const Entry);
     let site: *const Site = e.site;
+    let own = OWN.get();
+    if own.0 == site {
+        if e.seq > own.1 {
+            OWN.set((site, e.seq));
+            return 0;
+        }
+        OWN.set((std::ptr::null(), 0)); // the function calls itself: a call like any other
+    }
     let pass = PASS.get();
     let mut after = None;
     // the hook that was running here, when this call follows an exception out of it
@@ -341,6 +448,7 @@ unsafe fn own_turn(e: &'static Entry, c: *mut c_void, addr: u64) -> i32 {
 
 pub fn note_inline(mod_name: &str, addr: u64) {
     book(|b| {
+        HOOKS.fetch_add(1, Release);
         let v = b.inline.entry(addr).or_default();
         if !v.iter().any(|m| m == mod_name) {
             v.push(mod_name.to_string());
@@ -359,11 +467,21 @@ pub fn news() -> bool {
     NEWS.swap(false, Relaxed)
 }
 
-/// The player's choices, `<kind> TAB <address> TAB <mod>`: that mod goes first of those that take over there.
+/// The player's choices, `<kind> TAB <address> TAB <mod>`: that mod goes first of those that take over there. With `both` before
+/// it (the mod may be left empty), all of those run.
 pub fn read_first(text: &str) {
     book(|b| {
         for l in text.lines() {
-            if let Some((k, a, rest)) = place(l) {
+            let l = match l.strip_prefix("both\t") {
+                Some(rest) => {
+                    if let Some((k, a, _)) = place(rest) {
+                        b.both.insert((k, a));
+                    }
+                    rest
+                }
+                None => l,
+            };
+            if let Some((k, a, rest)) = place(l).filter(|p| !p.2.is_empty()) {
                 b.first.insert((k, a), stable(rest));
             }
         }
@@ -394,7 +512,9 @@ fn place(l: &str) -> Option<(Kind, u64, &str)> {
 }
 
 /// Every place two mods hook, one line for each mod in the order they run: `<kind> TAB <address> TAB <what> TAB <mod>`. Lines with
-/// `kept` before them are what is known of mods that share no place now (one is switched off), for when they do again.
+/// `together` before the place say how two that take over there get on: `<merged|differ|one>` (every answer fitted so far; they gave
+/// different ones; only the first runs, as the function changes the game). Lines with `kept` before them are
+/// what is known of mods that share no place now (one is switched off), for when they do again.
 pub fn learned_text() -> String {
     book(|b| {
         let mut out = String::from("# Written by Fateloom's hook helper while the game runs: places in the game that two or more mods hook,\n# and what each mod was seen to do there, in the order they run.\n");
@@ -410,6 +530,12 @@ pub fn learned_text() -> String {
                 let m = e.seen.mask.load(Relaxed);
                 let what = if m & TAKES_OVER != 0 { "takes over" } else if m & WRAPS != 0 { "wraps" } else if m & CALLED != 0 { "watches" } else { "not reached" };
                 out += &format!("{}\t{a:#x}\t{what}\t{}\n", k.word(), e.mod_name);
+            }
+            let takes: std::collections::BTreeSet<usize> = s.chain().run.iter().filter(|e| e.seen.mask.load(Relaxed) & TAKES_OVER != 0).map(|e| e.mod_at).collect();
+            let tried = s.both.load(Relaxed) || s.asked.load(Relaxed) != 0 || matches!(s.reads.get(), Some(None));
+            if takes.len() > 1 && tried {
+                let how = if !s.both.load(Relaxed) && !s.asks.load(Relaxed) { "one" } else if s.differed.load(Relaxed) { "differ" } else { "merged" };
+                out += &format!("together\t{}\t{a:#x}\t{how}\n", k.word());
             }
         }
         for (a, mods) in b.inline.iter().filter(|(_, m)| m.len() > 1) {
@@ -686,6 +812,116 @@ mod tests {
         assert_eq!(g.play(), "02-b/x.dll"); // not known to take over yet, so ahead
         assert_eq!(g.play(), "02-b/x.dll");
         assert!(learned_text().contains("kept\tentryhook\t0x81\twraps\tgone/x.dll\n"));
+    }
+
+    // ---- two mods that take over one call. Places are the addresses of real (made-up) game functions here.
+
+    const RET: u32 = 0xd65f_03c0;
+    static CODE: [u32; 8] = [0x5280_00a0, RET, 0xb900_0001, 0x5280_00a0, RET, 0x5280_00a0, RET, 0]; // mov w0, #5; str w1, [x0]
+    static CALLS: Mutex<Vec<(u64, &'static Entry)>> = Mutex::new(Vec::new());
+    thread_local!(static GAME_RAN: Cell<u32> = const { Cell::new(0) });
+
+    unsafe extern "C-unwind" fn guest(c: *mut c_void, addr: u64, _: *const u64, _: i32) -> u64 {
+        let saved = join::save(c);
+        run(c, addr);
+        let x0 = c.cast::<u64>().read();
+        join::load(c, &saved);
+        x0
+    }
+    unsafe fn run(c: *mut c_void, addr: u64) {
+        let regs: Vec<_> = CALLS.lock().unwrap().iter().filter(|r| r.0 == addr).map(|r| r.1).collect();
+        for e in regs {
+            if call(c, addr, e as *const Entry as *mut c_void) != 0 {
+                return;
+            }
+        }
+        GAME_RAN.set(GAME_RAN.get() + 1);
+        c.cast::<u64>().write(5);
+    }
+    fn code(a: u64) -> Option<u32> {
+        let at = (a as usize).checked_sub(CODE.as_ptr() as usize)? / 4;
+        CODE.get(at).copied()
+    }
+    /// Answers `user >> 32` where x1 is `user`'s low half, else what the game would (5). x0 must be as the game passed it.
+    unsafe extern "C-unwind" fn answers(c: *mut c_void, _: u64, user: *mut c_void) -> i32 {
+        let x = c.cast::<u64>();
+        assert_eq!(x.read(), 1000, "each mod gets the game's own arguments");
+        x.write(if x.add(1).read() == user as u64 & 0xffff_ffff { user as u64 >> 32 } else { 5 });
+        1
+    }
+    fn answering(name: &str, mod_at: usize, addr: u64, case: u64, says: u64) {
+        let _ = GAME.set(super::Game { call: guest, read: code });
+        let e = add(name, mod_at, Kind::Entry, addr, answers, (says << 32 | case) as *mut c_void);
+        CALLS.lock().unwrap().push((addr, e));
+    }
+    /// The game calls the function with x0 = 1000 and x1 = `case`: its answer, and how often the game's own ran.
+    fn ask(addr: u64, case: u64) -> (u64, u32) {
+        let mut r: join::Regs = [0; join::WORDS];
+        (r[0], r[1]) = (1000, case);
+        GAME_RAN.set(0);
+        unsafe { run(r.as_mut_ptr().cast(), addr) };
+        assert_eq!(r[1], case);
+        (r[0], GAME_RAN.get())
+    }
+    fn together(addr: u64) -> Option<String> {
+        learned_text().lines().find_map(|l| Some(l.strip_prefix(&format!("together\tentryhook\t{addr:#x}\t"))?.to_string()))
+    }
+
+    #[test]
+    fn two_that_replace_a_function_that_only_reads_both_count() {
+        let addr = &CODE[0] as *const u32 as u64;
+        read_first(&format!("entryhook\t{addr:#x}\tb\n"));
+        answering("a", 0, addr, 1, 80);
+        answering("b", 1, addr, 2, 95);
+        (0..3).for_each(|_| _ = ask(addr, 0));
+        assert_eq!([ask(addr, 1).0, ask(addr, 2).0, ask(addr, 3).0], [80, 95, 5]);
+        assert_eq!(together(addr).as_deref(), Some("merged"));
+        // a third changes what a does: two answers to one question, the chosen or first one counts
+        answering("c", 2, addr, 1, 60);
+        (0..3).for_each(|_| _ = ask(addr, 0));
+        assert_eq!([ask(addr, 1).0, ask(addr, 2).0], [80, 95]);
+        assert_eq!(together(addr).as_deref(), Some("differ"));
+    }
+
+    #[test]
+    fn a_function_that_changes_the_game_runs_one_unless_the_player_says_both() {
+        let addr = &CODE[2] as *const u32 as u64;
+        answering("a", 0, addr, 1, 80);
+        answering("b", 1, addr, 2, 95);
+        (0..3).for_each(|_| _ = ask(addr, 0));
+        assert_eq!([ask(addr, 1), ask(addr, 2)], [(80, 0), (5, 0)]);
+        assert_eq!(together(addr).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn a_hook_inside_the_function_keeps_it_from_being_asked() {
+        let addr = &CODE[5] as *const u32 as u64;
+        answering("a", 0, addr, 1, 80);
+        answering("b", 1, addr, 2, 95);
+        (0..3).for_each(|_| _ = ask(addr, 0));
+        assert_eq!(ask(addr, 2), (95, 1));
+        note_inline("other", addr + 4);
+        assert_eq!(ask(addr, 2), (5, 0));
+    }
+
+    #[test]
+    fn both_run_where_the_player_said_so() {
+        unsafe extern "C-unwind" fn acts(c: *mut c_void, _: u64, user: *mut c_void) -> i32 {
+            assert_eq!(c.cast::<u64>().read(), 1000);
+            (*(user as *const AtomicUsize)).fetch_add(1, Relaxed);
+            1
+        }
+        const AT: u64 = 0x9000;
+        read_first("both\tentryhook\t0x9000\t\n");
+        let ran: &'static [AtomicUsize; 2] = Box::leak(Box::default());
+        for (i, n) in ["a", "b"].into_iter().enumerate() {
+            let e = add(n, i, Kind::Entry, AT, acts, &ran[i] as *const AtomicUsize as *mut c_void);
+            CALLS.lock().unwrap().push((AT, e));
+        }
+        (0..3).for_each(|_| _ = ask(AT, 0));
+        let before = [0, 1].map(|i| ran[i].load(Relaxed));
+        assert_eq!(ask(AT, 0), (1000, 0));
+        assert_eq!([0, 1].map(|i| ran[i].load(Relaxed)), before.map(|n| n + 1));
     }
 
     #[test]

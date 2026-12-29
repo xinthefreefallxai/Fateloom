@@ -10,7 +10,7 @@ mod work;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
 use fateloom::code::kind_words;
 use fateloom::folder::Outcome;
-use fateloom::hookmod::Does;
+use fateloom::hookmod::{Does, Together};
 use fateloom::host::Kind;
 use std::sync::mpsc::{channel, Receiver};
 use theme::*;
@@ -38,6 +38,7 @@ enum HelperAct {
     Install,
     Remove,
     Choose(fateloom::hookmod::Place, String),
+    Both(fateloom::hookmod::Place, bool),
 }
 
 enum Done {
@@ -743,10 +744,18 @@ impl App {
                         }).color(MUTED).small());
                     });
                 }
+                let choice = h.first.get(&(p.kind.clone(), p.addr)).cloned().unwrap_or_default();
+                if p.two_replace() && !p.needs_choice() {
+                    ui.label(RichText::new("These replace the same thing and work together: no two of them have changed the same result so far.").color(SAGE));
+                }
                 if p.needs_choice() {
-                    ui.label(RichText::new("These replace the same thing, so only the first of them gets its way. Who goes first?").color(GOLD));
+                    ui.label(RichText::new(match p.together {
+                        Some(Together::Differ) => "These replace the same thing. They work together except where they want different results from the same call. Whose counts then?",
+                        Some(Together::One) => "These replace something that may change your game (give an item, for example), so only the first of them runs. Who goes first?",
+                        _ => "These replace the same thing. Play a little more to see whether they work together. Who goes first if they don't?",
+                    }).color(GOLD));
                     let takers: Vec<&String> = p.who.iter().filter(|(_, d)| *d == Does::TakesOver).map(|(w, _)| w).collect();
-                    let cur = h.first.get(&(p.kind.clone(), p.addr)).and_then(|f| takers.iter().copied().find(|w| fateloom::hookmod::stable(w) == f)).unwrap_or(takers[0]);
+                    let cur = choice.first.as_deref().and_then(|f| takers.iter().copied().find(|w| fateloom::hookmod::stable(w) == f)).unwrap_or(takers[0]);
                     ui.horizontal_wrapped(|ui| {
                         for w in &takers {
                             let on = *w == cur;
@@ -755,6 +764,12 @@ impl App {
                             }
                         }
                     });
+                }
+                if p.two_replace() && (choice.both || p.together == Some(Together::One)) {
+                    let mut both = choice.both;
+                    if ui.checkbox(&mut both, "Let all of them run").on_hover_text("Each does its own work, so something the game does once may happen twice. Try it on a copy of your save first.").changed() {
+                        act = Some(HelperAct::Both(p.clone(), both));
+                    }
                 }
             });
         }
@@ -768,6 +783,10 @@ impl App {
             HelperAct::Remove => fateloom::hookmod::remove(&root).map(|d| format!("Removed {}", d.display())),
             HelperAct::Choose(p, who) => match self.scan.as_ref().and_then(|s| s.helper.as_ref()) {
                 Some(h) => fateloom::hookmod::choose(&h.dir, p, who).map(|_| format!("{who} goes first there from the next start of the game.")),
+                None => return,
+            },
+            HelperAct::Both(p, both) => match self.scan.as_ref().and_then(|s| s.helper.as_ref()) {
+                Some(h) => fateloom::hookmod::run_both(&h.dir, p, *both).map(|_| format!("From the next start of the game, {} there.", if *both { "all of them run" } else { "only the first of them runs" })),
                 None => return,
             },
         };

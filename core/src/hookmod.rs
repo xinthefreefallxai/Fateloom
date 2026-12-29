@@ -107,11 +107,27 @@ pub struct Place {
     pub addr: u64,
     /// (`<mod folder>/<DLL>`, what it did), in the order they run.
     pub who: Vec<(String, Does)>,
+    /// How two mods that replace what the game does here get on. None: the game has not been here with both yet.
+    pub together: Option<Together>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Together {
+    /// All of them count: no two have changed the same answer so far.
+    Merged,
+    /// Two gave different changes of one answer; the first counts for that call.
+    Differ,
+    /// Only the first runs.
+    One,
 }
 
 impl Place {
-    /// Two mods replace the same thing: only one of them can have its way each time, so the player chooses.
+    /// Two mods replace the same thing and can't both have their way every time, so the player chooses.
     pub fn needs_choice(&self) -> bool {
+        self.together != Some(Together::Merged) && self.two_replace()
+    }
+
+    pub fn two_replace(&self) -> bool {
         self.who.iter().filter(|(_, d)| *d == Does::TakesOver).count() > 1
     }
 }
@@ -126,6 +142,17 @@ fn line(l: &str) -> Option<(&str, u64, &str)> {
 pub fn read_seen(dir: &Path) -> Vec<Place> {
     let mut out: Vec<Place> = Vec::new();
     for l in fs::read_to_string(dir.join(SEEN)).unwrap_or_default().lines() {
+        if let Some((kind, addr, how)) = l.strip_prefix("together\t").and_then(line) {
+            if let Some(p) = out.iter_mut().find(|p| p.kind == kind && p.addr == addr) {
+                p.together = match how {
+                    "merged" => Some(Together::Merged),
+                    "differ" => Some(Together::Differ),
+                    "one" => Some(Together::One),
+                    _ => None,
+                };
+            }
+            continue;
+        }
         let Some((kind, addr, rest)) = line(l) else { continue };
         let Some((what, name)) = rest.split_once('\t') else { continue };
         let does = match what {
@@ -137,23 +164,52 @@ pub fn read_seen(dir: &Path) -> Vec<Place> {
         };
         match out.last_mut().filter(|p| p.kind == kind && p.addr == addr) {
             Some(p) => p.who.push((name.into(), does)),
-            None => out.push(Place { kind: kind.into(), addr, who: vec![(name.into(), does)] }),
+            None => out.push(Place { kind: kind.into(), addr, who: vec![(name.into(), does)], together: None }),
         }
     }
     out
 }
 
-pub type First = std::collections::BTreeMap<(String, u64), String>;
+/// The player's choice at one place.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Choice {
+    /// Goes first of the mods that replace what the game does (`stable` name).
+    pub first: Option<String>,
+    /// Every one of them runs, also where the function changes the game.
+    pub both: bool,
+}
+pub type First = std::collections::BTreeMap<(String, u64), Choice>;
 
 pub fn read_first(dir: &Path) -> First {
-    fs::read_to_string(dir.join(FIRST)).unwrap_or_default().lines().filter_map(line).map(|(k, a, m)| ((k.to_string(), a), stable(m).to_string())).collect()
+    let mut out = First::new();
+    for l in fs::read_to_string(dir.join(FIRST)).unwrap_or_default().lines() {
+        let (both, l) = l.strip_prefix("both\t").map_or((false, l), |r| (true, r));
+        if let Some((k, a, m)) = line(l) {
+            let first = (!m.is_empty()).then(|| stable(m).to_string());
+            out.insert((k.to_string(), a), Choice { first, both });
+        }
+    }
+    out
 }
 
-/// `who` goes first of the mods that take over at this place, from the next start of the game.
+/// `who` goes first of the mods that replace what the game does at this place, from the next start of the game.
 pub fn choose(dir: &Path, place: &Place, who: &str) -> Result<(), String> {
+    change(dir, place, |c| c.first = Some(stable(who).to_string()))
+}
+
+/// Whether all of them run there, from the next start of the game.
+pub fn run_both(dir: &Path, place: &Place, both: bool) -> Result<(), String> {
+    change(dir, place, |c| c.both = both)
+}
+
+fn change(dir: &Path, place: &Place, f: impl FnOnce(&mut Choice)) -> Result<(), String> {
     let mut all = read_first(dir);
-    all.insert((place.kind.clone(), place.addr), stable(who).to_string());
-    let text: String = all.iter().map(|((k, a), m)| format!("{k}\t{a:#x}\t{m}\n")).collect();
+    f(all.entry((place.kind.clone(), place.addr)).or_default());
+    let text: String = all
+        .iter()
+        .filter(|(_, c)| **c != Choice::default())
+        .map(|((k, a), c)| format!("{}{k}\t{a:#x}\t{}\n", if c.both { "both\t" } else { "" }, c.first.as_deref().unwrap_or("")))
+        .collect();
     let to = dir.join(FIRST);
     let tmp = to.with_extension("tmp");
     fs::write(&tmp, text).and_then(|_| fs::rename(&tmp, &to)).map_err(|e| format!("{}: {e}", to.display()))
@@ -188,6 +244,15 @@ mod tests {
         choose(&dir, &seen[0], "A mod/x.dll").unwrap();
         choose(&dir, &seen[0], "04-B/b.dll").unwrap();
         assert_eq!(fs::read_to_string(dir.join(FIRST)).unwrap(), "entryhook\t0x7100001000\tB/b.dll\n");
+        run_both(&dir, &seen[0], true).unwrap();
+        choose(&dir, &seen[0], "A mod/x.dll").unwrap();
+        assert_eq!(fs::read_to_string(dir.join(FIRST)).unwrap(), "both\tentryhook\t0x7100001000\tA mod/x.dll\n");
+        run_both(&dir, &seen[0], false).unwrap();
+        for (how, asks) in [("merged", false), ("differ", true), ("one", true)] {
+            fs::write(dir.join(SEEN), format!("entryhook\t0x1\ttakes over\ta\nentryhook\t0x1\ttakes over\tb\ntogether\tentryhook\t0x1\t{how}\n")).unwrap();
+            let p = read_seen(&dir);
+            assert!(p.len() == 1 && p[0].two_replace() && p[0].needs_choice() == asks, "{how}");
+        }
 
         // a launcher renamed it; a new version keeps what was learned
         fs::rename(&dir, mods.join("03-Fateloom hooks")).unwrap();

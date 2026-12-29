@@ -44,12 +44,20 @@ The **hook helper** sorts this out:
    to run Set up again, and your other mods are not changed.
 2. Play as usual. The first time a shared place is reached the helper sees what each mod does there. From then on it lets the mods that add something
    or only watch go first, and the one that replaces what the game does last, so every mod gets its turn. It remembers this for the next start.
-3. Press **Read mods** to see the shared places. When two mods replace the same thing, only one can have its way: pick who goes
-   first there. Your pick counts from the next start of the game.
+3. Press **Read mods** to see the shared places. When two mods replace the same thing, Fateloom says how they get on:
+   - **They work together:** the game only looks something up there, so the helper asks both mods and uses the result that
+     differs from the game's own. Nothing to do.
+   - **They want different results from the same call:** pick whose counts then.
+   - **Only the first runs:** the game may also change something there (give an item, for example), and two mods doing it could do
+     it twice. Pick who goes first, or tick **Let all of them run** if you know that is fine. Try that on a copy of your save.
+
+   Your choices count from the next start of the game.
 
 Good to know:
 - The helper only sees mods that load after it. Fateloom names those it can't reach; rename them so they sort after it.
-- It can't make two mods agree when both replace the same thing, and it doesn't touch code patches (`.pchtxt`, `.ips`).
+- It can't make two mods agree when both change the same result to something different, and it doesn't touch code patches
+  (`.pchtxt`, `.ips`).
+- Some code mods don't hook: they swap one of the game's own function pointers for theirs. The helper doesn't see those.
 - While it learns, the first call at a place can still go to the wrong mod.
 - It works with Windows code mods (`.dll`), not with Linux ones (`.so`).
 - If a game problem starts after you add it, press **Remove it** and try again without it.

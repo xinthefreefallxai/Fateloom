@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 type Ptr = *mut c_void;
 type InlineFn = unsafe extern "C-unwind" fn(Ptr, u64, Ptr);
+type MappedFn = unsafe extern "C-unwind" fn(u64, u64) -> i32;
 type ShutdownFn = unsafe extern "C-unwind" fn();
 type InitFn = unsafe extern "C-unwind" fn(*const Api, *const c_char) -> i32;
 
@@ -30,8 +31,8 @@ struct Api {
     hook_mid: unsafe extern "C-unwind" fn(u64, SiteFn, Ptr) -> u32,
     hook_entry: unsafe extern "C-unwind" fn(u64, SiteFn, Ptr) -> u32,
     hook_remove: unsafe extern "C-unwind" fn(u32) -> i32,
-    call_guest: Ptr,
-    is_mapped: Ptr,
+    call_guest: Option<unsafe extern "C-unwind" fn(Ptr, u64, *const u64, i32) -> u64>,
+    is_mapped: Option<MappedFn>,
     on_frame: unsafe extern "C-unwind" fn(unsafe extern "C-unwind" fn(Ptr, Ptr), Ptr),
 }
 
@@ -71,6 +72,7 @@ struct Stubs {
     remove: usize,
 }
 
+static MAPPED: OnceLock<MappedFn> = OnceLock::new();
 static OUT: OnceLock<PathBuf> = OnceLock::new();
 static ON: AtomicBool = AtomicBool::new(false);
 static LOADED: AtomicUsize = AtomicUsize::new(0);
@@ -350,6 +352,17 @@ unsafe fn say(api: *const Api, level: i32, text: &str) {
     }
 }
 
+/// One instruction of the game's code: guest addresses are host addresses (mod_api.h).
+fn game_code(addr: u64) -> Option<u32> {
+    thread_local!(static PAGE: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) });
+    let page = addr >> 12;
+    if addr & 3 != 0 || (PAGE.get() != page && unsafe { MAPPED.get()?(addr, 4) } == 0) {
+        return None;
+    }
+    PAGE.set(page);
+    Some(unsafe { (addr as *const u32).read() })
+}
+
 /// The runtime loads us: listen for the mods that load after us.
 #[no_mangle]
 unsafe extern "C-unwind" fn nxmod_early(api: *const Api, dir: *const c_char) -> i32 {
@@ -360,6 +373,10 @@ unsafe extern "C-unwind" fn nxmod_early(api: *const Api, dir: *const c_char) -> 
     chain::read_first(&std::fs::read_to_string(dir.join(FIRST)).unwrap_or_default());
     chain::read_learned(&std::fs::read_to_string(dir.join(LEARNED)).unwrap_or_default());
     let _ = OUT.set(dir);
+    if let (Some(call), Some(mapped)) = ((*api).call_guest, (*api).is_mapped) {
+        let _ = MAPPED.set(mapped);
+        chain::set_game(chain::Game { call, read: game_code });
+    }
     let reg = GetProcAddress(GetModuleHandleA(c"ntdll.dll".as_ptr()), c"LdrRegisterDllNotification".as_ptr());
     let mut cookie: Ptr = std::ptr::null_mut();
     let ok = !reg.is_null() && {
