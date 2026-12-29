@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Hook helper for the recomps: a small mod Fateloom can add to your mods folder, so that code mods hooking the same place in the
+  game all get their turn. Code and hooks shows what each mod does at a shared place and lets you choose who goes first when two
+  replace the same thing. `fateloom-cli hooks` does the same from a terminal.
+
 ## 0.1.0 (unreleased)
 
 First release as its own project (it started inside ObeliskChamber's repo as `tools/modmerge`).

@@ -41,6 +41,14 @@ The format:
 - Without `hooks.txt` Fateloom falls back to the comments in your `.sites` file (the text after `#` on a site's line, or the
   comment lines just above it), and without those it says the mod does not describe the hook.
 
+## Sharing a place with other mods' hooks
+
+- Return 0 from a midhook or entry hook whenever your mod changes nothing for this call. Returning nonzero ends the call for every
+  hook after yours.
+- To add to a game function, hook its entry, run the original with `call_guest` and return 1, rather than writing the whole
+  function again. Then other mods' hooks there still run, inside yours.
+- Players can add Fateloom's hook helper, which orders the hooks at a shared place by what they answer.
+
 ## `mod.ini`: `merge_tables = off`
 
 A DLL's table edits are normally put into the merged mod, and the game then skips running them. Add this line to your

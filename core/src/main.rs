@@ -419,6 +419,71 @@ fn code_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL>]`
+fn hooks_cmd(args: &[String]) -> ExitCode {
+    use fateloom::hookmod::{before_it, choose, find, install, read_first, read_seen, remove, shipped, Does};
+    let mods = Path::new(&args[0]);
+    let done = match args.get(1).map(String::as_str) {
+        None => Ok(()),
+        Some("--add") if args.len() == 2 => shipped().and_then(|d| install(mods, &d)).map(|d| println!("added {}", d.display())),
+        Some("--remove") if args.len() == 2 => {
+            return match remove(mods) {
+                Ok(d) => {
+                    println!("removed {}", d.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Some("--first") if args.len() == 3 => (|| {
+            let dir = find(mods).ok_or("the hook helper is not in this mods folder (add it with --add)")?;
+            let (at, who) = args[2].split_once('=').ok_or("--first takes <kind>|<address>=<mod>/<DLL>")?;
+            let seen = read_seen(&dir);
+            let p = seen.iter().find(|p| format!("{}|0x{:x}", p.kind, p.addr) == at.to_ascii_lowercase()).ok_or("no such shared place (run without --first for the list)")?;
+            if !p.who.iter().any(|(w, d)| w == who && *d == Does::TakesOver) {
+                return Err(format!("{who} replaces nothing there"));
+            }
+            choose(&dir, p, who)
+        })(),
+        _ => {
+            eprintln!("usage: fateloom-cli hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL>]");
+            return ExitCode::from(2);
+        }
+    };
+    if let Err(e) = done {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    for m in before_it(mods) {
+        println!("note: {m} loads before the hook helper, which can't reach it: rename it so it sorts after \"{}\"", fateloom::hookmod::FOLDER);
+    }
+    let Some(dir) = find(mods) else {
+        println!("The hook helper is not in this mods folder (add it with --add).");
+        return ExitCode::SUCCESS;
+    };
+    let (seen, first) = (read_seen(&dir), read_first(&dir));
+    println!("places two or more mods hooked while the game ran: {}", seen.len());
+    for p in &seen {
+        println!("  {}|0x{:x}", p.kind, p.addr);
+        for (w, d) in &p.who {
+            let chosen = first.get(&(p.kind.clone(), p.addr)) == Some(w);
+            println!("    {w}: {}{}", match d {
+                Does::Wraps => "adds to what the game does",
+                Does::Watches => "lets the game carry on",
+                Does::TakesOver => "replaces what the game does",
+                Does::Inline => "always runs",
+            }, if chosen { " (your choice to go first)" } else { "" });
+        }
+        if p.needs_choice() {
+            println!("    only the first that replaces it gets its way: choose with --first");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 /// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...`
 fn merge_folder_cmd(args: &[String]) -> ExitCode {
     use fateloom::folder::{merge_folder, Dump, Outcome};
@@ -585,6 +650,8 @@ fn help_and_wait() -> ExitCode {
     println!();
     println!("  fateloom-cli code <mods folder>");
     println!("      what every code mod hooks or patches, and where mods clash");
+    println!("  fateloom-cli hooks <mods folder> --add");
+    println!("      adds the hook helper, so code mods that hook the same place all get their turn (recomps only)");
     println!("  fateloom-cli merge-folder <game romfs folder> <mods folder> --dry-run");
     println!("      which data tables two or more mods change, and how they would merge");
     println!("  fateloom-cli merge-folder <game romfs folder> <mods folder>");
@@ -629,7 +696,7 @@ fn main() -> ExitCode {
         // an emulator's own list of switched-off mods, read for the mods folder the command works on
         let mods = match args.first().map(String::as_str) {
             Some("merge-folder" | "refresh") => args.get(2),
-            Some("code") => args.get(1),
+            Some("code" | "hooks") => args.get(1),
             _ => None,
         };
         match mods {
@@ -652,9 +719,10 @@ fn main() -> ExitCode {
         Some("refresh") if args.len() >= 3 => refresh_cmd(&args[1..]),
         Some("merge-folder") if args.len() >= 3 => merge_folder_cmd(&args[1..]),
         Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
+        Some("hooks") if args.len() >= 2 => hooks_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: fateloom-cli info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | sheets <table.bin> | merge <dump.bin> <out.bin> <mod.bin>... [--pick <sheet>|<row>|<column>=<mod.bin>]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
+            eprintln!("usage: fateloom-cli info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | sheets <table.bin> | merge <dump.bin> <out.bin> <mod.bin>... [--pick <sheet>|<row>|<column>=<mod.bin>]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
             ExitCode::from(2)
         }
     }

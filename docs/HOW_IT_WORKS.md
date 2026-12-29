@@ -89,6 +89,37 @@ The list beside the exe is the one the game was built with: the port's sites, th
 a build ID in its heading comment, else its folder's name; a list for another version gives no sites. A build ID may be
 given as its start (16 or more hex digits).
 
+## Hook helper
+
+`hooks/` builds `fateloom_hooks.dll`, a code mod that Fateloom puts into `00-Fateloom hooks/exefs/` (`core/src/hookmod.rs`). It
+changes no file of another mod and needs nothing from the recomp.
+
+The clash it solves: entry hooks and midhooks at one address run in the order they were registered, and the first that returns
+nonzero ("handled") ends the chain (ObeliskChamber, fefw-recomp and EmblemWeave `runtime/src/core/hooks.cpp`,
+`runtime/include/nxrt/hooks.h`). Mods register in folder name order (`runtime/src/services/mods_dll.cpp` load_dll_mods, start_all).
+Inline hooks all run, so they need nothing.
+
+How it gets between (`hooks/src/win.rs`): its folder sorts first, so its `nxmod_early` runs before the next mod loads. It registers
+with `LdrRegisterDllNotification`; in each DLL loaded after it that exports `nxmod_init`, it points that export and `nxmod_early`
+at stubs of its own, in memory. When the runtime calls them it swaps the four hook functions in the mod's own `NxModApi` table and
+calls the real function. Every hook is still registered with the runtime one to one, during its own mod's start, so ids,
+`hook_remove` and the runtime's clean-up of a mod that declines work as before.
+
+The order (`hooks/src/chain.rs`), from what each hook is seen to answer:
+
+| Goes | What it was seen to do | Why there |
+|---|---|---|
+| First | Handled the call after running the game's function itself (`call_guest` came back through this place) | Everything else runs once, inside it |
+| Next | Always let the game carry on, or not called yet | Loses nothing by going before a replacement |
+| Last | Handled the call without the place being reached again | It hides only another one like it; there the player's choice goes first, then the load order |
+
+Until something is seen, the order is the runtime's own. `hooks_seen.tsv` keeps what was learned for the next start;
+`hooks_first.tsv` holds the player's choices. A midhook that runs the rest of the function itself counts as replacing: the
+lifter gives the site's own function no callout, so the place is not reached again (`recomp/nxrecomp/program.py` lift_function).
+
+Not covered: code patches, native Linux code mods (`.so`), and mods that load before the helper (reported).
+`hooks/tests/runtime.rs` runs the built DLL between a made-up runtime and made-up mods; CI runs it on Windows.
+
 ## The merged mod
 
 `00-Merged` (or `zz-Merged`) holds only the merged files plus:

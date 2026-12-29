@@ -235,6 +235,9 @@ pub fn norm_build(text: &str) -> Option<String> {
 /// starting with -, _ or . are off; up to four levels down (title ID folders). Sorted by name ignoring case.
 pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
     fn walk(d: &Path, name: &str, depth: u32, out: &mut Vec<(String, PathBuf)>) {
+        if crate::hookmod::is_ours(d) {
+            return; // Fateloom's own hook helper is no mod of the player's
+        }
         if depth > 0 && ["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| d.join(k).is_dir()) {
             out.push((name.to_string(), d.to_path_buf()));
             return;

@@ -1,0 +1,16 @@
+[package]
+name = "fateloom-hooks"
+description = "The code mod Fateloom adds to a mods folder: it lets several mods hook the same place in the game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "fateloom_hooks"
+crate-type = ["cdylib", "rlib"]
+
+# a made-up code mod for tests/runtime.rs
+[[example]]
+name = "made_up_mod"
+crate-type = ["cdylib"]

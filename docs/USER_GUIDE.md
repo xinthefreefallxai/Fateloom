@@ -33,6 +33,26 @@ What merges and what doesn't:
 After you add, remove or switch mods, open Fateloom and weave again. The Overview says when the merged mod is out of date.
 A future ObeliskChamber version will also check at every start and leave out a merged mod that no longer fits.
 
+## Code mods that hook the same place (recomps)
+
+Code mods (DLLs) attach themselves to places in the game. When two attach to the same place, the game goes through them by folder
+name and stops at the first that handles it. The mods after it do nothing there, and nothing tells you.
+
+The **hook helper** sorts this out:
+
+1. On **Code and hooks**, press **Add the hook helper**. It adds a mod folder, `00-Fateloom hooks`, to your mods. You don't need
+   to run Set up again, and your other mods are not changed.
+2. Play as usual. The first time a shared place is reached the helper sees what each mod does there. From then on it lets the mods that add something
+   or only watch go first, and the one that replaces what the game does last, so every mod gets its turn. It remembers this for the next start.
+3. Press **Read mods** to see the shared places. When two mods replace the same thing, only one can have its way: pick who goes
+   first there. Your pick counts from the next start of the game.
+
+Good to know:
+- The helper only sees mods that load after it. Fateloom names those it can't reach; rename them so they sort after it.
+- It can't make two mods agree when both replace the same thing, and it doesn't touch code patches (`.pchtxt`, `.ips`).
+- It works with Windows code mods (`.dll`), not with Linux ones (`.so`).
+- If a game problem starts after you add it, press **Remove it** and try again without it.
+
 ## Command line
 
 `fateloom-cli` does the same from a terminal. Add `--plays-on yuzu` (Eden family), `--plays-on fefw-recomp` or
@@ -42,6 +62,7 @@ mods is read too.
 ```
 fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
 fateloom-cli code <mods folder> [--game <game folder>]              code patches and hooks, and where they clash
+fateloom-cli hooks <mods folder> [--add | --remove]                 the hook helper: add or remove it, and what it saw
 fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
 ```
 
