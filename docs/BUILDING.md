@@ -27,6 +27,10 @@ sudo apt install gcc-mingw-w64-x86-64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
+Keep `fateloom_hooks.dll` beside the programs: Fateloom copies it into the mods folder when the player adds the hook helper.
+Its Windows test needs the Windows target: `cargo test -p fateloom-hooks` on Windows, or under Wine from Linux with
+`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine64 cargo test -p fateloom-hooks --target x86_64-pc-windows-gnu`.
+
 ## Linux
 
 The window app needs the X11/Wayland and OpenGL libraries most desktops have. On a bare system: `libxkbcommon-x11-0`,

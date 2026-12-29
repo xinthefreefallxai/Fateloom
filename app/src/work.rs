@@ -2,6 +2,7 @@
 //! merged mod. Runs on a worker thread; the window shows the results.
 
 use fateloom::code::{self, build_of_mods, find_game_sites, read_game_sites};
+use fateloom::hookmod;
 use fateloom::folder::{self, Dump, FolderReport, SavedPick, MARKER};
 use fateloom::host::{self, Host, Kind};
 use std::collections::HashMap;
@@ -342,8 +343,28 @@ pub struct ScanResult {
     pub code_wants_tables: bool,
     /// What was read of the emulator's own mod switches.
     pub host_note: String,
+    /// Fateloom's hook helper in the mods folder.
+    pub helper: Option<Helper>,
+    /// Code mods that load before the hook helper, or would: it can't help those.
+    pub before_helper: Vec<String>,
     /// Mods whose names sort ahead of the merged mod: their copies of a merged file would beat it.
     pub ahead: Vec<String>,
+}
+
+pub struct Helper {
+    pub dir: PathBuf,
+    /// Places two or more mods hooked while the game ran.
+    pub seen: Vec<hookmod::Place>,
+    pub first: hookmod::First,
+    /// This Fateloom comes with another version of it.
+    pub outdated: bool,
+}
+
+/// The hook helper as it is in the mods folder now.
+pub fn helper(root: &Path) -> Option<Helper> {
+    let dir = hookmod::find(root)?;
+    let outdated = hookmod::shipped().is_ok_and(|p| fs::read(p).ok() != fs::read(dir.join("exefs").join(hookmod::DLL)).ok());
+    Some(Helper { seen: hookmod::read_seen(&dir), first: hookmod::read_first(&dir), outdated, dir })
 }
 
 fn pick_fn<'a>(picks: &'a Picks, saved: &'a [SavedPick]) -> impl Fn(&str, &str, &str, &str) -> Option<String> + 'a {
@@ -390,7 +411,7 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
     let beats = if s.last_wins() { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
     let ahead: Vec<String> = mods.iter().filter(|m| !m.merged_mod && m.romfs_on && m.has_romfs && host::order_by(!s.last_wins(), if host::fefw_family() { &m.name } else { m.name.rsplit('/').next().unwrap_or(&m.name) }, out) == beats).map(|m| m.name.clone()).collect();
     let merged = root.join(out).join(MARKER).is_file().then(|| folder::changed_since_merge(&s.dump(), &root, out, !s.last_wins()));
-    Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), sites_note, merged, saved_picks: saved, capture_used: cap.is_some(), code_wants_tables: s.kind() == Kind::ObeliskChamber && s.obelisk_exe() && code_wants_tables(&root, out) && folder::exe_can_capture(Path::new(clean(&s.exe))), host_note, ahead })
+    Ok(ScanResult { mods, tables, code_scan, code, built_in_checked: !ours.is_empty(), sites_note, merged, saved_picks: saved, capture_used: cap.is_some(), code_wants_tables: s.kind() == Kind::ObeliskChamber && s.obelisk_exe() && code_wants_tables(&root, out) && folder::exe_can_capture(Path::new(clean(&s.exe))), host_note, helper: helper(&root), before_helper: hookmod::before_it(&root), ahead })
 }
 
 pub struct MergeResult {

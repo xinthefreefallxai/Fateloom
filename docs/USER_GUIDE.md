@@ -33,6 +33,37 @@ What merges and what doesn't:
 After you add, remove or switch mods, open Fateloom and weave again. The Overview says when the merged mod is out of date.
 A future ObeliskChamber version will also check at every start and leave out a merged mod that no longer fits.
 
+## Code mods that hook the same place (recomps)
+
+Code mods (DLLs) attach themselves to places in the game. When two attach to the same place, the game goes through them by folder
+name and stops at the first that handles it. The mods after it do nothing there, and nothing tells you.
+
+The **hook helper** sorts this out:
+
+1. On **Code and hooks**, press **Add the hook helper**. It adds a mod folder, `00-Fateloom hooks`, to your mods. You don't need
+   to run Set up again, and your other mods are not changed.
+2. Play as usual. The first time a shared place is reached the helper sees what each mod does there. From then on it lets the mods that add something
+   or only watch go first, and the one that replaces what the game does last, so every mod gets its turn. It remembers this for the next start.
+3. Press **Read mods** to see the shared places. When two mods replace the same thing, Fateloom says how they get on:
+   - **They work together:** the game only looks something up there, so the helper asks both mods and uses the result that
+     differs from the game's own. Nothing to do.
+   - **They want different results from the same call:** pick whose counts then.
+   - **Only the first runs:** the game may also change something there (give an item, for example), and two mods doing it could do
+     it twice. Pick who goes first, or tick **Let all of them run** if you know that is fine. Try that on a copy of your save.
+     It also counts for mods you add later that replace the same thing.
+
+   Your choices count from the next start of the game.
+
+Good to know:
+- The helper only sees mods that load after it. Fateloom names those it can't reach; rename them so they sort after it.
+- It can't tell which of two mods changed a decimal number, so there you pick, even if only one of them did.
+- It can't make two mods agree when both change the same result to something different, and it doesn't touch code patches
+  (`.pchtxt`, `.ips`).
+- Some code mods don't hook: they swap one of the game's own function pointers for theirs. The helper doesn't see those.
+- While it learns, the first call at a place can still go to the wrong mod.
+- It works with Windows code mods (`.dll`), not with Linux ones (`.so`).
+- If a game problem starts after you add it, press **Remove it** and try again without it.
+
 ## Command line
 
 `fateloom-cli` does the same from a terminal. Add `--plays-on yuzu` (Eden family), `--plays-on fefw-recomp` or
@@ -42,6 +73,7 @@ mods is read too.
 ```
 fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
 fateloom-cli code <mods folder> [--game <game folder>]              code patches and hooks, and where they clash
+fateloom-cli hooks <mods folder> [--add | --remove]                 the hook helper: add or remove it, and what it saw
 fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
 ```
 

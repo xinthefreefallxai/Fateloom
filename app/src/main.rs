@@ -10,6 +10,7 @@ mod work;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
 use fateloom::code::kind_words;
 use fateloom::folder::Outcome;
+use fateloom::hookmod::{Does, Together};
 use fateloom::host::Kind;
 use std::sync::mpsc::{channel, Receiver};
 use theme::*;
@@ -31,6 +32,13 @@ enum Page {
     Mods,
     Tables,
     Code,
+}
+
+enum HelperAct {
+    Install,
+    Remove,
+    Choose(fateloom::hookmod::Place, String),
+    Both(fateloom::hookmod::Place, bool),
 }
 
 enum Done {
@@ -607,7 +615,7 @@ impl App {
         card(ui, |ui| {
             subheading(ui, if clashes == 0 { "No code clashes" } else { "Clashes" });
             if clashes == 0 {
-                ui.label(RichText::new("No two mods hook the same place or patch the same bytes.").color(SAGE));
+                ui.label(RichText::new("Going by their files, no two mods hook the same place or patch the same bytes.").color(SAGE));
             }
             for x in &s.code.shared_sites {
                 ui.horizontal_wrapped(|ui| {
@@ -617,7 +625,7 @@ impl App {
                     }
                 });
                 let all_inline = x.by.iter().all(|(_, k, _)| k == "inline");
-                ui.label(RichText::new(if all_inline { "Every mod's hook runs, in load order." } else { "The hooks run in load order; the first that says it handled the call stops the ones after it." }).color(MUTED).small());
+                ui.label(RichText::new(if all_inline { "Every mod's hook runs, in load order." } else { "The hooks run in load order, and the first that handles the call stops the ones after it, unless the hook helper below orders them." }).color(MUTED).small());
             }
             for c in &s.code.byte_clashes {
                 ui.label(RichText::new(format!("{} and {} patch the same {} byte(s) from 0x{:x}: {} wins.", c.first.0, c.later.0, c.bytes, c.at, c.later.0)).color(CRIMSON));
@@ -626,6 +634,10 @@ impl App {
                 ui.label(RichText::new(format!("{} patches over {}'s hook at 0x{:x}.", x.patch.0, x.site.0, x.addr)).color(CRIMSON));
             }
         });
+        let mut act = None;
+        if obelisk {
+            card(ui, |ui| act = self.helper_card(ui, s));
+        }
         for m in &s.code.code_mods {
             // an emulator loads only patch files; DLL code mods are ObeliskChamber's
             if !obelisk && m.patch_files == 0 {
@@ -678,6 +690,113 @@ impl App {
                     });
                 }
             });
+        }
+        if let Some(act) = act {
+            self.helper_act(act);
+        }
+    }
+
+    /// The hook helper: whether it is in the mods folder, what it saw, and who goes first where two mods replace the same thing.
+    fn helper_card(&self, ui: &mut egui::Ui, s: &ScanResult) -> Option<HelperAct> {
+        let mut act = None;
+        subheading(ui, "Hook helper");
+        ui.label(RichText::new("When code mods hook the same place, the game stops at the first one that handles it and the others never run. The helper is a small mod Fateloom adds to your mods folder: while you play, it puts the hooks at each shared place in an order where every mod gets its turn.").color(MUTED));
+        if !s.before_helper.is_empty() {
+            ui.label(RichText::new(format!("The helper can't reach {}: it only sees mods that load after it. Rename them so they sort after \"{}\".", s.before_helper.join(", "), s.helper.as_ref().and_then(|h| Some(h.dir.file_name()?.to_string_lossy().into_owned())).unwrap_or_else(|| fateloom::hookmod::FOLDER.into()))).color(GOLD));
+        }
+        let Some(h) = &s.helper else {
+            if ui.add(egui::Button::new(RichText::new("Add the hook helper").color(DEEP)).fill(GOLD)).clicked() {
+                act = Some(HelperAct::Install);
+            }
+            return act;
+        };
+        ui.horizontal(|ui| {
+            if fateloom::hookmod::is_off(&h.dir) {
+                ui.label(RichText::new("The hook helper is in your mods folder, but switched off: it does nothing until you switch it on like any mod.").color(GOLD));
+            } else {
+                ui.label(RichText::new("The hook helper is in your mods folder.").color(SAGE));
+            }
+            if h.outdated && ui.add(egui::Button::new(RichText::new("Update it").color(DEEP)).fill(GOLD)).clicked() {
+                act = Some(HelperAct::Install);
+            }
+            if ui.button("Remove it").clicked() {
+                act = Some(HelperAct::Remove);
+            }
+        });
+        let shared: Vec<_> = h.seen.iter().filter(|p| p.kind != "inline").collect();
+        if shared.is_empty() {
+            ui.label(RichText::new("No shared place seen yet. Play for a while with your mods on, then press Read mods.").color(MUTED));
+        }
+        for p in shared {
+            Frame::new().fill(DEEP).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(format!("0x{:x}", p.addr)).monospace().color(GOLD));
+                for (who, does) in &p.who {
+                    ui.horizontal_wrapped(|ui| {
+                        let folder = who.split('/').next().unwrap_or(who);
+                        thread_chip(ui, self.mod_color(folder), who);
+                        ui.label(RichText::new(match does {
+                            Does::Wraps => "adds to what the game does here",
+                            Does::Watches => "lets the game carry on",
+                            Does::NotReached => "not called yet",
+                            Does::TakesOver => "replaces what the game does here",
+                            Does::Inline => "always runs",
+                        }).color(MUTED).small());
+                    });
+                }
+                let choice = h.first.get(&(p.kind.clone(), p.addr)).cloned().unwrap_or_default();
+                if p.two_replace() && !p.needs_choice() {
+                    ui.label(RichText::new(if p.together == Some(Together::All) { "These replace the same thing, and all of them run, as you chose." } else { "These replace the same thing and work together: no two of them have changed the same result so far." }).color(SAGE));
+                }
+                if p.needs_choice() {
+                    ui.label(RichText::new(match p.together {
+                        Some(Together::Differ) => "These replace the same thing. They work together except where they want different results from the same call. Whose counts then?",
+                        Some(Together::One) => "These replace something that may change your game (give an item, for example), so only the first of them runs. Who goes first?",
+                        _ => "These replace the same thing. Play a little more to see whether they work together. Who goes first if they don't?",
+                    }).color(GOLD));
+                    let takers: Vec<&String> = p.who.iter().filter(|(_, d)| *d == Does::TakesOver).map(|(w, _)| w).collect();
+                    let cur = choice.first.as_deref().and_then(|f| takers.iter().copied().find(|w| fateloom::hookmod::stable(w) == f)).unwrap_or(takers[0]);
+                    ui.horizontal_wrapped(|ui| {
+                        for w in &takers {
+                            let on = *w == cur;
+                            if ui.add(egui::Button::new(RichText::new(w.as_str()).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI })).clicked() && !on {
+                                act = Some(HelperAct::Choose(p.clone(), w.to_string()));
+                            }
+                        }
+                    });
+                }
+                if p.two_replace() && (choice.both || p.together == Some(Together::One)) {
+                    let mut both = choice.both;
+                    if ui.checkbox(&mut both, "Let all of them run").on_hover_text("Each does its own work, so something the game does once may happen twice. This also counts for mods you add later that replace the same thing. Try it on a copy of your save first.").changed() {
+                        act = Some(HelperAct::Both(p.clone(), both));
+                    }
+                }
+            });
+        }
+        act
+    }
+
+    fn helper_act(&mut self, act: HelperAct) {
+        let root = self.settings.mods_root();
+        let done = match &act {
+            HelperAct::Install => fateloom::hookmod::shipped().and_then(|dll| fateloom::hookmod::install(&root, &dll)).map(|d| format!("Added {}. It works from the next start of the game.", d.display())),
+            HelperAct::Remove => fateloom::hookmod::remove(&root).map(|d| format!("Removed {}", d.display())),
+            HelperAct::Choose(p, who) => match self.scan.as_ref().and_then(|s| s.helper.as_ref()) {
+                Some(h) => fateloom::hookmod::choose(&h.dir, p, who).map(|_| format!("{who} goes first there from the next start of the game.")),
+                None => return,
+            },
+            HelperAct::Both(p, both) => match self.scan.as_ref().and_then(|s| s.helper.as_ref()) {
+                Some(h) => fateloom::hookmod::run_both(&h.dir, p, *both).map(|_| format!("From the next start of the game, {} there.", if *both { "all of them run" } else { "only the first of them runs" })),
+                None => return,
+            },
+        };
+        self.status = Some(match done {
+            Ok(t) => (true, t),
+            Err(e) => (false, e),
+        });
+        if let Some(s) = &mut self.scan {
+            s.helper = work::helper(&root);
+            s.before_helper = fateloom::hookmod::before_it(&root);
         }
     }
 }
