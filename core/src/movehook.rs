@@ -246,7 +246,7 @@ fn whole_main<'a>(s: &'a Scan, game: &Code, used: bool, notes: &mut Vec<String>)
 }
 
 /// Whether one of a patch's (offset, length) records writes into the instruction at file offset `o`.
-fn covers(ranges: &[(u64, u64)], o: u64) -> bool {
+pub(crate) fn covers(ranges: &[(u64, u64)], o: u64) -> bool {
     ranges.iter().any(|(at, n)| *at < o + 4 && at.saturating_add(*n) > o)
 }
 
@@ -284,7 +284,7 @@ pub fn check(s: &Scan, game: &Code, others: &[Code], whole: bool) -> (Vec<Checke
                     by.push(p.mod_name.clone());
                 }
             }
-            match (by.is_empty(), here) {
+            match (by.is_empty() || s.no_hooks.contains(&st.mod_name), here) {
                 (false, _) => Verdict::Changed(by),
                 (true, true) => Verdict::Fine,
                 (true, false) => Verdict::Moved(a),
@@ -427,7 +427,7 @@ mod tests {
             site("older", &b, addr(1008)), site("older", &b, addr(2008)), site("older", &b, addr(54)),
             site("oldest", &c, addr(1000)),
         ];
-        let patch = |m: &str, i: u64| PatchFile { mod_name: m.into(), file: String::new(), build: a.clone(), ranges: vec![(0x100 + 4 * i + 2, 1)] };
+        let patch = |m: &str, i: u64| PatchFile { mod_name: m.into(), file: String::new(), path: PathBuf::new(), build: a.clone(), ranges: vec![(0x100 + 4 * i + 2, 1)] };
         s.patches = vec![patch("patcher", 2000), patch("one", 1000)];
         let (r, notes) = check(&s, &game, &[old], true);
         assert!(notes.is_empty());

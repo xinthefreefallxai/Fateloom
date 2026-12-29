@@ -269,8 +269,32 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
     }
 }
 
+/// The mods whose patches sit on another mod's hook, and Fateloom's fixed copies of them; `write`: make them now.
+fn print_fixes(s: &fateloom::code::Scan, root: &Path, fixes: &[fateloom::codefix::Fix], write: bool) -> Result<fateloom::codefix::State, String> {
+    use fateloom::codefix::{self, State, FOLDER};
+    for f in fixes {
+        match &f.blocked {
+            Some(why) => println!("  {}: can't be fixed automatically: {why}", f.mod_name),
+            None => println!("  {}: can be fixed; at {} spot(s) the hook's version would count", f.mod_name, f.spots.len()),
+        }
+    }
+    let was = codefix::state(s, root, fixes)?;
+    if write && matches!(was, State::Needed | State::Outdated) {
+        let now = codefix::write(s, root, fixes)?;
+        println!("  {}", if now == State::Current { format!("wrote {FOLDER}; run Set up before you play") } else { format!("removed {FOLDER}: nothing needs it any more; run Set up before you play") });
+        return Ok(now);
+    }
+    match was {
+        State::None => {}
+        State::Current => println!("  {FOLDER} is up to date"),
+        State::Needed => println!("  pass --resolve to write the fixed copies"),
+        State::Outdated => println!("  {FOLDER} no longer fits your mods: pass --resolve to update it"),
+    }
+    Ok(was)
+}
+
 /// The hooks against the code the game will run.
-fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, dir: Option<&std::path::Path>, others: &[std::path::PathBuf]) -> Result<(), String> {
+fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, dir: Option<&std::path::Path>, others: &[std::path::PathBuf], fixed: &[fateloom::codefix::Fix]) -> Result<(), String> {
     use fateloom::movehook::{check, game_code, kept_versions, uses_whole_files, Code, Verdict};
     let found = match (main, dir) {
         (Some(m), _) => Some((m.to_path_buf(), Code::read(m)?)),
@@ -297,6 +321,9 @@ fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, di
     for c in &all {
         let what = match &c.verdict {
             Verdict::Fine => continue,
+            Verdict::Changed(by) if by.iter().all(|m| fixed.iter().any(|f| f.mod_name == *m && f.blocked.is_none() && f.spots.contains_key(&c.addr))) => {
+                format!("fixed: Fateloom's copy of {}'s patches leaves this instruction to the hook", by.join(" and "))
+            }
             Verdict::Changed(by) => format!("review: {0} changes the instruction it hooks; {1}", by.join(" and "), fateloom::host::on_patched_hook(&by.join(" and "))),
             Verdict::Moved(to) => format!("for another game version; the same place here is 0x{to:x}"),
             Verdict::Gone => "review: no place in this code is clearly the same".into(),
@@ -308,7 +335,7 @@ fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, di
 }
 
 /// `code <mods folder> [--main <build id>] [--functions <file>] [--game <folder>] [--our-sites <file>] [--game-code <main>]
-/// [--other-code <main of another version>]...`: code conflicts between
+/// [--other-code <main of another version>]... [--resolve]`: code conflicts between
 /// the installed mods. The game program's own hook places come from --our-sites, else from the install --game names.
 fn code_cmd(args: &[String]) -> ExitCode {
     use fateloom::code::{build_of_mods, find_game_sites, read_game_sites, kind_words, norm_build, read_function_starts, report, scan};
@@ -319,7 +346,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
     // a capture run's list (ObeliskChamber.exe --capture-edits): which DLL edits which table files
     let mut edits: Option<Vec<fateloom::folder::DllEdit>> = None;
     let mut funcs = std::collections::BTreeSet::new();
-    let (mut game_code, mut other_code) = (None::<std::path::PathBuf>, Vec::new());
+    let (mut game_code, mut other_code, mut resolve) = (None::<std::path::PathBuf>, Vec::new(), false);
     let mut i = 1;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
@@ -341,9 +368,14 @@ fn code_cmd(args: &[String]) -> ExitCode {
             },
             ("--game-code", Some(f)) => game_code = Some(std::path::PathBuf::from(f)),
             ("--other-code", Some(f)) => other_code.push(std::path::PathBuf::from(f)),
+            ("--resolve", _) => {
+                resolve = true;
+                i += 1;
+                continue;
+            }
             ("--our-sites", Some(f)) => our_file = Some(std::path::PathBuf::from(f)),
             _ => {
-                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--game <game folder>] [--our-sites <hook list>] [--dll-edits <capture folder>] [--game-code <main>] [--other-code <main of another game version>]...");
+                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--game <game folder>] [--our-sites <hook list>] [--dll-edits <capture folder>] [--game-code <main>] [--other-code <main of another game version>]... [--resolve]");
                 return ExitCode::from(2);
             }
         }
@@ -378,6 +410,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
     if file.is_some() && ours.is_empty() {
         println!("  note: the hook list has no sites for this game version");
     }
+    let fixes = fateloom::codefix::plan(&s, Path::new(&args[0]), &ours, main_build.as_deref());
     let r = report(&s, main_build.as_deref(), &funcs, &ours);
     println!("mods with code: {}", r.code_mods.len());
     for m in &r.code_mods {
@@ -449,8 +482,15 @@ fn code_cmd(args: &[String]) -> ExitCode {
     for x in &r.patches_over_sites {
         println!("  0x{:x}: {} ({}) patches {}'s site ({})", x.addr, x.patch.0, x.patch.1, x.site.0, x.site.1);
     }
+    let fixed = match print_fixes(&s, Path::new(&args[0]), &fixes, resolve) {
+        Ok(state) => state == fateloom::codefix::State::Current,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     if fateloom::host::loads_code_mods() && !s.sites.is_empty() {
-        if let Err(e) = print_hook_check(&s, game_code.as_deref(), game.as_deref(), &other_code) {
+        if let Err(e) = print_hook_check(&s, game_code.as_deref(), game.as_deref(), &other_code, if fixed { &fixes } else { &[] }) {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }

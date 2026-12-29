@@ -91,7 +91,8 @@ given as its start (16 or more hex digits).
 
 ### Hooks against the game's code
 
-`movehook.rs` compares each `.sites` hook with the code the game will run. It only reports; no mod is changed.
+`movehook.rs` compares each `.sites` hook with the code the game will run. It only reports; no mod is changed (for a patch on a
+hook, see the next section).
 
 - **The game's code** is the `main` the recomp runs: the one its settings file names (`[fs] main`, else `[fs] exefs`), else the one
   Set up unpacked, `exefs/main` in the folder of its exe (release package) or `game/dump/exefs/main` (source tree). Set up
@@ -101,7 +102,7 @@ given as its start (16 or more hex digits).
 - **Whole `main` files:** only ObeliskChamber uses them (`layered_picks`, `collect_layered`): the first by name, left out when it is
   for another build or shorter, else its changed bytes count as patches, so it never moves code. Off with
   `[mods] layered_exefs = off` or the recomp patch rules. `exefs = off` in a mod's `mod.ini` leaves out its patches and whole
-  files, not its hooks.
+  files, not its hooks. Such hooks give way when another mod's patch is on them (`sites_for_patches`).
 - **Moved:** the hook is for another game version, and that version's `main` is at hand: the player gave it, or ObeliskChamber kept
   it after a version switch (`build/versions/<build ID>/exefs/main`, `build_paths`). A mod with hooks for the game's own version
   is checked by those alone.
@@ -109,6 +110,29 @@ given as its start (16 or more hex digits).
   new build changes them. The place is where the most instructions in a row are the same (up to 64 each way, at least 12), and
   must be the only such place in both versions. With equal places on either side, how far the code around the hook moved
   decides. Anything else is "no place is clearly the same".
+
+### A patch on another mod's hook
+
+`codefix.rs`, ObeliskChamber only. Set up leaves out every patch of a mod that writes a hooked instruction
+(`apply_exefs_patches`). `codefix.rs` writes a copy of that mod's code patches and whole code files to
+`00-Fateloom code/<mod>/exefs`, without the bytes it writes to the hooked instructions. Set up still leaves the original out and
+applies the copy, so everything else both mods do is in, and at that instruction the hook runs over the game's own code.
+
+- **Why the hook's version:** running the hook and then the patched instruction does both changes at once, which neither mod
+  expects. The patch is the one that can be left out without touching the hook mod's DLL.
+- **Load order:** of whole code files the first mod by name counts (`layered_picks`), so the copy sorts first. Of patches on the
+  same bytes the last mod counts, so a mod that overlaps a third mod's patches is not fixed: the order would change.
+- **Not fixed either:** a change of several instructions in a row around the hook, a whole `main`, a code file another mod replaces
+  too, whole code files in a folder that sorts before the copies, a `.pchtxt` line that writes more than the hooked instruction, a
+  mod with a file Fateloom can't read, a mod that changes nothing else, and a patch on one of the port's own hook places (Set up
+  refuses the copy too; only known when the port's hook list is found).
+- **Not seen:** related changes a few instructions away from the hook. The copy keeps those, so the pair still needs a try in the
+  game.
+- **Stale copies:** if the hook mod goes away and Set up runs before Fateloom does, the copy is applied before the original. The
+  original's change at the hook can then stay out, because both want the same free space for added code.
+- **The folder** carries `fateloom_code.txt`. Only a folder with it is replaced or removed, and Fateloom doesn't read it as a mod.
+  Fateloom compares it with the mods on every read, and Weave refreshes it.
+- **fefw-recomp and EmblemWeave:** their Set up stops as long as the original mod is in the folder, so a copy doesn't help.
 
 Not covered: patches removed since the last Set up (they are still in the game's `main`), hooks a DLL makes on its own, code outside `main`, and a function whose meaning changed around an unchanged hook.
 

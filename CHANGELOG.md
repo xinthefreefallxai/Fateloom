@@ -14,5 +14,7 @@ First release as its own project (it started inside ObeliskChamber's repo as `to
   from your install or a file you point to: ObeliskChamber, fefw-recomp, EmblemWeave); optional `hooks.txt` descriptions.
 - Hooks are checked against the game's code (PC ports): each one is fine, changed by another mod, or moved, with the new
   address suggested, also for a hook made for another game version.
+- ObeliskChamber: when one mod's patch sits on another mod's hook, Fateloom makes a copy of the patches without that one change,
+  so both mods run (the hook decides at that spot).
 - ObeliskChamber: DLL mods' table edits captured and merged, once ObeliskChamber can record them (an older ObeliskChamber.exe
   is never started for it); the start-up check of the merged mod comes with that ObeliskChamber version.

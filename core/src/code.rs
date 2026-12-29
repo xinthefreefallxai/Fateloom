@@ -22,6 +22,7 @@ const NSO_HEADER: u64 = 0x100;
 pub struct PatchFile {
     pub mod_name: String,
     pub file: String,
+    pub path: PathBuf,
     /// Build ID it is for, lower-case hex padded with zeros to 64 digits.
     pub build: String,
     pub ranges: Vec<(u64, u64)>,
@@ -46,6 +47,16 @@ pub fn kind_words(kind: &str) -> &'static str {
         "entryhook" => "runs when the game's function starts and may replace the whole function",
         _ => "unknown kind",
     }
+}
+
+/// A line that names a hook but gives no usable address (`one_mods_sites`): (line number, line).
+fn bad_site_line(text: &str) -> Option<(usize, &str)> {
+    text.trim_start_matches('\u{feff}').lines().enumerate().find(|(_, l)| {
+        let w: Vec<&str> = l.split('#').next().unwrap_or("").split_whitespace().collect();
+        let Some(("inline" | "midhook" | "entryhook", rest)) = w.split_first().map(|(k, r)| (*k, r)) else { return false };
+        let addr = |a: &str| u64::from_str_radix(a.strip_prefix("0x").or(a.strip_prefix("0X")).unwrap_or(a), 16).ok();
+        !matches!(rest, [a] if addr(a).is_some_and(|a| a % 4 == 0 && a >= MAIN_BASE))
+    }).map(|(i, l)| (i + 1, l.trim()))
 }
 
 /// The lines of a `.sites` file: (build ID, [(line number, kind, address, note)]). A note is the comment on the line, else the
@@ -219,6 +230,10 @@ pub struct Scan {
     pub tables_live: Vec<String>,
     pub patches: Vec<PatchFile>,
     pub sites: Vec<Site>,
+    /// Mods whose hooks give way to another mod's patch at Set up instead of blocking it: switched off (`exefs = off`), or with a
+    /// line in a .sites file that is no hook, for which Set up drops all the mod's hooks (fefw_build.py `sites_for_patches`,
+    /// `collect_mod_sites`).
+    pub no_hooks: std::collections::BTreeSet<String>,
     /// (mod, path) for every whole code file (`main`, `sdk`, `subsdk0`, `rtld`) directly in an exefs/.
     pub whole: Vec<(String, PathBuf)>,
     /// Files that could not be read, with why.
@@ -237,6 +252,10 @@ pub fn norm_build(text: &str) -> Option<String> {
 /// starting with -, _ or . are off; up to four levels down (title ID folders). Sorted by name ignoring case.
 pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
     fn walk(d: &Path, name: &str, depth: u32, out: &mut Vec<(String, PathBuf)>) {
+        // the copies Fateloom made (codefix.rs) are not the player's mods
+        if depth == 1 && d.join(crate::codefix::MARKER).is_file() {
+            return;
+        }
         if depth > 0 && ["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| d.join(k).is_dir()) {
             out.push((name.to_string(), d.to_path_buf()));
             return;
@@ -262,20 +281,28 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-fn mod_rules_recomp(d: &Path) -> bool {
-    if crate::host::recomp_patch_rules() {
-        return true;
+pub(crate) fn mod_rules_recomp(d: &Path) -> bool {
+    crate::host::recomp_patch_rules() || (crate::host::reads_mod_ini() && mod_ini_rules(d) == Some(true))
+}
+
+/// `patch_rules = emulator | recomp` in a mod's mod.ini (Some(true): recomp), as Set up reads it: the last one counts, quotes are
+/// fine (fefw_build.py `read_mod_ini`).
+pub(crate) fn mod_ini_rules(d: &Path) -> Option<bool> {
+    let t = fs::read(d.join("mod.ini")).ok()?;
+    let t = String::from_utf8_lossy(&t).to_lowercase();
+    let mut v = None;
+    for l in t.trim_start_matches('\u{feff}').lines() {
+        if let Some((k, x)) = l.split(['#', ';']).next().unwrap_or("").split_once('=') {
+            if k.split_whitespace().collect::<String>() == "patch_rules" {
+                v = Some(x.trim().trim_matches(['"', '\'']).trim().to_string());
+            }
+        }
     }
-    if !crate::host::reads_mod_ini() {
-        return false;
+    match v?.as_str() {
+        "recomp" => Some(true),
+        "emulator" => Some(false),
+        _ => None,
     }
-    let Ok(t) = fs::read_to_string(d.join("mod.ini")) else { return false };
-    t.lines().any(|l| {
-        let l = l.split(['#', ';']).next().unwrap_or("");
-        let mut kv = l.splitn(2, '=');
-        kv.next().map(|k| k.trim().eq_ignore_ascii_case("patch_rules")).unwrap_or(false)
-            && kv.next().map(|v| v.trim().eq_ignore_ascii_case("recomp")).unwrap_or(false)
-    })
 }
 
 /// A `.pchtxt` as fefw-recomp's Set up reads it (game-build/release/fefw_build.py `parse_pchtxt`): `//` comments, lines off
@@ -502,11 +529,17 @@ pub fn parse_pchtxt(text: &str, emulator: bool) -> (Option<String>, Vec<(u64, u6
     if !emulator && crate::host::fefw_patch_rules() {
         return parse_pchtxt_fefw(text);
     }
+    let (bid, out) = pchtxt_lines(text, emulator);
+    (bid, out.into_iter().map(|(_, a, n)| (a, n)).collect())
+}
+
+/// `parse_pchtxt` with the line each range is on, counted from 0. Not for fefw-recomp's rules.
+pub(crate) fn pchtxt_lines(text: &str, emulator: bool) -> (Option<String>, Vec<(usize, u64, u64)>) {
     let mut out = Vec::new();
     let mut shift: i64 = 0;
     let mut enabled = if emulator { None } else { Some(true) };
     let mut bid: Option<String> = None;
-    for raw in text.lines() {
+    for (at, raw) in text.lines().enumerate() {
         let line = strip_comment(raw, emulator);
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
@@ -559,12 +592,12 @@ pub fn parse_pchtxt(text: &str, emulator: bool) -> (Option<String>, Vec<(u64, u6
         }
         let Ok(a) = u64::from_str_radix(&body[..digits], 16) else { continue };
         let addr = if emulator { ((a.min(0xFFFF_FFFF) as i64).wrapping_add(shift) as u64) & 0xFFFF_FFFF } else { (a as i64 + shift) as u64 };
-        out.push((addr, len));
+        out.push((at, addr, len));
     }
     (bid, out)
 }
 
-fn files_below(d: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn files_below(d: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = fs::read_dir(d) else { return };
     let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
@@ -598,8 +631,12 @@ pub fn scan(mods_root: &Path) -> Scan {
             s.tables_live.push(name.clone());
         }
         let emulator = !mod_rules_recomp(&d);
-        // `exefs = off` in mod.ini: Set up leaves out the patches and whole files, not the hook sites (fefw_build.py ModInputs)
+        // `exefs = off` in mod.ini: Set up leaves out the patches and whole files, not the hook
+        // sites (fefw_build.py ModInputs), unless a patch of another mod is on one of them (`sites_for_patches`)
         let patches_on = crate::folder::part_on(&d, "exefs");
+        if !patches_on {
+            s.no_hooks.insert(name.clone());
+        }
         let mut files = Vec::new();
         files_below(&ex, &mut files);
         for f in files {
@@ -621,7 +658,7 @@ pub fn scan(mods_root: &Path) -> Scan {
                     continue;
                 };
                 match fs::read(&f).map_err(|e| e.to_string()).and_then(|b| parse_ips(&b)) {
-                    Ok(ranges) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, build, ranges }),
+                    Ok(ranges) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, path: f.clone(), build, ranges }),
                     Err(e) => s.problems.push(format!("{where_}: {e}")),
                 }
             } else if lower.ends_with(".pchtxt") {
@@ -629,9 +666,9 @@ pub fn scan(mods_root: &Path) -> Scan {
                     s.problems.push(format!("{where_}: cannot be read"));
                     continue;
                 };
-                let (bid, ranges) = parse_pchtxt(&String::from_utf8_lossy(&t), emulator);
+                let (bid, ranges) = parse_pchtxt(String::from_utf8_lossy(&t).trim_start_matches('\u{feff}'), emulator);
                 match bid.as_deref().and_then(norm_build) {
-                    Some(build) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, build, ranges }),
+                    Some(build) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, path: f.clone(), build, ranges }),
                     None => s.problems.push(format!("{where_}: no usable @nsobid- line")),
                 }
             } else if !crate::host::loads_code_mods() {
@@ -639,7 +676,12 @@ pub fn scan(mods_root: &Path) -> Scan {
                 continue;
             } else if lower.ends_with(".sites") && f.parent() == Some(ex.as_path()) {
                 let Ok(t) = fs::read(&f) else { continue };
-                let (build, recs) = parse_sites(&String::from_utf8_lossy(&t));
+                let t = String::from_utf8_lossy(&t);
+                let (build, recs) = parse_sites(&t);
+                if let Some((ln, line)) = bad_site_line(&t).filter(|_| build.is_some() && crate::host::kind() == crate::host::Kind::ObeliskChamber) {
+                    s.problems.push(format!("{where_}:{ln}: \"{line}\" is no hook, so Set up leaves out all hooks of {name}"));
+                    s.no_hooks.insert(name.clone());
+                }
                 match build {
                     Some(b) => s.sites.extend(recs.into_iter().map(|(ln, kind, addr, note)| Site { mod_name: name.clone(), at: format!("{where_}:{ln}"), kind, build: b.clone(), addr, note })),
                     None => s.problems.push(format!("{where_}: no @nsobid line")),
@@ -828,7 +870,7 @@ pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, our
             let (ga, ge) = (MAIN_BASE + o.max(NSO_HEADER) - NSO_HEADER, MAIN_BASE + o + l - NSO_HEADER);
             for (&addr, v) in sites_at.range(ga.saturating_sub(3)..ge) {
                 if addr + 4 > ga {
-                    for st in v.iter().filter(|st| st.mod_name != p.mod_name) {
+                    for st in v.iter().filter(|st| st.mod_name != p.mod_name && !s.no_hooks.contains(&st.mod_name)) {
                         r.patches_over_sites.push(PatchOverSite { addr, site: (st.mod_name.clone(), st.at.clone()), patch: (p.mod_name.clone(), p.file.clone()) });
                     }
                 }

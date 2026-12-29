@@ -10,6 +10,7 @@ mod work;
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
 use fateloom::movehook::Verdict;
 use fateloom::code::kind_words;
+use fateloom::codefix::State;
 use fateloom::folder::Outcome;
 use fateloom::host::Kind;
 use std::sync::mpsc::{channel, Receiver};
@@ -38,6 +39,7 @@ enum Done {
     Scan(Result<ScanResult, String>),
     Merge(Result<MergeResult, String>),
     Remove(Result<String, String>),
+    Fix(Result<String, String>),
 }
 
 struct App {
@@ -133,11 +135,16 @@ impl App {
                 if let Some(e) = &m.capture_error {
                     t += &format!(" Code mods' edits could not be captured ({e}); the game runs them itself.");
                 }
-                self.status = Some((m.capture_error.is_none(), t));
+                match &m.code_fix {
+                    Ok(Some(what)) => t += &format!(" {what}"),
+                    Ok(None) => {}
+                    Err(e) => t += &format!(" The code patches could not be fixed: {e}"),
+                }
+                self.status = Some((m.capture_error.is_none() && m.code_fix.is_ok(), t));
                 self.start_scan(ctx);
             }
             Done::Merge(Err(e)) => self.status = Some((false, e)),
-            Done::Remove(r) => {
+            Done::Remove(r) | Done::Fix(r) => {
                 self.status = Some((r.is_ok(), r.unwrap_or_else(|e| e)));
                 self.start_scan(ctx);
             }
@@ -206,7 +213,7 @@ impl eframe::App for App {
             });
             ui.add_space(18.0);
             let n_tables = self.scan.as_ref().map(|s| s.tables.files.len()).unwrap_or(0);
-            let n_code = self.scan.as_ref().map(|s| s.code.shared_sites.len() + s.code.byte_clashes.len() + s.code.patches_over_sites.len()).unwrap_or(0);
+            let n_code = self.scan.as_ref().map(|s| s.code_clashes()).unwrap_or(0);
             let n_mods = self.scan.as_ref().map(|s| s.mods.iter().filter(|m| !m.merged_mod).count()).unwrap_or(0);
             for (p, label, n) in [(Page::Overview, "Overview", None), (Page::Mods, "Threads (mods)", Some(n_mods)), (Page::Tables, "Data tables", Some(n_tables)), (Page::Code, "Code and hooks", Some(n_code))] {
                 let selected = self.page == p;
@@ -397,7 +404,7 @@ impl App {
         let merged_files = s.tables.files.iter().filter(|f| matches!(f.outcome, Outcome::Merged { .. })).count();
         let whole = s.tables.files.len() - merged_files;
         let conflicts: usize = s.tables.files.iter().map(|f| match &f.outcome { Outcome::Merged { conflicts } => conflicts.len(), _ => 0 }).sum();
-        let code_clash = s.code.shared_sites.len() + s.code.byte_clashes.len() + s.code.patches_over_sites.len();
+        let code_clash = s.code_clashes();
         card(ui, |ui| {
             subheading(ui, "What Fateloom found");
             ui.horizontal_wrapped(|ui| {
@@ -594,6 +601,59 @@ impl App {
         }
     }
 
+    /// Mods whose patches sit on another mod's hook. Some(true): write the fixed copies; Some(false): take them away.
+    fn fix_card(&self, ui: &mut egui::Ui, s: &ScanResult) -> Option<bool> {
+        subheading(ui, "Patch and hook on the same spot");
+        let state = match &s.fix_state {
+            Ok(v) => *v,
+            Err(e) => {
+                ui.label(RichText::new(e).color(CRIMSON));
+                return None;
+            }
+        };
+        for f in &s.fixes {
+            for (a, by) in &f.spots {
+                ui.horizontal_wrapped(|ui| {
+                    thread_chip(ui, self.mod_color(&f.mod_name), &f.mod_name);
+                    for m in by {
+                        thread_chip(ui, self.mod_color(m), m);
+                    }
+                    ui.label(RichText::new(format!("0x{a:x}")).monospace().color(GOLD));
+                });
+            }
+            let hooks = f.spots.values().flatten().cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(" and ");
+            let (text, color) = match &f.blocked {
+                Some(why) => (format!("Fateloom can't fix this one: {why}. Set up leaves out all of {}'s code patches.", f.mod_name), CRIMSON),
+                None if state == State::Current => (format!("Fixed: Set up uses Fateloom's copy of {}'s code patches. At this spot {hooks} decides; everything else {} changes stays in.", f.mod_name, f.mod_name), SAGE),
+                None => (format!("Set up would leave out all of {}'s code patches. Fateloom can make a copy of them without this one change, so both mods run and {hooks} decides at this spot.", f.mod_name), GOLD),
+            };
+            ui.label(RichText::new(text).color(color));
+        }
+        let mut out = None;
+        let idle = self.busy.is_none();
+        match state {
+            State::Needed => {
+                if ui.add_enabled(idle, egui::Button::new(RichText::new("Make both work").color(DEEP)).fill(GOLD)).clicked() {
+                    out = Some(true);
+                }
+            }
+            State::Outdated => {
+                ui.label(RichText::new("Your mods changed since Fateloom made its copies.").color(GOLD));
+                if ui.add_enabled(idle, egui::Button::new(RichText::new("Update the copies").color(DEEP)).fill(GOLD)).clicked() {
+                    out = Some(true);
+                }
+            }
+            State::Current | State::None => {}
+        }
+        if matches!(state, State::Current | State::Outdated) && ui.add_enabled(idle, egui::Button::new("Take the copies away")).clicked() {
+            out = Some(false);
+        }
+        if state != State::None {
+            ui.label(RichText::new("Your mods' own files are not changed. Afterwards run ObeliskChamber's Set up (Rebuild the game code), which names the original as left out: that is expected. Play a little with both to see that they get along.").color(MUTED).small());
+        }
+        out
+    }
+
     /// The mods' hooks against the code the game will run.
     fn hook_check_card(&self, ui: &mut egui::Ui, s: &ScanResult) {
         subheading(ui, "Hooks and the game's code");
@@ -612,6 +672,10 @@ impl App {
         }
         for c in all.iter().filter(|c| c.verdict != Verdict::Fine) {
             let (what, color) = match &c.verdict {
+                Verdict::Changed(by) if by.iter().all(|m| s.code_fix(m, c.addr).is_some()) => continue,
+                Verdict::Changed(by) if by.iter().all(|m| s.fixes.iter().any(|f| f.mod_name == *m && f.blocked.is_none() && f.spots.contains_key(&c.addr))) => {
+                    (format!("{} changes the exact spot this hook is on. Fateloom can make both work, see above.", by.join(" and ")), GOLD)
+                }
                 Verdict::Changed(by) => (format!("{0} changes the exact spot this hook is on, so they can't be combined. {1}.", by.join(" and "), fateloom::host::on_patched_hook(&by.join(" and "))), CRIMSON),
                 Verdict::Moved(to) => (format!("Made for another game version. The same spot in yours is 0x{to:x}: the mod's maker can use that to update it."), GOLD),
                 Verdict::Gone => ("Needs a look: no spot in the game's code is clearly the one this hook was made for.".into(), CRIMSON),
@@ -638,7 +702,8 @@ impl App {
         if !s.sites_note.is_empty() {
             ui.label(RichText::new(&s.sites_note).color(if s.built_in_checked { MUTED } else { GOLD }).small());
         }
-        let clashes = s.code.shared_sites.len() + s.code.byte_clashes.len() + s.code.patches_over_sites.len();
+        let clashes = s.code_clashes();
+        let mut fix = None;
         card(ui, |ui| {
             subheading(ui, if clashes == 0 { "No code clashes" } else { "Clashes" });
             if clashes == 0 {
@@ -657,10 +722,13 @@ impl App {
             for c in &s.code.byte_clashes {
                 ui.label(RichText::new(format!("{} and {} patch the same {} byte(s) from 0x{:x}: {} wins.", c.first.0, c.later.0, c.bytes, c.at, c.later.0)).color(CRIMSON));
             }
-            for x in &s.code.patches_over_sites {
+            for x in s.code.patches_over_sites.iter().filter(|x| s.code_fix(&x.patch.0, x.addr).is_none()) {
                 ui.label(RichText::new(format!("{} patches over {}'s hook at 0x{:x}.", x.patch.0, x.site.0, x.addr)).color(CRIMSON));
             }
         });
+        if !s.fixes.is_empty() || matches!(s.fix_state, Ok(State::Outdated) | Err(_)) {
+            card(ui, |ui| fix = self.fix_card(ui, s));
+        }
         if obelisk && !s.code_scan.sites.is_empty() {
             card(ui, |ui| self.hook_check_card(ui, s));
         }
@@ -716,6 +784,11 @@ impl App {
                     });
                 }
             });
+        }
+        match fix {
+            Some(true) => self.run(ui.ctx(), "Making the copies...", |s, _| Done::Fix(work::fix_code(&s).map(|r| r.unwrap_or_else(|| "Nothing to fix.".into())))),
+            Some(false) => self.run(ui.ctx(), "Taking the copies away...", |s, _| Done::Fix(work::remove_copies(&s).map(|_| "Took the copies away. Run Set up (Rebuild the game code) before you play.".into()))),
+            None => {}
         }
     }
 }
