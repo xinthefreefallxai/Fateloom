@@ -15,6 +15,8 @@ pub struct Settings {
     pub romfs: String,
     /// An update's RomFS of only the files it changed (a patch dump), else empty.
     pub romfs_patch: String,
+    /// The RomFS of the game version before the update, for mods made for that one, else empty.
+    pub romfs_older: String,
     /// ObeliskChamber.exe (needed to capture code mods' table edits; empty = merge data mods only), or fefw.exe of fefw-recomp
     /// or EmblemWeave: where to look for the game's own hook list.
     pub exe: String,
@@ -95,6 +97,7 @@ impl Settings {
                     "mods" => s.mods = v,
                     "romfs" => s.romfs = v,
                     "romfs_patch" => s.romfs_patch = v,
+                    "romfs_older" => s.romfs_older = v,
                     "exe" => s.exe = v,
                     "sites" => s.sites = v,
                     "mod_priority" => s.last_wins = v == "last",
@@ -108,11 +111,12 @@ impl Settings {
 
     pub fn save(&self) {
         let t = format!(
-            "# Fateloom settings\nplays_on = {}\nmods = {}\nromfs = {}\nromfs_patch = {}\nexe = {}\nsites = {}\nmod_priority = {}\n",
+            "# Fateloom settings\nplays_on = {}\nmods = {}\nromfs = {}\nromfs_patch = {}\nromfs_older = {}\nexe = {}\nsites = {}\nmod_priority = {}\n",
             self.host.key(),
             self.mods,
             self.romfs,
             self.romfs_patch,
+            self.romfs_older,
             self.exe,
             self.sites,
             if self.last_wins { "last" } else { "first" }
@@ -278,7 +282,8 @@ impl Settings {
 
     pub fn dump(&self) -> Dump {
         let patch = (!clean(&self.romfs_patch).is_empty()).then(|| PathBuf::from(clean(&self.romfs_patch)));
-        Dump::new(Path::new(clean(&self.romfs)), patch.as_deref())
+        let older = (!clean(&self.romfs_older).is_empty()).then(|| PathBuf::from(clean(&self.romfs_older)));
+        Dump { older, ..Dump::new(Path::new(clean(&self.romfs)), patch.as_deref()) }
     }
 
     pub fn mods_root(&self) -> PathBuf {
@@ -300,6 +305,9 @@ impl Settings {
         }
         if clean(&self.romfs).is_empty() || !Path::new(clean(&self.romfs)).is_dir() {
             return Err("Choose the game's romfs folder (from your dump) first.".into());
+        }
+        if !clean(&self.romfs_older).is_empty() && !Path::new(clean(&self.romfs_older)).is_dir() {
+            return Err("The older version's romfs folder is not there. Choose it again, or leave it empty.".into());
         }
         Ok(())
     }
@@ -379,7 +387,7 @@ pub fn scan(s: &Settings, picks: &Picks) -> Result<ScanResult, String> {
         mods.push(ModLine {
             romfs_on: folder::part_on(&d, "romfs"),
             exefs_on: folder::part_on(&d, "exefs"),
-            has_romfs: d.join("romfs").is_dir(),
+            has_romfs: folder::has_data(&d),
             merged_mod: d.join(MARKER).is_file(),
             name,
             dlls,

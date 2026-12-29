@@ -365,6 +365,7 @@ impl App {
             Self::folder_row(ui, "Mods folder", if emu { "e.g. ...\\load\\<game's title id>" } else { "e.g. C:\\ObeliskChamber\\mods" }, &mut self.settings.mods, None);
             Self::folder_row(ui, if emu { "Game romfs (right-click the game in the emulator: Dump RomFS)" } else { "Game romfs (from your dump)" }, "", &mut self.settings.romfs, None);
             Self::folder_row(ui, "Update romfs (only for a dump of just the update's files; else leave empty)", "", &mut self.settings.romfs_patch, None);
+            Self::folder_row(ui, "Romfs of the game version before the update (optional; for mods made for that version)", "", &mut self.settings.romfs_older, None);
             if !emu && self.settings.host != Choice::ObeliskChamber {
                 Self::folder_row(ui, "fefw.exe (to find the game's own hook list; optional)", "", &mut self.settings.exe, Some(("fefw.exe", &["exe"])));
             }
@@ -447,7 +448,7 @@ impl App {
                 if merged_files == 0 && record_first {
                     ui.label(RichText::new("No clash found in data mods yet. Code mods' table edits are only known once weaving records them.").color(MUTED));
                 } else if merged_files == 0 {
-                    ui.label(RichText::new("No table is changed by two or more mods: nothing to weave.").color(MUTED));
+                    ui.label(RichText::new("No table needs weaving.").color(MUTED));
                 }
                 if s.merged.is_some() {
                     do_remove = ui.add_enabled(self.busy.is_none(), egui::Button::new("Remove merged mod")).clicked();
@@ -524,12 +525,19 @@ impl App {
                     }
                 });
                 match &f.outcome {
+                    Outcome::Removed { by } => {
+                        ui.label(RichText::new(format!("{} takes this file out of the game, so nobody's copy of it is used. To keep the file, switch that mod off.", by.join(" and "))).color(CRIMSON));
+                    }
                     Outcome::WholeFile { why, used } => {
                         ui.label(RichText::new(format!("Can't be merged ({why}): {used}'s copy is used.")).color(GOLD));
                     }
                     Outcome::Merged { conflicts } => {
                         if conflicts.is_empty() {
                             ui.label(RichText::new("Woven without conflicts: every mod's changes are kept.").color(SAGE));
+                        }
+                        let older: Vec<&str> = s.tables.older.iter().filter(|(_, p)| *p == f.path).map(|(m, _)| m.as_str()).collect();
+                        if !older.is_empty() {
+                            ui.label(RichText::new(format!("Made for the game version before the update: {}. Only the mod's own changes are used, so the update's changes stay.", older.join(", "))).color(MUTED));
                         }
                         for c in conflicts {
                             let key = (f.path.clone(), c.sheet.clone(), c.row.clone(), c.what.clone());
@@ -567,6 +575,14 @@ impl App {
                             });
                         }
                     }
+                }
+            });
+        }
+        if !s.tables.notes.is_empty() {
+            card(ui, |ui| {
+                subheading(ui, "Good to know");
+                for n in &s.tables.notes {
+                    ui.label(RichText::new(n).color(MUTED));
                 }
             });
         }
