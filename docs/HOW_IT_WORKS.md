@@ -127,8 +127,9 @@ whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the orig
   cases there), when there is no free space, or when another midhook is within 0x4000 bytes: the way around cuts the game's
   function in two, and the lifter may then not call that hook.
 - **Why not both:** running the hook and then the patched instruction does both changes at once, which neither mod expects.
-- **The game's own code** is needed for the patch to win: the `main` beside the player's game files, the copy Set up keeps without
-  mods (`build/exefs_base`), or the one the recomp runs. Set up writes the mods' patches into that last one and lists them in
+- **The game's own code** is needed for the patch to win: the `main` beside the player's game files (packed as in the dump:
+  `zbic.rs` unpacks it and checks its hash), a copy without mods that Set up made (`build/exefs_base`, gone when it is done), or the
+  one the recomp runs. Set up writes the mods' patches into that last one and lists them in
   `exefs_mods.txt`; it is used only when it holds just what those mods' files say now, and what our own copies replaced is in
   the marker file. A pick that can't win for want of this code is kept, and nothing is written until it can or the player picks
   again.
@@ -148,7 +149,9 @@ whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the orig
 
 ### Two mods' patches on the same code
 
-`clash.rs` and `codefix.rs`, ObeliskChamber only, in `main`. Needs the game's own code, as above.
+`clash.rs` and `codefix.rs`, ObeliskChamber only, in `main`. Needs the game's own code without any mod in it: once Set up has written
+the mods into the `main` the recomp runs, only the one from the dump will do. Without it nothing is compared, and what our folders
+hold already stays as it is.
 
 - **What Set up does:** it applies the mods by name, ignoring case (`mod_sort_key`, `[mods] exefs_order`), and a later mod's bytes
   stand over an earlier one's. So parts of the earlier mod's change can stay around the later one's.
@@ -159,7 +162,9 @@ whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the orig
 - **A clash in data** is just the bytes both write.
 - **Picks:** without one, nothing is written and Set up does as above. With one, the winner's piece is written again to
   `zz-Fateloom code/exefs/<build>.ips`, which Set up applies last. A mod whose name sorts after that folder can't be handled. The
-  picks are in that folder's `fateloom_code.txt`.
+  picks are in that folder's `fateloom_code.txt`, by address; a pick still counts when the clash grows around it.
+- **Not compared:** a mod with a patch outside the code and data (what Set up does then depends on the file and the settings), or with
+  text in a `.pchtxt`. Its overlaps are only listed.
 - **With a copy of ours in play** (a hook, or moved code) there is always a winner, by default the last mod by name, since the copy
   comes first and the order would otherwise change.
 - **Added code in the same place:** the space behind the game's code up to the end of the page is free, and a second mod that writes

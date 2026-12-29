@@ -26,3 +26,4 @@ pub mod clash;
 pub mod codefix;
 pub mod movehook;
 pub mod table;
+pub mod zbic;

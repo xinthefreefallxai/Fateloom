@@ -77,12 +77,19 @@ pub(crate) fn find(layers: &[Layer], game: &Original, picks: &BTreeMap<u64, Stri
                 c.no = c.mods.iter().map(|m| (m.clone(), why.clone())).collect();
             }
         }
-        c.pick = picks.get(&c.at).filter(|p| c.mods.contains(p)).cloned();
+        // a clash can start elsewhere since it was picked: another version of a mod, or one more mod
+        c.pick = match picks.get(&c.at) {
+            Some(p) => Some(p).filter(|p| c.mods.contains(p)).cloned(),
+            None => {
+                let mut old = picks.range(c.at..c.end).map(|(_, p)| p).filter(|p| c.mods.contains(p));
+                old.next().filter(|p| old.all(|o| o == *p)).cloned()
+            }
+        };
         let can = |m: &&String| !c.no.contains_key(*m);
         c.winner = match &c.pick {
             Some(p) => Some(p).filter(can).cloned(),
             // a copy comes first, so without a word from Fateloom the order would not be the one the player knows
-            None if layers.iter().any(|l| l.copied && c.mods.contains(&l.name)) => c.mods.iter().rev().find(can).cloned(),
+            None if layers.iter().any(|l| l.copied && c.mods.contains(&l.name)) => c.mods.last().filter(can).cloned(),
             None => None,
         };
     }
@@ -259,11 +266,12 @@ pub(crate) fn relocate(b: &Bytes, game: &Original, taken: &[(u64, u64)]) -> Resu
     }
     // the rest is data, or code reached in a way not seen here: that would need its jumps out changed too
     for (a, w) in cave.iter().filter(|(a, _)| !runs.contains(a)) {
-        let out = arm::target(*w, *a).is_some_and(|t| (MAIN_BASE..end).contains(&t));
+        let out = arm::reach(*w, *a).is_some_and(|t| (MAIN_BASE..limit).contains(&t) && !inside(t));
         if out || inside(MAIN_BASE + *w as u64) {
             return Err(lost(*a));
         }
     }
+    let taken: Vec<&(u64, u64)> = taken.iter().filter(|(f, t)| *f < limit && *t > end).collect();
     // spaces of 16 keep whatever the mod lined up in place
     let on = (16..limit - first).step_by(16).map(|d| d as i64);
     let back = (16..first - end + 1).step_by(16).map(|d| -(d as i64));

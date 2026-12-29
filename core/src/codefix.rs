@@ -160,10 +160,15 @@ impl Original {
         Original { code, replaced: BTreeMap::new(), added: Vec::new(), written: Vec::new() }
     }
 
+    /// Whether no mod's patches are in it.
+    fn clean(&self) -> bool {
+        self.written.is_empty() && self.added.is_empty() && self.replaced.is_empty()
+    }
+
     /// Where the game's code ends. Behind it, up to `text_limit`, is free space, which mods' patches may have grown the code into.
     pub(crate) fn text_end(&self) -> u64 {
         let all = self.code.parts.first().map_or(4 * self.code.words.len() as u64, |p| p.1);
-        if self.written.is_empty() && self.added.is_empty() {
+        if self.clean() {
             return MAIN_BASE + all;
         }
         let theirs = |a: u64| covers(&self.written, a - MAIN_BASE + 0x100) || self.added.iter().any(|(f, t)| (*f..*t).contains(&a));
@@ -186,8 +191,7 @@ impl Original {
 
     /// The fixed data and the data. Not known in a `main` that mods' patches are in: they may have made them longer.
     pub(crate) fn data(&self) -> Vec<(u64, u64)> {
-        let known = self.written.is_empty() && self.added.is_empty();
-        self.code.parts.iter().skip(1).filter(|_| known).map(|(o, n)| (MAIN_BASE + o, MAIN_BASE + o + n)).collect()
+        self.code.parts.iter().skip(1).filter(|_| self.clean()).map(|(o, n)| (MAIN_BASE + o, MAIN_BASE + o + n)).collect()
     }
 
     pub(crate) fn word(&self, addr: u64) -> Option<u32> {
@@ -198,11 +202,18 @@ impl Original {
         }
     }
 
-    /// The first of these files that shows the game's own code. Set up writes the mods' patches into the copy it makes, and lists those
+    /// The first of these files that shows the game's own code, one without any mod's patches before one with them. Set up writes the mods' patches into the copy it makes, and lists those
     /// mods beside it (`write_exefs_record`). Such a copy still does when it holds just what those mods' files say now: then all
     /// that is not theirs is the game's.
     pub fn find(places: &[PathBuf], s: &Scan, mods_root: &Path) -> Option<Original> {
-        places.iter().filter(|p| p.is_file()).find_map(|p| Original::read(p, s, mods_root))
+        let mut patched = None;
+        for p in places.iter().filter(|p| p.is_file()) {
+            match Original::read(p, s, mods_root) {
+                Some(o) if o.clean() => return Some(o),
+                o => patched = patched.or(o),
+            }
+        }
+        patched
     }
 
     fn read(p: &Path, s: &Scan, mods_root: &Path) -> Option<Original> {
@@ -283,6 +294,8 @@ struct Record {
     picks: Picks,
     /// (branch, what it replaced, start and end of the added code)
     detours: BTreeSet<(u64, Option<u32>, u64, u64)>,
+    /// Something in our folders needs the game's code without mods to be made again: a winner's piece, or moved code.
+    needs_clean: bool,
 }
 
 fn record(mods_root: &Path) -> Option<Record> {
@@ -294,6 +307,7 @@ fn record(mods_root: &Path) -> Option<Record> {
     let hex = |t: &str| u64::from_str_radix(t.strip_prefix("0x")?, 16).ok();
     let mut r = Record::default();
     let last = fs::read_to_string(mods_root.join(LAST).join(MARKER)).unwrap_or_default();
+    r.needs_clean = !last.is_empty();
     for l in last.lines() {
         if let ["clash", at, _, who] = l.split('\t').collect::<Vec<_>>()[..] {
             hex(at).map(|a| r.picks.clashes.insert(a, who.into()));
@@ -305,6 +319,7 @@ fn record(mods_root: &Path) -> Option<Record> {
             [m, a, _, w @ ("hook" | "patch")] => {
                 hex(a).map(|a| r.picks.spots.insert((m.into(), a), if w == "hook" { Winner::Hook } else { Winner::Patch }));
             }
+            ["moved", _, _] => r.needs_clean = true,
             ["detour", at, was, from, to] => {
                 if let (Some(at), Some(from), Some(to)) = (hex(at), hex(from), hex(to)) {
                     r.detours.insert((at, hex(was).map(|w| w as u32), from, to));
@@ -441,12 +456,14 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         settle(s, mods_root, f);
     }
     let mut plan = Plan { fixes: out, ..Plan::default() };
-    if !s.patches.iter().enumerate().any(|(i, p)| s.patches[i + 1..].iter().any(|q| p.mod_name != q.mod_name && same_build(&p.build, &q.build) && overlap(&p.ranges, &q.ranges))) {
+    // whole instructions: two mods can each change other bytes of one
+    let whole: Vec<Vec<(u64, u64)>> = s.patches.iter().map(|p| spans(&p.ranges, 4)).collect();
+    if !s.patches.iter().enumerate().any(|(i, p)| (i + 1..s.patches.len()).any(|k| p.mod_name != s.patches[k].mod_name && same_build(&p.build, &s.patches[k].build) && !common(&whole[i], &whole[k]).is_empty())) {
         return plan;
     }
     let no = |t: &str| Some(t.to_string());
-    let Some(game) = game else {
-        plan.unseen = no(NO_GAME);
+    let Some(game) = game.filter(|g| g.clean()) else {
+        plan.unseen = no(NO_CLEAN);
         return plan;
     };
     if s.whole.iter().any(|(m, p)| !s.no_hooks.contains(m) && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("main"))) {
@@ -455,18 +472,29 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
     }
     let build = game.code.build.clone();
     let mut layers: Vec<Layer> = Vec::new();
+    let mut odd: Vec<&str> = Vec::new();
+    let fits = [(MAIN_BASE, game.text_limit())].into_iter().chain(game.data()).chain([game.data_gap()]).collect::<Vec<_>>();
     for m in &s.patch_order {
         let files: Vec<&PatchFile> = s.patches.iter().filter(|p| p.mod_name == *m && same_build(&p.build, &build)).collect();
         // Set up leaves out a mod with a patch file for this version that is damaged
-        let damaged = s.problems.iter().any(|t| t.starts_with(&format!("{m}/exefs/")) && !t.contains("not a build ID") && !t.contains("no usable @nsobid"));
+        let damaged = s.problems.iter().any(|t| {
+            let file = t.split(": ").next().unwrap_or("").to_lowercase();
+            t.starts_with(&format!("{m}/exefs/")) && [".ips", ".ips32", ".pchtxt"].iter().any(|e| file.ends_with(e)) && !t.contains("not a build ID") && !t.contains("no usable @nsobid")
+        });
         if files.is_empty() || on_ours(m) || damaged {
             continue;
         }
         let Some(recs) = files.iter().map(|p| bytes(p)).collect::<Option<Vec<_>>>() else {
-            plan.unseen = Some(format!("a patch file of {m} could not be read"));
-            return plan;
+            // text in a .pchtxt
+            odd.push(m);
+            continue;
         };
         let mut all = flat(recs.iter().flatten());
+        // what Set up does with a patch outside the code and the data depends on the file and the settings
+        if recs.iter().flatten().any(|r| r.0 < 0x100) || !all.keys().all(|a| fits.iter().any(|(f, t)| (*f..*t).contains(a))) {
+            odd.push(m);
+            continue;
+        }
         let fix = plan.fixes.iter().find(|f| f.mod_name == *m);
         if fix.is_some_and(|f| f.blocked.is_some() || f.nothing_left) {
             continue;
@@ -479,6 +507,15 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         let beyond = (fix.is_none() && sorts_last(m)).then(|| format!("the folder name of {m} sorts after \"{LAST}\", so Set up would apply it over any pick; rename the mod's folder"));
         layers.push(Layer { name: m.clone(), bytes: all, copied: fix.is_some(), beyond });
     }
+    for f in plan.fixes.iter_mut().filter(|f| f.blocked.is_none()) {
+        let meets = |m: &str| s.patches.iter().any(|p| p.mod_name == f.mod_name && !f.leave.contains(&p.path) && s.patches.iter().any(|q| q.mod_name == m && same_build(&p.build, &q.build) && !common(&spans(&p.ranges, 4), &spans(&q.ranges, 4)).is_empty()));
+        if odd.contains(&f.mod_name.as_str()) && s.patch_order.iter().any(|m| *m != f.mod_name && meets(m)) {
+            f.blocked = Some("another mod patches some of the same places, and it has a patch that Fateloom can't compare".into());
+        } else if let Some(m) = odd.iter().find(|m| **m != f.mod_name && meets(m)) {
+            f.blocked = Some(format!("{m} patches some of the same places, and has a patch that Fateloom can't compare"));
+        }
+    }
+    layers.retain(|l| !l.copied || plan.fixes.iter().any(|f| f.mod_name == l.name && f.blocked.is_none()));
     // stable: the rest stays in Set up's order
     layers.sort_by_cached_key(|l| if l.copied { (0, copy_name(&l.name).to_lowercase()) } else { (1, String::new()) });
     // the space behind the code, and behind the fixed data: the first mod to write there has it, and Set up leaves the next one out
@@ -542,6 +579,8 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
     plan.looked = layers.into_iter().map(|l| l.name).collect();
     plan
 }
+
+const NO_CLEAN: &str = "Fateloom needs the game's code as it was before any mod: the file named main in your game dump's exefs folder. Keep that folder beside the romfs folder set on the Overview";
 
 const NO_GAME: &str = "Fateloom can't see the game's own code. Set the game's exe on the Overview; if it is set, run its Set up once and read your mods again";
 
@@ -795,12 +834,13 @@ fn blocked(s: &Scan, f: &Fix, game: Option<&Original>) -> Option<String> {
         }
         // the copy comes first by name, so another mod's bytes would win over it where they lost before: only where `clash` settles it
         let settled = |o: u64| {
-            let (Some(g), Some(a)) = (game, o.checked_sub(0x100).map(|a| a + MAIN_BASE)) else { return false };
+            let (Some(g), Some(a)) = (game.filter(|g| g.clean()), o.checked_sub(0x100).map(|a| a + MAIN_BASE)) else { return false };
             let (end, limit) = (g.text_end(), g.text_limit());
             let near = f.spots.keys().any(|x| x.abs_diff(a) < 0x40);
             !near && (a < end || f.moved.is_some() && a < limit || g.data().iter().any(|(from, to)| (*from..*to).contains(&a)))
         };
-        let meets = |q: &PatchFile| overlap(&p.ranges, &q.ranges) && p.ranges.iter().filter(|r| overlap(&[**r], &q.ranges)).any(|(o, n)| (*o..o + n).any(|x| covers_byte(&q.ranges, x) && !settled(x)));
+        let own = spans(&p.ranges, 1);
+        let meets = |q: &PatchFile| common(&own, &spans(&q.ranges, 1)).iter().any(|(o, n)| (*o..o + n).any(|x| !settled(x)));
         if let Some(o) = s.patches.iter().find(|q| !mine(&q.mod_name) && same_build(&q.build, &p.build) && meets(q)) {
             return Some(format!("{} patches some of the same places", o.mod_name));
         }
@@ -820,8 +860,32 @@ fn blocked(s: &Scan, f: &Fix, game: Option<&Original>) -> Option<String> {
     None
 }
 
-fn covers_byte(ranges: &[(u64, u64)], o: u64) -> bool {
-    ranges.iter().any(|(at, n)| (*at..at + n).contains(&o))
+/// The ranges (start, length) in order, joined where they touch, widened to whole steps of `to`.
+fn spans(r: &[(u64, u64)], to: u64) -> Vec<(u64, u64)> {
+    let mut v: Vec<(u64, u64)> = r.iter().filter(|r| r.1 > 0).map(|(o, n)| (o / to * to, o.saturating_add(*n).div_ceil(to) * to)).collect();
+    v.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (a, b) in v {
+        match out.last_mut().filter(|l| a <= l.0 + l.1) {
+            Some(l) => l.1 = l.1.max(b - l.0),
+            None => out.push((a, b - a)),
+        }
+    }
+    out
+}
+
+/// What is in both, as (start, length); both as `spans` gives them.
+fn common(a: &[(u64, u64)], b: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let (mut i, mut k, mut out) = (0, 0, Vec::new());
+    while i < a.len() && k < b.len() {
+        let (x, y) = (a[i], b[k]);
+        let (from, to) = (x.0.max(y.0), (x.0 + x.1).min(y.0 + y.1));
+        if from < to {
+            out.push((from, to - from));
+        }
+        if x.0 + x.1 < y.0 + y.1 { i += 1 } else { k += 1 }
+    }
+    out
 }
 
 fn overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
@@ -953,6 +1017,9 @@ fn copies(s: &Scan, mods_root: &Path, fixes: &[Fix]) -> Result<Folder, String> {
         for (p, b) in files(s, mods_root, f)? {
             all.insert(Path::new(&copy_name(&f.mod_name)).join(p), b);
         }
+        if let Some(m) = &f.moved {
+            note += &format!("moved\t{}\t0x{:x}\n", f.mod_name, m.to);
+        }
         for (a, x) in &f.spots {
             let Some(who) = x.winner.map(|w| if w == Winner::Patch { "patch" } else { "hook" }) else { continue };
             note += &format!("{}\t0x{a:x}\t{}\t{who}\n", f.mod_name, x.hooks.iter().cloned().collect::<Vec<_>>().join(", "));
@@ -984,6 +1051,12 @@ pub enum State {
     Outdated,
 }
 
+/// Our folders hold something that can't be made again without the game's own code, so they stay as they are.
+fn kept(mods_root: &Path, plan: &Plan) -> Option<String> {
+    let why = plan.unseen.as_ref().filter(|_| record(mods_root).is_some_and(|r| r.needs_clean))?;
+    Some(format!("Fateloom left its copies of code patches as they are, because it can't check them: {why}"))
+}
+
 /// A pick that can't win right now: the copies are not written over with something the player didn't choose.
 fn unmet(plan: &Plan) -> Option<String> {
     let clash = plan.clashes.iter().find_map(|c| {
@@ -998,6 +1071,9 @@ fn unmet(plan: &Plan) -> Option<String> {
 }
 
 pub fn state(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<State, String> {
+    if let Some(why) = kept(mods_root, plan) {
+        return Err(why);
+    }
     let (mut on_disk, mut fits, mut any) = (false, true, false);
     for (name, want) in wanted(s, mods_root, plan)? {
         let dir = mods_root.join(name);
@@ -1042,7 +1118,7 @@ fn remove(dir: &Path) -> Result<(), String> {
 
 /// Writes the folders, or removes ours when nothing needs them. Set up has to run afterwards.
 pub fn write(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<State, String> {
-    if let Some(why) = unmet(plan) {
+    if let Some(why) = kept(mods_root, plan).or_else(|| unmet(plan)) {
         return Err(why);
     }
     let all = wanted(s, mods_root, plan)?;
@@ -1535,6 +1611,71 @@ mod tests {
         let root = patches("lost", &[("A", &refs(&a)), ("B", &refs(&lost))]);
         let s = crate::code::scan(&root);
         let p = plan(&s, &root, &[], None, Some(&game), &Picks::default());
+        assert!(p.fixes[0].blocked.as_ref().unwrap().contains("can't follow"));
+    }
+
+    #[test]
+    fn picks_stay_when_the_code_is_not_at_hand() {
+        let (one, two) = (0x5280_0020u32, 0x5280_0040u32);
+        let root = patches("stay", &[("A", &[(0x1100, &code(&[one; 2]))]), ("B", &[(0x1104, &code(&[two]))])]);
+        let look = |g: Option<&Original>, picks: &Picks| {
+            let s = crate::code::scan(&root);
+            let p = plan(&s, &root, &[], None, g, picks);
+            (s, p)
+        };
+        let game = nops(0xc00);
+        let picks = Picks { clashes: [(0x7100001000, "B".to_string())].into(), ..Picks::default() };
+        let (s, p) = look(Some(&game), &picks);
+        write(&s, &root, &p).unwrap();
+        // no code, and code that Set up has written the mods into
+        let mut patched = nops(0xc00);
+        patched.written = vec![(0x1100, 8)];
+        for g in [None, Some(&patched)] {
+            let (s, p) = look(g, &saved_picks(&root));
+            assert!(p.unseen.is_some() && p.clashes.is_empty());
+            assert!(state(&s, &root, &p).is_err() && write(&s, &root, &p).unwrap_err().contains("left its copies"));
+            assert_eq!(saved_picks(&root), picks);
+        }
+        // the piece starts earlier with a new version of a mod
+        fs::write(root.join(format!("A/exefs/{ID}.ips")), ips(&[(0x10f8, &code(&[one; 4]))])).unwrap();
+        let (s, p) = look(Some(&game), &saved_picks(&root));
+        assert_eq!((p.clashes[0].at, p.clashes[0].winner.as_deref()), (0x7100000ff8, Some("B")));
+        // the mod is gone: nothing needs our folder
+        write(&s, &root, &p).unwrap();
+        fs::remove_dir_all(root.join("A")).unwrap();
+        let (s, p) = look(None, &saved_picks(&root));
+        assert_eq!(write(&s, &root, &p), Ok(State::None));
+    }
+
+    #[test]
+    fn odd_patches() {
+        let (one, two) = (0x5280_0020u32, 0x5280_0040u32);
+        let game = nops(0xc00);
+        let look = |root: &Path| plan(&crate::code::scan(root), root, &[], None, Some(&game), &Picks::default());
+        // two bytes of one instruction, one from each
+        let root = patches("bytes", &[("A", &[(0x1100, &[1])]), ("B", &[(0x1102, &[2])])]);
+        assert_eq!(look(&root).clashes.len(), 1);
+        // a hook list Set up can't use takes away only the hooks
+        fs::write(root.join("A/exefs/x.sites"), "inline 0x7100001000\n").unwrap();
+        assert_eq!(look(&root).clashes.len(), 1);
+        // text in one mod: the others are still compared, and that one is not said to be
+        let root = patches("text", &[("A", &[(0x1100, &code(&[one]))]), ("B", &[(0x1100, &code(&[two]))]), ("C", &[])]);
+        fs::write(root.join("C/exefs/c.pchtxt"), format!("@nsobid-{ID}\n@flag offset_shift 0x100\n@enabled\n00001000 \"text\"\n")).unwrap();
+        let p = look(&root);
+        let b = crate::code::norm_build(ID).unwrap();
+        assert_eq!((p.clashes.len(), p.compared(&b, "A", "B"), p.compared(&b, "A", "C")), (1, true, false));
+        // a patch outside the code and the data
+        let root = patches("outside", &[("A", &[(0x1100, &code(&[one]))]), ("B", &[(0x1100, &code(&[two])), (0x9000, &[1])])]);
+        let p = look(&root);
+        assert_eq!((p.clashes.len(), p.compared(&b, "A", "B")), (0, false));
+        // added code reached only by its address, which names another place by its distance
+        let base = 0x7100000000u64;
+        let adr = |a: u64, t: u64| arm::aim(0x1000_0000, a, t).unwrap();
+        let bl = arm::b(base + 0x1000, base + 0x2f00).unwrap() | 0x8000_0000;
+        let small = nops(0xbc0);
+        let mine = [adr(base + 0x2f00, base + 0x2f08), 0xd65f_03c0, adr(base + 0x2f08, base + 0x500), 0xd65f_03c0];
+        let root = patches("adr", &[("A", &[(0x1100, &code(&[bl])), (0x3000, &code(&[0xd65f_03c0]))]), ("B", &[(0x1100, &code(&[bl])), (0x3000, &code(&mine))])]);
+        let p = plan(&crate::code::scan(&root), &root, &[], None, Some(&small), &Picks::default());
         assert!(p.fixes[0].blocked.as_ref().unwrap().contains("can't follow"));
     }
 

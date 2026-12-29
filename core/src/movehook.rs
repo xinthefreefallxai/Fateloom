@@ -79,7 +79,7 @@ impl Code {
         Code { build, words, parts: Vec::new(), plain, fours: OnceLock::new() }
     }
 
-    /// Reads `main`, stored plainly or with LZ4. A dump's own main can be packed another way (ZBIC): the recomps' Set up unpacks it.
+    /// Reads `main`, stored plainly, with LZ4, or with ZBIC as in the player's own dump.
     pub fn read(p: &Path) -> Result<Code, String> {
         let e = |t: &str| format!("{}: {t}", p.display());
         let b = std::fs::read(p).map_err(|x| e(&x.to_string()))?;
@@ -88,18 +88,19 @@ impl Code {
         }
         let at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
         let (flags, from, size, stored) = (at(0xc), at(0x10), at(0x18), at(0x60));
-        if flags & 1 != 0 && flags & 0x80 != 0 {
-            return Err(e("packed as in the game dump; use the copy the game program's Set up made"));
-        }
         let part = |n: usize| from.checked_add(n).and_then(|to| b.get(from..to)).ok_or_else(|| e("cut short"));
         let text = if flags & 1 != 0 {
-            if size > stored.saturating_mul(256) { // more than LZ4 can pack
+            // more than LZ4 can pack; ZBIC can do more, but not for code
+            if size > stored.saturating_mul(256) {
                 return Err(e("not a game code file"));
             }
-            lz4(part(stored)?, size).ok_or_else(|| e("damaged"))?
+            if flags & 0x80 != 0 { crate::zbic::unpack(part(stored)?, size) } else { lz4(part(stored)?, size) }.ok_or_else(|| e("damaged"))?
         } else {
             part(size)?.to_vec()
         };
+        if flags & 0x80 != 0 && flags & 8 != 0 && crate::zbic::sha256(&text) != b[0xa0..0xc0] {
+            return Err(e("damaged"));
+        }
         let build = b[0x40..0x60].iter().map(|c| format!("{c:02x}")).collect();
         let mut c = Code::new(build, text.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
         let parts: Vec<(u64, u64)> = (0..3).map(|i| (at(0x14 + 0x10 * i) as u64, at(0x18 + 0x10 * i) as u64)).collect();
@@ -335,8 +336,8 @@ fn game_mains(game_dir: &Path) -> Vec<PathBuf> {
     [main, exefs.map(|e| e.join("main")), Some(game_dir.join("exefs/main")), Some(game_dir.join("game/dump/exefs/main"))].into_iter().flatten().collect()
 }
 
-/// Where the game's own `main` may be, for `codefix::Original::find`: beside the player's own game files (an update's first), then the copy Set up keeps
-/// without mods (`build/exefs_base`), then the one the recomp runs.
+/// Where the game's own `main` may be, for `codefix::Original::find`: beside the player's own game files (an update's first), then a copy without mods
+/// that Set up made (`build/exefs_base`; it takes it away when it is done), then the one the recomp runs.
 pub fn own_mains(romfs: &[PathBuf], game_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = romfs.iter().filter_map(|r| Some(r.parent()?.join("exefs/main"))).collect();
     if let Some(d) = game_dir {
@@ -537,7 +538,7 @@ mod tests {
         assert_eq!(verdicts(&s, &game, true).1.len(), 2);
         bad[0xc] = 0x81;
         std::fs::write(root.join("big/exefs/main"), &bad).unwrap();
-        assert!(Code::read(&root.join("big/exefs/main")).err().unwrap().contains("Set up"));
+        assert!(Code::read(&root.join("big/exefs/main")).err().unwrap().contains("cut short"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

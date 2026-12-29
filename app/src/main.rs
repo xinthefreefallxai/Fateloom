@@ -634,7 +634,7 @@ impl App {
             Ok(v) => *v,
             Err(e) => {
                 ui.label(RichText::new(e).color(CRIMSON));
-                return None;
+                return ui.add_enabled(self.busy.is_none(), egui::Button::new("Take the copies away")).clicked().then_some(FixDo::Remove);
             }
         };
         let mut out = None;

@@ -39,6 +39,8 @@
 
      **Two code patches change the same code** (ObeliskChamber): without a pick, Set up puts the last mod by name on top, and parts of the
      other mod's change can stay around it. Fateloom shows each place with every mod's version side by side:
+     - Keep your dump's `exefs` folder beside the `romfs` folder you set on the Overview. Fateloom compares the patches with the game's
+       own code in it.
      - Pick who wins at each place, or let one mod win everywhere. One mod's changes often need each other, so the same mod everywhere
        is the safer pick. All the places the mods don't share are kept from both.
      - If one mod was made to go on top of the other, leave it without a pick.
