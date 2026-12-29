@@ -124,11 +124,12 @@ This happens by itself only at an entry hook of a function that only reads (`hoo
 function it calls, is followed in the game's memory, and has no store outside the stack, no atomic, no call through a pointer or
 into another module, and no system instruction. Then running it once more for its answer changes nothing. A hook of another mod
 inside that code also rules it out. Everywhere else only the first runs, unless the player lets all run (`both` in
-`hooks_first.tsv`).
+`hooks_first.tsv`); then the one that counts runs last, so what it writes stays.
 
 Limits: `call_guest` gives back x0 only, so for an answer in a vector register (decimal numbers) the game's own is not known, and
 two different answers there count as `differ`. The check reads the code as it is in memory: a code patch the port compiled in but
-did not write there is not seen.
+did not write there is not seen, nor are the port's own hooks inside the function, which run once more when the game's version is asked.
+Only the game's function is checked: both mods' replacements run, with whatever else they do.
 
 A hook that ran before one that wraps is not run again inside it, so each hook gets one turn for each call. The exception is a hook
 seen to call the function for a purpose of its own and then let the game carry on: the others see that call too.

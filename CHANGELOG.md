@@ -4,7 +4,8 @@
 
 - Hook helper for the recomps: a small mod Fateloom can add to your mods folder, so that code mods hooking the same place in the
   game all get their turn. Code and hooks shows what each mod does at a shared place and lets you choose who goes first when two
-  replace the same thing. Where the game only looks something up, two replacements both count: the one that changed the result wins. `fateloom-cli hooks` does the same from a terminal.
+  replace the same thing. Where the game only looks something up, two replacements both count: the one that changed
+  the result wins (for decimal results you pick). `fateloom-cli hooks` does the same from a terminal.
 
 ## 0.1.0 (unreleased)
 

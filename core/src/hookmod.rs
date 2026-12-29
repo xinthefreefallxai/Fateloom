@@ -119,12 +119,14 @@ pub enum Together {
     Differ,
     /// Only the first runs.
     One,
+    /// All of them run, by the player's choice, where the game may change something.
+    All,
 }
 
 impl Place {
     /// Two mods replace the same thing and can't both have their way every time, so the player chooses.
     pub fn needs_choice(&self) -> bool {
-        self.together != Some(Together::Merged) && self.two_replace()
+        !matches!(self.together, Some(Together::Merged | Together::All)) && self.two_replace()
     }
 
     pub fn two_replace(&self) -> bool {
@@ -148,6 +150,7 @@ pub fn read_seen(dir: &Path) -> Vec<Place> {
                     "merged" => Some(Together::Merged),
                     "differ" => Some(Together::Differ),
                     "one" => Some(Together::One),
+                    "all" => Some(Together::All),
                     _ => None,
                 };
             }
@@ -248,7 +251,7 @@ mod tests {
         choose(&dir, &seen[0], "A mod/x.dll").unwrap();
         assert_eq!(fs::read_to_string(dir.join(FIRST)).unwrap(), "both\tentryhook\t0x7100001000\tA mod/x.dll\n");
         run_both(&dir, &seen[0], false).unwrap();
-        for (how, asks) in [("merged", false), ("differ", true), ("one", true)] {
+        for (how, asks) in [("merged", false), ("differ", true), ("one", true), ("all", false)] {
             fs::write(dir.join(SEEN), format!("entryhook\t0x1\ttakes over\ta\nentryhook\t0x1\ttakes over\tb\ntogether\tentryhook\t0x1\t{how}\n")).unwrap();
             let p = read_seen(&dir);
             assert!(p.len() == 1 && p[0].two_replace() && p[0].needs_choice() == asks, "{how}");

@@ -50,11 +50,13 @@ The **hook helper** sorts this out:
    - **They want different results from the same call:** pick whose counts then.
    - **Only the first runs:** the game may also change something there (give an item, for example), and two mods doing it could do
      it twice. Pick who goes first, or tick **Let all of them run** if you know that is fine. Try that on a copy of your save.
+     It also counts for mods you add later that replace the same thing.
 
    Your choices count from the next start of the game.
 
 Good to know:
 - The helper only sees mods that load after it. Fateloom names those it can't reach; rename them so they sort after it.
+- It can't tell which of two mods changed a decimal number, so there you pick, even if only one of them did.
 - It can't make two mods agree when both change the same result to something different, and it doesn't touch code patches
   (`.pchtxt`, `.ips`).
 - Some code mods don't hook: they swap one of the game's own function pointers for theirs. The helper doesn't see those.

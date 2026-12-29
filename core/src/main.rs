@@ -492,6 +492,7 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
                 Some(Together::Merged) => "they work together: no two changed the same result so far",
                 Some(Together::Differ) => "they gave different results for the same call; the first counts there: choose with --first",
                 Some(Together::One) => "this may change the game's state, so only the first runs: choose with --first, or let all run with --all-run",
+                Some(Together::All) => "all of them run there; where they change the same thing the first in your choice counts",
                 None => "not known yet whether they work together",
             });
             if first.get(&(p.kind.clone(), p.addr)).is_some_and(|c| c.both) {

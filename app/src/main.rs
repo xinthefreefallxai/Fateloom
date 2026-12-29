@@ -746,7 +746,7 @@ impl App {
                 }
                 let choice = h.first.get(&(p.kind.clone(), p.addr)).cloned().unwrap_or_default();
                 if p.two_replace() && !p.needs_choice() {
-                    ui.label(RichText::new("These replace the same thing and work together: no two of them have changed the same result so far.").color(SAGE));
+                    ui.label(RichText::new(if p.together == Some(Together::All) { "These replace the same thing, and all of them run, as you chose." } else { "These replace the same thing and work together: no two of them have changed the same result so far." }).color(SAGE));
                 }
                 if p.needs_choice() {
                     ui.label(RichText::new(match p.together {
@@ -767,7 +767,7 @@ impl App {
                 }
                 if p.two_replace() && (choice.both || p.together == Some(Together::One)) {
                     let mut both = choice.both;
-                    if ui.checkbox(&mut both, "Let all of them run").on_hover_text("Each does its own work, so something the game does once may happen twice. Try it on a copy of your save first.").changed() {
+                    if ui.checkbox(&mut both, "Let all of them run").on_hover_text("Each does its own work, so something the game does once may happen twice. This also counts for mods you add later that replace the same thing. Try it on a copy of your save first.").changed() {
                         act = Some(HelperAct::Both(p.clone(), both));
                     }
                 }
