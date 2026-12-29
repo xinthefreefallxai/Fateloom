@@ -143,17 +143,19 @@ fn load(mods: &Path) {
 
 #[test]
 fn mods_that_hook_the_same_place_all_run() {
-    let out = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().to_path_buf();
+    // where cargo puts them below target/<profile> differs between its versions
+    let exe = std::env::current_exe().unwrap();
+    let built = |names: &[&str]| exe.ancestors().skip(1).flat_map(|d| names.iter().map(move |n| d.join(n))).find(|p| p.is_file()).unwrap_or_else(|| panic!("{names:?} not found above {}", exe.display()));
     let mods = std::env::temp_dir().join(format!("fateloom_hooks_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&mods);
     let put = |name: &str, from: PathBuf| {
         std::fs::create_dir_all(mods.join(name).join("exefs")).unwrap();
         std::fs::copy(&from, mods.join(name).join("exefs").join(from.file_name().unwrap())).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
     };
-    let ours = [out.join("fateloom_hooks.dll"), out.join("deps/fateloom_hooks.dll")].into_iter().find(|p| p.is_file()).expect("fateloom_hooks.dll is built");
-    put("00-Fateloom hooks", ours);
+    put("00-Fateloom hooks", built(&["fateloom_hooks.dll", "deps/fateloom_hooks.dll"]));
+    let made_up = built(&["examples/made_up_mod.dll"]);
     for m in ["a takes", "b watches", "c wraps", "d declines", "e takes"] {
-        put(m, out.join("examples/made_up_mod.dll"));
+        put(m, made_up.clone());
     }
     std::fs::write(mods.join("00-Fateloom hooks/hooks_first.tsv"), "entryhook\t0x1000\te takes/made_up_mod.dll\n").unwrap();
     load(&mods);
