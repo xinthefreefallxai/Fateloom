@@ -8,12 +8,13 @@ use crate::chain::{self, Entry, Kind, SiteFn};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 type Ptr = *mut c_void;
 type InlineFn = unsafe extern "C-unwind" fn(Ptr, u64, Ptr);
+type ShutdownFn = unsafe extern "C-unwind" fn();
 type InitFn = unsafe extern "C-unwind" fn(*const Api, *const c_char) -> i32;
 
 /// The start of the recomps' NxModApi (runtime/include/nxrt/mod_api.h): the same in ObeliskChamber, fefw-recomp and EmblemWeave
@@ -48,6 +49,9 @@ struct Slot {
     file: String,
     init: Option<InitFn>,
     early: Option<InitFn>,
+    shutdown: Option<ShutdownFn>,
+    /// Its place in the load order.
+    at: usize,
     /// `<mod folder>/<DLL>`, known when the runtime first calls it.
     name: OnceLock<String>,
     real: OnceLock<Real>,
@@ -60,6 +64,7 @@ struct Slot {
 struct Stubs {
     init: usize,
     early: usize,
+    shutdown: usize,
     inline: usize,
     mid: usize,
     entry: usize,
@@ -68,6 +73,11 @@ struct Stubs {
 
 static OUT: OnceLock<PathBuf> = OnceLock::new();
 static ON: AtomicBool = AtomicBool::new(false);
+static LOADED: AtomicUsize = AtomicUsize::new(0);
+/// The mod whose start has not come back. Mods start one after another, so when the next thing happens and one is still here, it threw.
+static STARTING: Mutex<Option<&'static Slot>> = Mutex::new(None);
+/// Held from a hook's place in our order to its registration with the runtime, so both have the same order.
+static ADDING: Mutex<()> = Mutex::new(());
 static WROTE: Mutex<Option<Instant>> = Mutex::new(None);
 
 const LEARNED: &str = "hooks_seen.tsv";
@@ -193,6 +203,7 @@ unsafe extern "system" fn on_dll(reason: u32, d: *const Loaded, _: Ptr) {
     let d = &*d;
     let Some(init_at) = export(d.base, "nxmod_init") else { return };
     let early_at = export(d.base, "nxmod_early");
+    let shutdown_at = export(d.base, "nxmod_shutdown");
     let real = |at: *mut u32| std::mem::transmute::<*mut u8, InitFn>(d.base.add(at.read_unaligned() as usize));
     let file = String::from_utf16_lossy(std::slice::from_raw_parts((*d.base_name).text, (*d.base_name).len as usize / 2));
     let Some(page) = page_near(d.base, d.size as usize) else { return };
@@ -200,6 +211,8 @@ unsafe extern "system" fn on_dll(reason: u32, d: *const Loaded, _: Ptr) {
         file,
         init: Some(real(init_at)),
         early: early_at.map(real),
+        shutdown: shutdown_at.map(|at| std::mem::transmute::<InitFn, ShutdownFn>(real(at))),
+        at: LOADED.fetch_add(1, Relaxed),
         name: OnceLock::new(),
         real: OnceLock::new(),
         ids: Mutex::default(),
@@ -212,6 +225,7 @@ unsafe extern "system" fn on_dll(reason: u32, d: *const Loaded, _: Ptr) {
         mid: stub(page, 3, slot, our_mid as *const () as usize),
         entry: stub(page, 4, slot, our_entry as *const () as usize),
         remove: stub(page, 5, slot, our_remove as *const () as usize),
+        shutdown: stub(page, 6, slot, our_shutdown as *const () as usize),
     };
     let _ = slot.stubs.set(s);
     let mut old = 0;
@@ -222,6 +236,9 @@ unsafe extern "system" fn on_dll(reason: u32, d: *const Loaded, _: Ptr) {
     if point_at(init_at, d.base, s.init) {
         if let Some(at) = early_at {
             point_at(at, d.base, s.early);
+        }
+        if let Some(at) = shutdown_at {
+            point_at(at, d.base, s.shutdown);
         }
     }
 }
@@ -251,17 +268,39 @@ unsafe fn take_table(slot: &'static Slot, api: *const Api, dir: *const c_char) {
 
 unsafe fn start(slot: &'static Slot, f: Option<InitFn>, api: *const Api, dir: *const c_char) -> i32 {
     take_table(slot, api, dir);
+    settle();
+    *STARTING.lock().unwrap() = Some(slot);
     let rc = f.map_or(0, |f| f(api, dir));
+    *STARTING.lock().unwrap() = None;
     if rc != 0 {
-        // the runtime takes the hooks of a mod that declines away itself, right after this
-        for (_, e) in slot.ids.lock().unwrap().drain() {
-            chain::remove(e);
-        }
-        if let Some(n) = slot.name.get() {
-            chain::forget_inline(n);
-        }
+        drop_all(slot);
     }
     rc
+}
+
+/// The runtime takes the hooks of a mod away itself when it declines, throws or shuts down; here they go too.
+fn drop_all(slot: &'static Slot) {
+    let ids = std::mem::take(&mut *slot.ids.lock().unwrap());
+    ids.into_values().for_each(chain::remove);
+    if let Some(n) = slot.name.get() {
+        chain::forget_inline(n);
+    }
+}
+
+/// A mod whose start threw (EmblemWeave catches that, mods_dll.cpp) never came back to `start`.
+fn settle() {
+    let threw = STARTING.lock().unwrap().take();
+    if let Some(slot) = threw {
+        drop_all(slot);
+    }
+}
+
+/// EmblemWeave: a mod's own clean-up when play ends (mod_api.h NxModShutdownFn). Its hooks may not run after it.
+unsafe extern "C-unwind" fn our_shutdown(_: usize, _: usize, _: usize, slot: &'static Slot) {
+    drop_all(slot);
+    if let Some(f) = slot.shutdown {
+        f();
+    }
 }
 
 unsafe extern "C-unwind" fn our_init(api: *const Api, dir: *const c_char, _: usize, slot: &'static Slot) -> i32 {
@@ -287,7 +326,8 @@ unsafe extern "C-unwind" fn our_entry(addr: u64, f: Option<SiteFn>, user: Ptr, s
 unsafe fn site_hook(kind: Kind, addr: u64, f: Option<SiteFn>, user: Ptr, slot: &'static Slot) -> u32 {
     let Some(f) = f else { return 0 }; // as the runtime answers it
     let real = slot.real.get().unwrap();
-    let e = chain::add(slot.name.get().unwrap(), kind, addr, f, user);
+    let _order = ADDING.lock().unwrap();
+    let e = chain::add(slot.name.get().unwrap(), slot.at, kind, addr, f, user);
     let id = (if kind == Kind::Mid { real.mid } else { real.entry })(addr, chain::call, e as *const Entry as Ptr);
     if id == 0 {
         chain::remove(e);
@@ -344,6 +384,7 @@ unsafe extern "C-unwind" fn nxmod_init(api: *const Api, _: *const c_char) -> i32
 
 /// Writes what was learned, at most every five seconds.
 unsafe extern "C-unwind" fn on_frame(_: Ptr, _: Ptr) {
+    settle();
     let mut last = WROTE.lock().unwrap();
     if last.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) || !chain::news() {
         return;

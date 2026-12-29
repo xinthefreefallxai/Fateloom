@@ -23,6 +23,19 @@ pub fn find(mods: &Path) -> Option<PathBuf> {
     all.into_iter().next()
 }
 
+/// The player switched the helper itself off (a `-`/`_` name, or `exefs = off` in its mod.ini).
+pub fn is_off(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| n.to_string_lossy().starts_with(['-', '_', '.'])) || !crate::folder::part_on(dir, "exefs")
+}
+
+/// A mod's name without the number a launcher put before its folder to order it; hooks/src/chain.rs has the same.
+pub fn stable(name: &str) -> &str {
+    match name.as_bytes() {
+        [a, b, b'-', _, ..] if a.is_ascii_digit() && b.is_ascii_digit() => &name[3..],
+        _ => name,
+    }
+}
+
 /// Mods with a DLL that load before the helper, which it can't help: it only sees the ones after it.
 pub fn before_it(mods: &Path) -> Vec<String> {
     let name = find(mods).and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned())).unwrap_or_else(|| FOLDER.into());
@@ -79,6 +92,8 @@ pub enum Does {
     Wraps,
     /// Has only let the game carry on so far.
     Watches,
+    /// Not called yet.
+    NotReached,
     /// Replaces what the game does there.
     TakesOver,
     /// An inline hook: always runs.
@@ -117,6 +132,7 @@ pub fn read_seen(dir: &Path) -> Vec<Place> {
             "wraps" => Does::Wraps,
             "watches" => Does::Watches,
             "takes over" => Does::TakesOver,
+            "not reached" => Does::NotReached,
             _ => Does::Inline,
         };
         match out.last_mut().filter(|p| p.kind == kind && p.addr == addr) {
@@ -130,13 +146,13 @@ pub fn read_seen(dir: &Path) -> Vec<Place> {
 pub type First = std::collections::BTreeMap<(String, u64), String>;
 
 pub fn read_first(dir: &Path) -> First {
-    fs::read_to_string(dir.join(FIRST)).unwrap_or_default().lines().filter_map(line).map(|(k, a, m)| ((k.to_string(), a), m.to_string())).collect()
+    fs::read_to_string(dir.join(FIRST)).unwrap_or_default().lines().filter_map(line).map(|(k, a, m)| ((k.to_string(), a), stable(m).to_string())).collect()
 }
 
 /// `who` goes first of the mods that take over at this place, from the next start of the game.
 pub fn choose(dir: &Path, place: &Place, who: &str) -> Result<(), String> {
     let mut all = read_first(dir);
-    all.insert((place.kind.clone(), place.addr), who.to_string());
+    all.insert((place.kind.clone(), place.addr), stable(who).to_string());
     let text: String = all.iter().map(|((k, a), m)| format!("{k}\t{a:#x}\t{m}\n")).collect();
     let to = dir.join(FIRST);
     let tmp = to.with_extension("tmp");
@@ -164,13 +180,13 @@ mod tests {
         // never one of the player's mods
         assert_eq!(crate::code::find_mods(&mods).len(), 2);
 
-        fs::write(dir.join(SEEN), "# x\nentryhook\t0x7100001000\twatches\tW/w.dll\nentryhook\t0x7100001000\ttakes over\tA mod/x.dll\nentryhook\t0x7100001000\ttakes over\tB/b.dll\ninline\t0x7100001000\tall run\tW/w.dll\n").unwrap();
+        fs::write(dir.join(SEEN), "# x\nentryhook\t0x7100001000\twatches\tW/w.dll\nentryhook\t0x7100001000\ttakes over\tA mod/x.dll\nentryhook\t0x7100001000\ttakes over\tB/b.dll\ninline\t0x7100001000\tall run\tW/w.dll\nkept\tentryhook\t0x7100002000\twraps\tGone/g.dll\n").unwrap();
         let seen = read_seen(&dir);
         assert_eq!(seen.len(), 2);
         assert!(seen[0].needs_choice() && !seen[1].needs_choice());
         assert_eq!(seen[0].who[1], ("A mod/x.dll".to_string(), Does::TakesOver));
         choose(&dir, &seen[0], "A mod/x.dll").unwrap();
-        choose(&dir, &seen[0], "B/b.dll").unwrap();
+        choose(&dir, &seen[0], "04-B/b.dll").unwrap();
         assert_eq!(fs::read_to_string(dir.join(FIRST)).unwrap(), "entryhook\t0x7100001000\tB/b.dll\n");
 
         // a launcher renamed it; a new version keeps what was learned
@@ -178,6 +194,7 @@ mod tests {
         fs::write(&dll, "two").unwrap();
         let dir = install(&mods, &dll).unwrap();
         assert!(dir.ends_with("03-Fateloom hooks") && fs::read(dir.join("exefs").join(DLL)).unwrap() == b"two" && read_first(&dir).len() == 1);
+        assert!(!is_off(&dir) && is_off(Path::new("m/_00-Fateloom hooks")));
         remove(&mods).unwrap();
         // someone else's folder of that name stays
         fs::create_dir_all(mods.join(FOLDER)).unwrap();

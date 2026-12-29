@@ -421,7 +421,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
 
 /// `hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL>]`
 fn hooks_cmd(args: &[String]) -> ExitCode {
-    use fateloom::hookmod::{before_it, choose, find, install, read_first, read_seen, remove, shipped, Does};
+    use fateloom::hookmod::{before_it, choose, find, install, is_off, read_first, read_seen, remove, stable, shipped, Does};
     let mods = Path::new(&args[0]);
     let done = match args.get(1).map(String::as_str) {
         None => Ok(()),
@@ -458,21 +458,25 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     for m in before_it(mods) {
-        println!("note: {m} loads before the hook helper, which can't reach it: rename it so it sorts after \"{}\"", fateloom::hookmod::FOLDER);
+        println!("note: {m} loads before the hook helper, which can't reach it: rename it so it sorts after \"{}\"", find(mods).and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned())).unwrap_or_else(|| fateloom::hookmod::FOLDER.into()));
     }
     let Some(dir) = find(mods) else {
         println!("The hook helper is not in this mods folder (add it with --add).");
         return ExitCode::SUCCESS;
     };
+    if is_off(&dir) {
+        println!("note: the hook helper is switched off, so it does nothing");
+    }
     let (seen, first) = (read_seen(&dir), read_first(&dir));
     println!("places two or more mods hooked while the game ran: {}", seen.len());
     for p in &seen {
         println!("  {}|0x{:x}", p.kind, p.addr);
         for (w, d) in &p.who {
-            let chosen = first.get(&(p.kind.clone(), p.addr)) == Some(w);
+            let chosen = first.get(&(p.kind.clone(), p.addr)) == Some(&stable(w).to_string());
             println!("    {w}: {}{}", match d {
                 Does::Wraps => "adds to what the game does",
                 Does::Watches => "lets the game carry on",
+                Does::NotReached => "not called yet",
                 Does::TakesOver => "replaces what the game does",
                 Does::Inline => "always runs",
             }, if chosen { " (your choice to go first)" } else { "" });

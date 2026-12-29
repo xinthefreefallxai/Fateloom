@@ -50,6 +50,7 @@ The **hook helper** sorts this out:
 Good to know:
 - The helper only sees mods that load after it. Fateloom names those it can't reach; rename them so they sort after it.
 - It can't make two mods agree when both replace the same thing, and it doesn't touch code patches (`.pchtxt`, `.ips`).
+- While it learns, the first call at a place can still go to the wrong mod.
 - It works with Windows code mods (`.dll`), not with Linux ones (`.so`).
 - If a game problem starts after you add it, press **Remove it** and try again without it.
 

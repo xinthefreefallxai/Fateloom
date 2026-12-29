@@ -14,7 +14,7 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU8, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, Ordering::*};
 use std::sync::Mutex;
 
 /// `int fn(Ctx* c, uint64_t addr, void* user)`. "C-unwind": a C++ exception of the game may pass through.
@@ -41,8 +41,12 @@ impl Kind {
 
 const WRAPS: u8 = 1;
 const TAKES_OVER: u8 = 2;
+/// Called at least once.
+const CALLED: u8 = 4;
+/// Reached this place again and still let the game carry on: what it ran was another call, not the game's own turn of this one.
+const ELSEWHERE: u8 = 8;
 
-/// What one mod's hooks at one place have been seen to do (a mask of WRAPS and TAKES_OVER).
+/// What one mod's hooks at one place have been seen to do (a mask of the above).
 struct Seen {
     mask: AtomicU8,
 }
@@ -56,12 +60,11 @@ pub struct Entry {
     user: *mut c_void,
     seen: &'static Seen,
     live: AtomicBool,
-    /// The runtime no longer calls this registration (it dropped it by itself); the hook still runs, from another's.
-    dropped: AtomicBool,
-    /// Out after three exceptions; its registration still counts, as others may run from it.
-    muted: AtomicBool,
-    /// Times an exception left it.
-    threw: AtomicU32,
+    /// Order of registration, the order the runtime calls them in.
+    seq: u64,
+    /// It threw where the runtime catches that (EmblemWeave): it runs from its own registration only, so the runtime counts its
+    /// exceptions against the right mod.
+    own_turn: AtomicBool,
 }
 unsafe impl Sync for Entry {}
 unsafe impl Send for Entry {}
@@ -70,8 +73,6 @@ pub struct Site {
     kind: Kind,
     addr: u64,
     now: AtomicPtr<Chain>,
-    /// An exception left one of its hooks at some time.
-    threw: AtomicBool,
 }
 
 /// One state of a place, never changed once published and never freed (a guest thread may still be reading it; there is a new one
@@ -85,19 +86,42 @@ struct Chain {
 
 const DEPTH: usize = 16;
 
+/// A hook that `lead` is running.
 #[derive(Clone, Copy)]
 struct Frame {
     /// Address of a local of the running `lead`: frames below the current one are left over from an exception that passed through.
     sp: usize,
-    hook: *const Entry,
+    chain: *const Chain,
+    at: usize,
     entered: bool,
 }
+const NO_FRAME: Frame = Frame { sp: 0, chain: std::ptr::null(), at: 0, entered: false };
+
+impl Frame {
+    fn hook(&self) -> &'static Entry {
+        unsafe { (&(*self.chain).run)[self.at] }
+    }
+}
+
+/// How far the runtime is with one call at a shared place. It goes through the registrations in order, so one that is not further
+/// on than the last belongs to a new call.
+#[derive(Clone, Copy)]
+struct Pass {
+    site: *const Site,
+    seq: u64,
+    /// `lead` has not returned.
+    running: bool,
+}
+const NO_PASS: Pass = Pass { site: std::ptr::null(), seq: 0, running: false };
 
 thread_local! {
-    static FRAMES: Cell<[Frame; DEPTH]> = const { Cell::new([Frame { sp: 0, hook: std::ptr::null(), entered: false }; DEPTH]) };
+    static FRAMES: Cell<[Frame; DEPTH]> = const { Cell::new([NO_FRAME; DEPTH]) };
     static USED: Cell<usize> = const { Cell::new(0) };
-    /// The place whose hooks have all run for the call the runtime is making now; its other registrations have nothing left to do.
-    static PASSED: Cell<*const Site> = const { Cell::new(std::ptr::null()) };
+    static PASS: Cell<Pass> = const { Cell::new(NO_PASS) };
+    /// The hook `lead` called last and has not come back from.
+    static RUNNING: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
+    /// The hook that threw in this pass.
+    static THREW: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
 }
 
 #[derive(Default)]
@@ -108,7 +132,8 @@ struct Book {
     first: HashMap<(Kind, u64), String>,
     /// Inline hooks all run, so they need nothing; listed for the report.
     inline: BTreeMap<u64, Vec<String>>,
-    mods: Vec<String>,
+    /// Hooks made so far.
+    made: u64,
 }
 
 static BOOK: Mutex<Option<Book>> = Mutex::new(None);
@@ -121,18 +146,18 @@ fn book<R>(f: impl FnOnce(&mut Book) -> R) -> R {
 
 impl Book {
     fn seen(&mut self, kind: Kind, addr: u64, name: &str) -> &'static Seen {
-        self.seen.entry((kind, addr, name.to_string())).or_insert_with(|| Box::leak(Box::new(Seen { mask: AtomicU8::new(0) })))
+        self.seen.entry((kind, addr, stable(name))).or_insert_with(|| Box::leak(Box::new(Seen { mask: AtomicU8::new(0) })))
     }
 
     fn publish(&self, site: &'static Site, registered: Vec<&'static Entry>) {
         let mut run = Vec::new();
-        if registered.iter().any(|e| e.mod_name != registered[0].mod_name) {
-            let first = self.first.get(&(site.kind, site.addr));
+        if registered.iter().any(|e| e.mod_at != registered[0].mod_at) {
+            let first = self.first.get(&(site.kind, site.addr)).map(String::as_str);
             run = registered.clone();
             run.sort_by_key(|e| {
                 let m = e.seen.mask.load(Relaxed);
                 let class = if m & TAKES_OVER != 0 { 2 } else if m & WRAPS != 0 { 0 } else { 1 };
-                (class, class == 2 && first != Some(&e.mod_name), e.mod_at)
+                (class, class == 2 && first != Some(stable(&e.mod_name).as_str()), e.mod_at)
             });
         }
         site.now.store(Box::leak(Box::new(Chain { registered, run })), Release);
@@ -146,21 +171,27 @@ impl Site {
     }
 }
 
-/// A new hook of `mod_name`. The caller registers `call` with the runtime, passing the returned entry as `user`, and drops it again
-/// (`remove`) when the runtime refuses.
-pub fn add(mod_name: &str, kind: Kind, addr: u64, f: SiteFn, user: *mut c_void) -> &'static Entry {
+/// A mod's name without the number a launcher put before its folder to order it (`03-Better Shops/x.dll`: ObeliskChamber's
+/// mods.rs strip_order_prefix), so a new order keeps what is known about it. core/src/hookmod.rs has the same.
+fn stable(name: &str) -> String {
+    match name.as_bytes() {
+        [a, b, b'-', _, ..] if a.is_ascii_digit() && b.is_ascii_digit() => name[3..].to_string(),
+        _ => name.to_string(),
+    }
+}
+
+/// A new hook of mod DLL number `mod_at` (in load order), called `mod_name`. The caller registers `call` with the runtime, passing
+/// the returned entry as `user`, before it adds the next, and drops it again (`remove`) when the runtime refuses.
+pub fn add(mod_name: &str, mod_at: usize, kind: Kind, addr: u64, f: SiteFn, user: *mut c_void) -> &'static Entry {
     book(|b| {
         let site = *b.sites.entry((kind, addr)).or_insert_with(|| {
             let none = Box::leak(Box::new(Chain { registered: Vec::new(), run: Vec::new() }));
-            Box::leak(Box::new(Site { kind, addr, now: AtomicPtr::new(none), threw: AtomicBool::new(false) }))
+            Box::leak(Box::new(Site { kind, addr, now: AtomicPtr::new(none) }))
         });
-        let mod_at = b.mods.iter().position(|m| m == mod_name).unwrap_or_else(|| {
-            b.mods.push(mod_name.to_string());
-            b.mods.len() - 1
-        });
+        b.made += 1;
         let seen = b.seen(kind, addr, mod_name);
         let e: &'static Entry =
-            Box::leak(Box::new(Entry { site, mod_name: mod_name.to_string(), mod_at, call: f, user, seen, live: AtomicBool::new(true), dropped: AtomicBool::new(false), muted: AtomicBool::new(false), threw: AtomicU32::new(0) }));
+            Box::leak(Box::new(Entry { site, mod_name: mod_name.to_string(), mod_at, call: f, user, seen, live: AtomicBool::new(true), seq: b.made, own_turn: AtomicBool::new(false) }));
         let mut all = site.chain().registered.clone();
         all.push(e);
         b.publish(site, all);
@@ -177,107 +208,134 @@ pub fn remove(e: &'static Entry) {
     })
 }
 
-/// The game reached `site` again: whoever is running there let it through. Returns the hook of this place an exception has just
-/// left, if any.
-fn mark_entered(site: *const Site, sp: usize) -> Option<&'static Entry> {
-    let mut threw = None;
+fn learn(e: &'static Entry, what: u8) {
+    if e.seen.mask.load(Relaxed) & what != what {
+        e.seen.mask.fetch_or(what, Relaxed);
+        book(|b| b.publish(e.site, e.site.chain().registered.clone()));
+    }
+}
+
+/// The game reached `site`. When a hook there is running and this is the first time since, that hook is running the game's function
+/// itself: the hooks before it have had their turn for this call and must not get a second one. Returns those.
+fn enter(site: *const Site, sp: usize) -> &'static [&'static Entry] {
     let mut used = USED.get();
     let mut fr = FRAMES.get();
     while used > 0 && fr[used - 1].sp <= sp {
         used -= 1;
-        let e: &'static Entry = unsafe { &*fr[used].hook };
-        e.threw.fetch_add(1, Relaxed);
-        e.site.threw.store(true, Relaxed);
-        if std::ptr::eq(e.site, site) {
-            threw = Some(e);
-        }
     }
     USED.set(used);
-    if let Some(f) = fr[..used].iter_mut().rev().find(|f| std::ptr::eq(unsafe { &*f.hook }.site, site)) {
-        f.entered = true;
-        FRAMES.set(fr);
+    let Some(f) = fr[..used].iter_mut().rev().find(|f| std::ptr::eq(f.hook().site, site)) else { return &[] };
+    if f.entered {
+        return &[];
     }
-    threw
+    f.entered = true;
+    let f = *f;
+    FRAMES.set(fr);
+    if f.hook().seen.mask.load(Relaxed) & ELSEWHERE != 0 {
+        return &[];
+    }
+    unsafe { &(&(*f.chain).run)[..f.at] }
 }
 
 /// Every hook of a shared place, in order (those behind `after`, when given); the answer for the runtime.
-unsafe fn lead(site: &'static Site, chain: &'static Chain, after: Option<&Entry>, c: *mut c_void, addr: u64) -> i32 {
+#[inline(never)]
+unsafe fn lead(chain: &'static Chain, site: &'static Site, after: Option<&Entry>, c: *mut c_void, addr: u64) -> i32 {
     let mark = 0u8;
     let sp = std::hint::black_box(&mark) as *const u8 as usize;
-    if after.is_none() {
-        mark_entered(site, sp);
-    }
+    let had = if after.is_none() { enter(site, sp) } else { &[] };
     let from = after.and_then(|a| chain.run.iter().position(|e| std::ptr::eq(*e, a))).map_or(0, |i| i + 1);
-    for e in &chain.run[from..] {
-        if !e.live.load(Relaxed) || e.muted.load(Relaxed) {
+    if USED.get() == 0 {
+        RUNNING.set(std::ptr::null()); // left over from an exception that passed through
+    }
+    let outer = RUNNING.get();
+    for (i, e) in chain.run.iter().enumerate().skip(from) {
+        if !e.live.load(Relaxed) || e.own_turn.load(Relaxed) || had.iter().any(|h| std::ptr::eq(*h, *e)) {
             continue;
         }
         let at = USED.get();
         if at < DEPTH {
             let mut fr = FRAMES.get();
-            fr[at] = Frame { sp, hook: *e, entered: false };
+            fr[at] = Frame { sp, chain, at: i, entered: false };
             FRAMES.set(fr);
             USED.set(at + 1);
         }
+        RUNNING.set(*e);
         let r = (e.call)(c, addr, e.user);
+        RUNNING.set(outer);
         let entered = at < DEPTH && FRAMES.get()[at].entered;
         USED.set(at);
+        // with the frame list full nothing is known about this answer
+        let what = match (r != 0, entered) {
+            _ if at >= DEPTH => 0,
+            (true, true) => WRAPS,
+            (true, false) => TAKES_OVER,
+            (false, true) => ELSEWHERE,
+            (false, false) => 0,
+        };
+        learn(e, CALLED | what);
         if r != 0 {
-            // with the frame list full nothing is known about this answer
-            let what = if at >= DEPTH { 0 } else if entered { WRAPS } else { TAKES_OVER };
-            if e.seen.mask.load(Relaxed) & what != what {
-                e.seen.mask.fetch_or(what, Relaxed);
-                book(|b| b.publish(site, site.chain().registered.clone()));
-            }
             return r;
         }
     }
     0
 }
 
-/// What the runtime calls for every registration: `user` is the `Entry`. The first registration of a shared place runs them all;
-/// the others then answer "carry on".
+/// What the runtime calls for every registration: `user` is the `Entry`. The first one it calls at a shared place runs all the
+/// hooks there; the others then answer "carry on".
 ///
-/// EmblemWeave catches a C++ exception out of a hook, goes on with the next registration and drops the one that threw at the third
-/// (its hooks.cpp). The next one here then goes on behind the hook that really threw, which is out after its third; and when the
-/// runtime no longer calls the first registration, the next one takes its part. The other ports let the exception pass.
+/// EmblemWeave catches a C++ exception out of a hook, goes on with the next registration and drops the one it had called at the
+/// third (its hooks.cpp invoke_site_hook). The next one here goes on behind the hook that threw, which from then on runs from its
+/// own registration. The other ports let the exception pass.
 pub unsafe extern "C-unwind" fn call(c: *mut c_void, addr: u64, user: *mut c_void) -> i32 {
     let e: &'static Entry = &*(user as *const Entry);
-    let chain = e.site.chain();
-    if !e.live.load(Relaxed) {
-        return 0; // on its way out: removed here, not yet by the runtime
-    }
-    if chain.run.is_empty() {
-        return (e.call)(c, addr, e.user);
-    }
-    e.dropped.store(false, Relaxed);
     let site: *const Site = e.site;
-    let called = || chain.registered.iter().filter(|x| !x.dropped.load(Relaxed));
+    let pass = PASS.get();
     let mut after = None;
-    if !called().next().is_some_and(|x| std::ptr::eq(*x, e)) {
-        if PASSED.get() == site {
-            if called().next_back().is_some_and(|x| std::ptr::eq(*x, e)) {
-                PASSED.set(std::ptr::null());
-            }
+    // the hook that was running here, when this call follows an exception out of it
+    let left = || {
+        let t = RUNNING.get();
+        (!t.is_null() && std::ptr::eq((*t).site, site)).then(|| &*t)
+    };
+    let ahead = || e.site.chain().registered.iter().take_while(|x| x.seq < e.seq).copied();
+    let same = pass.site == site && e.seq > pass.seq;
+    if same && !pass.running {
+        PASS.set(Pass { seq: e.seq, ..pass });
+        let mine = e.own_turn.load(Relaxed) && e.live.load(Relaxed) && !std::ptr::eq(THREW.get(), e);
+        return if mine { own_turn(e, c, addr) } else { 0 };
+    } else if let Some(t) = left().filter(|_| same || ahead().next().is_some()) {
+        RUNNING.set(std::ptr::null());
+        THREW.set(t);
+        if t.own_turn.swap(true, Relaxed) {
+            PASS.set(Pass { site, seq: e.seq, running: false }); // it was on its own turn: the others have had theirs
             return 0;
         }
-        let mark = 0u8;
-        after = mark_entered(site, std::hint::black_box(&mark) as *const u8 as usize);
-        match after {
-            Some(x) if x.threw.load(Relaxed) >= 3 => x.muted.store(true, Relaxed),
-            Some(_) => {}
-            None => {
-                let gone: Vec<_> = called().take_while(|x| !std::ptr::eq(**x, e)).copied().collect();
-                gone.iter().for_each(|x| x.dropped.store(true, Relaxed));
-                if !e.site.threw.load(Relaxed) {
-                    remove(gone[0]); // dropped for a reason of the runtime's own
-                }
-                return call(c, addr, user);
-            }
+        after = Some(t);
+    } else {
+        if !e.live.load(Relaxed) {
+            return 0; // on its way out: removed here, not yet by the runtime
         }
+        THREW.set(std::ptr::null());
+        // the runtime starts with the first it has: it no longer has those ahead of this one
+        ahead().collect::<Vec<_>>().into_iter().for_each(remove);
     }
-    let r = lead(e.site, chain, after, c, addr);
-    PASSED.set(if r == 0 { site } else { std::ptr::null() });
+    let chain = e.site.chain();
+    if chain.run.is_empty() {
+        return if after.is_none() { (e.call)(c, addr, e.user) } else { 0 };
+    }
+    PASS.set(Pass { site, seq: e.seq, running: true });
+    let r = lead(chain, e.site, after, c, addr);
+    PASS.set(if r == 0 { Pass { site, seq: e.seq, running: false } } else { NO_PASS });
+    if r == 0 && e.own_turn.load(Relaxed) && !std::ptr::eq(THREW.get(), e) {
+        return own_turn(e, c, addr);
+    }
+    r
+}
+
+unsafe fn own_turn(e: &'static Entry, c: *mut c_void, addr: u64) -> i32 {
+    let outer = RUNNING.replace(e);
+    let r = (e.call)(c, addr, e.user);
+    RUNNING.set(outer);
+    PASS.set(if r == 0 { Pass { site: e.site, seq: e.seq, running: false } } else { NO_PASS });
     r
 }
 
@@ -306,7 +364,7 @@ pub fn read_first(text: &str) {
     book(|b| {
         for l in text.lines() {
             if let Some((k, a, rest)) = place(l) {
-                b.first.insert((k, a), rest.to_string());
+                b.first.insert((k, a), stable(rest));
             }
         }
     })
@@ -316,7 +374,7 @@ pub fn read_first(text: &str) {
 pub fn read_learned(text: &str) {
     book(|b| {
         for l in text.lines() {
-            let Some((k, a, rest)) = place(l) else { continue };
+            let Some((k, a, rest)) = place(l.strip_prefix("kept\t").unwrap_or(l)) else { continue };
             let Some((what, name)) = rest.split_once('\t') else { continue };
             let mask = match what {
                 "wraps" => WRAPS,
@@ -335,25 +393,36 @@ fn place(l: &str) -> Option<(Kind, u64, &str)> {
     Some((k, a, p.next()?))
 }
 
-/// Every place two mods hook, one line for each mod in the order they run: `<kind> TAB <address> TAB <what> TAB <mod>`.
+/// Every place two mods hook, one line for each mod in the order they run: `<kind> TAB <address> TAB <what> TAB <mod>`. Lines with
+/// `kept` before them are what is known of mods that share no place now (one is switched off), for when they do again.
 pub fn learned_text() -> String {
     book(|b| {
         let mut out = String::from("# Written by Fateloom's hook helper while the game runs: places in the game that two or more mods hook,\n# and what each mod was seen to do there, in the order they run.\n");
+        let mut now = std::collections::BTreeSet::new();
         for ((k, a), s) in &b.sites {
-            let mut last = "";
+            let mut last = usize::MAX;
             for e in &s.chain().run {
-                if e.mod_name == last {
+                if e.mod_at == last {
                     continue;
                 }
-                last = &e.mod_name;
+                last = e.mod_at;
+                now.insert((*k, *a, stable(&e.mod_name)));
                 let m = e.seen.mask.load(Relaxed);
-                let what = if m & TAKES_OVER != 0 { "takes over" } else if m & WRAPS != 0 { "wraps" } else { "watches" };
+                let what = if m & TAKES_OVER != 0 { "takes over" } else if m & WRAPS != 0 { "wraps" } else if m & CALLED != 0 { "watches" } else { "not reached" };
                 out += &format!("{}\t{a:#x}\t{what}\t{}\n", k.word(), e.mod_name);
             }
         }
         for (a, mods) in b.inline.iter().filter(|(_, m)| m.len() > 1) {
             for m in mods {
                 out += &format!("inline\t{a:#x}\tall run\t{m}\n");
+            }
+        }
+        for (at, seen) in b.seen.iter().filter(|(at, _)| !now.contains(*at)) {
+            let m = seen.mask.load(Relaxed);
+            for (bit, what) in [(WRAPS, "wraps"), (TAKES_OVER, "takes over")] {
+                if m & bit != 0 {
+                    out += &format!("kept\t{}\t{:#x}\t{what}\t{}\n", at.0.word(), at.1, at.2);
+                }
             }
         }
         out
@@ -370,6 +439,7 @@ mod tests {
         addr: u64,
         regs: Mutex<Vec<&'static Entry>>,
         ran: Mutex<Vec<String>>,
+        blamed: Mutex<Vec<String>>,
     }
     struct Mod {
         game: &'static Game,
@@ -379,12 +449,18 @@ mod tests {
     }
     impl Game {
         fn new(addr: u64) -> &'static Game {
-            Box::leak(Box::new(Game { addr, regs: Mutex::default(), ran: Mutex::default() }))
+            Box::leak(Box::new(Game { addr, regs: Mutex::default(), ran: Mutex::default(), blamed: Mutex::default() }))
         }
         fn enter(&self) {
             let regs = self.regs.lock().unwrap().clone();
             for e in regs {
-                if unsafe { call(std::ptr::null_mut(), self.addr, e as *const Entry as *mut c_void) } != 0 {
+                let go = || unsafe { call(std::ptr::null_mut(), self.addr, e as *const Entry as *mut c_void) };
+                // EmblemWeave: caught, counted against the registration it called, on to the next (hooks.cpp invoke_site_hook)
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(go)).unwrap_or_else(|_| {
+                    self.blamed.lock().unwrap().push(e.mod_name.clone());
+                    0
+                });
+                if r != 0 {
                     return;
                 }
             }
@@ -392,7 +468,8 @@ mod tests {
         }
         fn hook(&'static self, name: &'static str, what: char) -> &'static Entry {
             let m: &'static Mod = Box::leak(Box::new(Mod { game: self, name, what, inside: AtomicUsize::new(0) }));
-            let e = add(name, Kind::Entry, self.addr, body, m as *const Mod as *mut c_void);
+            let at = self.regs.lock().unwrap().iter().map(|e| e.mod_at + 1).max().unwrap_or(0);
+            let e = add(name, at, Kind::Entry, self.addr, body, m as *const Mod as *mut c_void);
             self.regs.lock().unwrap().push(e);
             e
         }
@@ -421,6 +498,45 @@ mod tests {
                 say(m.name);
                 1
             }
+            // runs the original every other time, replaces it the rest
+            'm' => {
+                let n = m.inside.fetch_add(1, Relaxed);
+                match n % 3 {
+                    0 => {
+                        say(&format!("{}(", m.name));
+                        m.game.enter();
+                        say(")");
+                        1
+                    }
+                    1 => 0,
+                    _ => {
+                        say(m.name);
+                        1
+                    }
+                }
+            }
+            'x' => {
+                say(m.name);
+                std::panic::panic_any(7)
+            }
+            // takes itself off
+            'r' => {
+                say(m.name);
+                let me = m.game.regs.lock().unwrap().iter().copied().find(|e| e.mod_name == m.name).unwrap();
+                remove(me);
+                m.game.regs.lock().unwrap().retain(|e| !std::ptr::eq(*e, me));
+                0
+            }
+            // calls the game's function for a purpose of its own, then lets the game carry on
+            'e' => {
+                if m.inside.swap(1, Relaxed) == 0 {
+                    say(&format!("{}[", m.name));
+                    m.game.enter();
+                    say("]");
+                    m.inside.store(0, Relaxed);
+                }
+                0
+            }
             _ => {
                 say(m.name);
                 0
@@ -443,7 +559,7 @@ mod tests {
         g.hook("watch", '-');
         g.hook("wrap", 'w');
         assert_eq!(g.play(), "take"); // as the runtime alone would do it: nothing is known yet
-        assert_eq!(g.play(), "watch wrap( watch take )");
+        assert_eq!(g.play(), "watch wrap( take )");
         assert_eq!(g.play(), "wrap( watch take )");
         assert_eq!(g.play(), "wrap( watch take )");
         let t = learned_text();
@@ -486,6 +602,90 @@ mod tests {
         remove(a);
         remove(a);
         assert_eq!(g.play(), "b c game");
+    }
+
+    /// Every mix of up to five mods that watch, wrap or take over: once what they do is known, each watcher and wrapper runs exactly
+    /// once a call, and the game or one mod that takes over does the work once.
+    #[test]
+    fn every_mix_gives_everyone_one_turn() {
+        for n in 2..=5u32 {
+            for mix in 0..3u32.pow(n) {
+                let g = Game::new(0x1_0000 * n as u64 + mix as u64);
+                let kinds: Vec<char> = (0..n).map(|i| ['-', 'w', 't'][(mix / 3u32.pow(i) % 3) as usize]).collect();
+                const NAMES: [&str; 5] = ["a", "b", "c", "d", "e"];
+                kinds.iter().zip(NAMES).for_each(|(k, m)| {
+                    g.hook(m, *k);
+                });
+                for _ in 0..2 * n {
+                    g.play();
+                }
+                let ran = g.play();
+                let times = |m: &str| ran.split(' ').filter(|x| x.trim_end_matches('(') == m).count();
+                let work: usize = times("game") + kinds.iter().zip(NAMES).filter(|(k, _)| **k == 't').map(|(_, m)| times(m)).sum::<usize>();
+                assert_eq!(work, 1, "{kinds:?}: {ran}");
+                for (_, m) in kinds.iter().zip(NAMES).filter(|(k, _)| **k != 't') {
+                    assert_eq!(times(m), 1, "{kinds:?}: {ran}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_runs_twice_for_one_call() {
+        // mixed sometimes replaces, so it goes behind watch, and still watch gets one turn when mixed runs the original
+        let g = Game::new(0x70);
+        g.hook("mixed", 'm');
+        g.hook("watch", '-');
+        for _ in 0..3 {
+            g.play();
+        }
+        assert_eq!([g.play(), g.play()], ["watch mixed", "watch mixed( game )"]);
+        // a hook that takes itself off while it runs
+        let g = Game::new(0x71);
+        g.hook("a", 'r');
+        g.hook("b", '-');
+        g.hook("c", '-');
+        assert_eq!([g.play(), g.play()], ["a b c game", "b c game"]);
+        let g = Game::new(0x72);
+        g.hook("a", 'r');
+        g.hook("b", '-');
+        assert_eq!([g.play(), g.play()], ["a b game", "b game"]);
+    }
+
+    #[test]
+    fn a_call_of_the_hooks_own_is_seen_by_all() {
+        let g = Game::new(0x74);
+        g.hook("a", '-');
+        g.hook("own", 'e');
+        g.play(); // not known yet: a misses the inner call once
+        assert_eq!(g.play(), "a own[ a game ] game");
+    }
+
+    #[test]
+    fn a_hook_that_throws_takes_the_blame_itself() {
+        let g = Game::new(0x78);
+        g.hook("a", '-');
+        g.hook("bad", 'x');
+        g.hook("c", '-');
+        for _ in 0..3 {
+            assert_eq!(g.play().replace("a c bad", "a bad c"), "a bad c game");
+        }
+        assert_eq!(*g.blamed.lock().unwrap(), ["a", "bad", "bad"]);
+        // the runtime has dropped it
+        g.regs.lock().unwrap().remove(1);
+        assert_eq!(g.play(), "a c game");
+    }
+
+    #[test]
+    fn a_renumbered_folder_is_the_same_mod_and_what_is_known_is_kept() {
+        read_learned("kept\tentryhook\t0x80\ttakes over\ta/x.dll\nentryhook\t0x81\twraps\tgone/x.dll\n");
+        read_first("entryhook\t0x80\t07-b/x.dll\n");
+        let g = Game::new(0x80);
+        g.hook("01-a/x.dll", 't');
+        g.hook("02-b/x.dll", 't');
+        assert_eq!(g.play(), "02-b/x.dll"); // not known to take over yet, so ahead
+        assert_eq!(g.play(), "02-b/x.dll");
+        assert!(learned_text().contains("kept\tentryhook\t0x81\twraps\tgone/x.dll\n"));
     }
 
     #[test]

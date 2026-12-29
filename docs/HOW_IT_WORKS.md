@@ -113,9 +113,19 @@ The order (`hooks/src/chain.rs`), from what each hook is seen to answer:
 | Next | Always let the game carry on, or not called yet | Loses nothing by going before a replacement |
 | Last | Handled the call without the place being reached again | It hides only another one like it; there the player's choice goes first, then the load order |
 
-Until something is seen, the order is the runtime's own. `hooks_seen.tsv` keeps what was learned for the next start;
-`hooks_first.tsv` holds the player's choices. A midhook that runs the rest of the function itself counts as replacing: the
-lifter gives the site's own function no callout, so the place is not reached again (`recomp/nxrecomp/program.py` lift_function).
+A hook that ran before one that wraps is not run again inside it, so each hook gets one turn for each call. The exception is a hook
+seen to call the function for a purpose of its own and then let the game carry on: the others see that call too.
+
+Until something is seen, the order is the runtime's own, so of two mods that replace the same thing either may win once while the
+helper learns. `hooks_seen.tsv` keeps what was learned for the next start;
+`hooks_first.tsv` holds the player's choices. Both know a mod by its folder's name without a launcher's `NN-` number. A midhook that runs the rest of the function itself counts as replacing: the
+lifter gives the site's own function no callout, so the place is not reached again (`recomp/nxrecomp/program.py` lift_function; EmblemWeave's calls it at a function's
+start, and there it counts as wrapping).
+
+EmblemWeave catches a C++ exception out of a hook, goes on with the next and drops the hook at the third (its `hooks.cpp`
+invoke_site_hook). After its first exception a hook therefore runs from its own registration, so the later ones count against
+the right mod; the first may be logged against another. EmblemWeave's start-up notice about mods at the same place still names
+the runtime's own order.
 
 Not covered: code patches, native Linux code mods (`.so`), and mods that load before the helper (reported).
 `hooks/tests/runtime.rs` runs the built DLL between a made-up runtime and made-up mods; CI runs it on Windows.
