@@ -251,7 +251,8 @@ pub fn norm_build(text: &str) -> Option<String> {
 }
 
 /// The mods below `root` as the runtime finds them: a folder with romfs/, romfslite/, romfs_ext/ or exefs/ is a mod; names
-/// starting with -, _ or . are off; up to four levels down (title ID folders). Sorted by name ignoring case.
+/// starting with -, _ or . are off; up to four levels down (title ID folders; one of a DLC or another game holds no mod of the game).
+/// Sorted by name ignoring case.
 pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
     fn walk(d: &Path, name: &str, depth: u32, out: &mut Vec<(String, PathBuf)>) {
         // the copies Fateloom made (codefix.rs) are not the player's mods
@@ -272,7 +273,7 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
         let mut subs: Vec<_> = rd.flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         subs.sort();
         for s in subs {
-            if s.is_empty() || (crate::host::skips_prefixed() && "-_.".contains(s.chars().next().unwrap())) {
+            if s.is_empty() || (crate::host::skips_prefixed() && "-_.".contains(s.chars().next().unwrap())) || crate::host::other_title(&s) {
                 continue;
             }
             let n = if name.is_empty() { s.clone() } else { format!("{name}/{s}") };

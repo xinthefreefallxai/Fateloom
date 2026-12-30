@@ -17,6 +17,7 @@
 //! - `model`: a table as named objects (records, arrays, strings), for comparing two copies wherever each put things.
 
 pub mod code;
+pub mod copies;
 pub mod folder;
 pub mod hookmod;
 pub mod host;

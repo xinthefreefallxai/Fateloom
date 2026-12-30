@@ -41,10 +41,33 @@ also the string pool.
 **Picks** are saved in `picks.tsv` (format 2): file, sheet, row, column or "whole row"/"added row", and the chosen mod (or
 "Keep both"), with tabs, line breaks and backslashes escaped. A saved pick that answers nothing this time is kept for later.
 
+### Each mod's copy, before the merge
+
+`copies.rs`, run on every copy of a table that takes part:
+
+- **Made for the version before the update.** A table made from 131072's file holds that version's values everywhere the mod changed
+  nothing. Compared with 1.2.0's file, those look like the mod's changes and undo the update. When the older file is at hand, the
+  places where the two versions differ decide: a copy that has the older value in most of them was made from it. Its changes are then
+  worked out against the older file and put on the newer one (a place both changed goes to the mod). This is done for a table only one
+  mod changes too. The older file is the base's copy when the update's RomFS holds only its changed files (`[fs] romfs_patch`), else the
+  one in the folder the player gives. Without either, nothing is checked. A mod made to bring the older values back looks the
+  same as one made from the older file, so its values are not kept.
+- **Patches of data files** (`romfs_ext/<path>.ips`, ObeliskChamber and the Eden family). Their places are byte offsets in the file they
+  were made for, and the game applies them to the merged file, where rows have moved. So each mod's patch is applied to its own copy, or to
+  the game's file, and merged as that mod's copy. The merged mod ships a patch without any change under the same name: of two patches
+  for one file the game uses the winning mod's (`RomfsExt` in ObeliskChamber's `runtime/src/services/fs_romfs.cpp`). A patch can be
+  made for the game's file, the one from before the update, or as an add-on for another mod's file (the winner's, where the game runs
+  it). It is put on each, and the best fit counts: the fewest records that begin or end with a byte that is there already (a tool that
+  compares two files writes none on the right one), then the fewest rows changed. When that is even, it is taken as made for the
+  game's file, and the report says so if the others would give something else.
+- **Files taken out** (`romfs_ext/<path>.stub`). One mod's stub takes a file or folder out whoever has a copy, a merged one too, so the
+  file is not merged and the report names the mod.
+
 **Other files** (models, textures, sound) can't be merged. The report names the copy that wins.
 
 **Not handled yet:** a mod that moves a keyed row to another place keeps it at the game's place (same rows, order differs);
-mods for another game title in the same folder; `romfslite` and `romfs_ext` mods.
+`romfslite` files; `[fs] romfs_ext = false`; mods for a DLC, which the recomps
+lay over that DLC's own files (a folder named by a DLC's ID or another game's is left out, as in their `find_mods`).
 
 ## Where the player plays
 

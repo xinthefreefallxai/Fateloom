@@ -83,6 +83,22 @@ pub fn mod_depth() -> u32 {
     if kind() == Kind::YuzuFamily { 1 } else { 4 }
 }
 
+/// Fortune's Weave's title ID, public with every copy of the game (ObeliskChamber
+/// runtime/games/ObeliskChamber/ObeliskChamber_data.cpp).
+const TITLE_ID: &str = "04007EF01F8AE000";
+
+/// A folder named by the ID of another game, or of one of this game's DLCs: the recomps read nothing below it as a mod of the game
+/// (runtime/src/services/common.cpp find_mods, in all three; ObeliskChamber lays a DLC's mods over that DLC's own files).
+pub fn other_title(folder: &str) -> bool {
+    loads_code_mods() && folder.len() == 16 && folder.bytes().all(|c| c.is_ascii_hexdigit()) && !folder.eq_ignore_ascii_case(TITLE_ID)
+}
+
+/// romfs_ext/ counts: patches of data files (`.ips`) and files taken out (`.stub`). ObeliskChamber (runtime/src/services/fs.cpp
+/// lay_mods) and the yuzu family (src/core/file_sys/patch_manager.cpp ApplyLayeredFS); fefw-recomp and EmblemWeave don't read it.
+pub fn reads_romfs_ext() -> bool {
+    matches!(kind(), Kind::ObeliskChamber | Kind::YuzuFamily)
+}
+
 /// Folders starting with `-`, `_` or `.` are not mods (the recomps' way to set a mod aside; emulators read them all).
 pub fn skips_prefixed() -> bool {
     kind() == Kind::ObeliskChamber || fefw_family()

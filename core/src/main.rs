@@ -669,13 +669,14 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...`
+/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--older <romfs before the update>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...`
 fn merge_folder_cmd(args: &[String]) -> ExitCode {
     use fateloom::folder::{merge_folder, Dump, Outcome};
     let (dump, mods) = (&args[0], &args[1]);
     let (mut out, mut first_wins, mut write, mut all) = (None::<String>, true, true, None);
     let mut dll_dir: Option<String> = None;
     let mut patch: Option<String> = None;
+    let mut older: Option<PathBuf> = None;
     let mut picks: Vec<(String, String, String, String, String)> = Vec::new();
     let mut i = 2;
     while i < args.len() {
@@ -685,6 +686,7 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
             ("--dry-run", _) => { write = false; 1 }
             ("--out", Some(v)) => { out = Some(v.clone()); 2 }
             ("--dll-edits", Some(v)) => { dll_dir = Some(v.clone()); 2 }
+            ("--older", Some(v)) => { older = Some(PathBuf::from(v)); 2 }
             ("--patch", Some(v)) => { patch = Some(v.clone()); 2 }
             ("--all", Some(v)) => { all = Some(v.clone()); 2 }
             ("--pick", Some(v)) => {
@@ -697,7 +699,7 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: fateloom-cli merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...");
+            eprintln!("usage: fateloom-cli merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--older <romfs before the update>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...");
             return ExitCode::from(2);
         }
         i += step;
@@ -726,7 +728,7 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
             .or_else(|| all.clone())
             .or_else(|| saved.iter().rev().find(|p| p.fits(path, sheet, row, what)).map(|p| p.choice.clone()))
     };
-    let rep = match merge_folder(&Dump::new(Path::new(dump), patch.as_deref().map(Path::new)), Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose) {
+    let rep = match merge_folder(&Dump { older, ..Dump::new(Path::new(dump), patch.as_deref().map(Path::new)) }, Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{e}");
@@ -734,6 +736,12 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
         }
     };
     println!("{} mods with RomFS files; {} files in two or more mods", rep.mods.len(), rep.files.len());
+    for n in &rep.notes {
+        println!("  note: {n}");
+    }
+    for (m, f) in &rep.older {
+        println!("  {m}'s {f} was made for the game version before the update: only its own changes are used");
+    }
     for (m, f, why) in &rep.kept_live {
         println!("  {m}'s edit of {f} is left to the game: {why}");
     }
@@ -746,6 +754,7 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
                     println!("    {}|{}|{}|{}: {} -> {} ({how})", f.path, c.sheet, c.row, c.what, c.options.join(" / "), c.chosen);
                 }
             }
+            Outcome::Removed { by } => println!("  removed {}: {} takes it out of the game, so the other mods' copies don't count ({})", f.path, by.join(", "), f.mods.join(", ")),
             Outcome::WholeFile { why, used } => println!("  not merged {} ({}): {why}; the game uses {used}'s", f.path, f.mods.join(", ")),
         }
     }
@@ -761,6 +770,7 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
     let (dump, mods) = (Path::new(&args[0]), Path::new(&args[1]));
     let (mut exe, mut cap, mut out, mut first_wins) = (None::<PathBuf>, None::<PathBuf>, None::<String>, true);
     let mut patch: Option<PathBuf> = None;
+    let mut older: Option<PathBuf> = None;
     let mut run_in: Option<PathBuf> = None;
     // whether the player named the mod priority; without it the merged mod that is there says which it was made for
     let mut said = false;
@@ -773,12 +783,13 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
             ("--exe", Some(v)) => { exe = Some(PathBuf::from(v)); 2 }
             ("--capture-to", Some(v)) => { cap = Some(PathBuf::from(v)); 2 }
             ("--run-in", Some(v)) => { run_in = Some(PathBuf::from(v)); 2 }
+            ("--older", Some(v)) => { older = Some(PathBuf::from(v)); 2 }
             ("--patch", Some(v)) => { patch = Some(PathBuf::from(v)); 2 }
             ("--out", Some(v)) => { out = Some(v.clone()); 2 }
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: fateloom-cli refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--first-wins | --last-wins] [--patch <update romfs>]");
+            eprintln!("usage: fateloom-cli refresh <dump romfs> <mods folder> [--exe <ObeliskChamber.exe>] [--capture-to <folder>] [--run-in <game folder>] [--out <name>] [--first-wins | --last-wins] [--patch <update romfs>] [--older <romfs before the update>]");
             return ExitCode::from(2);
         }
         i += step;
@@ -801,7 +812,7 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
     let cap = cap.unwrap_or_else(|| mods.parent().unwrap_or(Path::new(".")).join("mod_edits_capture"));
     // the capture runs in the game's folder (its ini names the mods and RomFS): the exe's own folder unless --run-in says otherwise
     let run_in = run_in.or_else(|| exe.as_ref().and_then(|e| e.parent().map(Path::to_path_buf))).unwrap_or_else(|| PathBuf::from("."));
-    match refresh(&Dump::new(dump, patch.as_deref()), mods, &out, first_wins, exe.as_deref().map(|e| (e, run_in.as_path())), &cap) {
+    match refresh(&Dump { older, ..Dump::new(dump, patch.as_deref()) }, mods, &out, first_wins, exe.as_deref().map(|e| (e, run_in.as_path())), &cap) {
         Ok(Refresh::NoMerge) => println!("no merged mod ({out}): nothing to do"),
         Ok(Refresh::UpToDate) => println!("{out} is up to date"),
         Ok(Refresh::Recorded) => println!("{out} was made before merges kept a record: recorded the mods as they are now, not made again"),
@@ -907,7 +918,7 @@ fn main() -> ExitCode {
         Some("hooks") if args.len() >= 2 => hooks_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: fateloom-cli info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | sheets <table.bin> | merge <dump.bin> <out.bin> <mod.bin>... [--pick <sheet>|<row>|<column>=<mod.bin>]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
+            eprintln!("usage: fateloom-cli info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | sheets <table.bin> | merge <dump.bin> <out.bin> <mod.bin>... [--pick <sheet>|<row>|<column>=<mod.bin>]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--older <romfs before the update>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
             ExitCode::from(2)
         }
     }

@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::code::find_mods;
+use crate::copies::{copy_of, Ext, NO_CHANGE};
 use crate::merge::{merge_tables, Conflict};
 use crate::sheet::{Body, Sheets};
 use crate::table::Table;
@@ -78,6 +79,8 @@ pub enum Outcome {
     Merged { conflicts: Vec<Conflict> },
     /// Not merged: why, and the mod whose copy the game uses.
     WholeFile { why: String, used: String },
+    /// These mods take the file out of the game (romfs_ext .stub), so no mod's copy counts.
+    Removed { by: Vec<String> },
 }
 
 #[derive(Debug)]
@@ -99,6 +102,10 @@ pub struct FolderReport {
     /// merged file: (mod folder, file, why). Why: its mod.ini says `merge_tables = off`; the edit gave a different file on a second
     /// run; or the code mods' edits of the file build on each other.
     pub kept_live: Vec<(String, String, String)>,
+    /// (mod, file) for each copy made for the game version before the update: only the mod's own changes went into the merge.
+    pub older: Vec<(String, String)>,
+    /// What the player should know about a mod's part in the merge, in words.
+    pub notes: Vec<String>,
 }
 
 /// The game's own RomFS from the dump: the update's folder first when the dump holds only its changed files ([fs] romfs_patch),
@@ -106,11 +113,22 @@ pub struct FolderReport {
 #[derive(Debug, Clone)]
 pub struct Dump {
     pub roots: Vec<PathBuf>,
+    /// The RomFS of the game version before the update, when the player gave one.
+    pub older: Option<PathBuf>,
 }
 
 impl Dump {
     pub fn new(romfs: &Path, patch: Option<&Path>) -> Dump {
-        Dump { roots: patch.into_iter().map(Path::to_path_buf).chain(std::iter::once(romfs.to_path_buf())).collect() }
+        Dump { roots: patch.into_iter().map(Path::to_path_buf).chain(std::iter::once(romfs.to_path_buf())).collect(), older: None }
+    }
+    /// The file as it was before the update, for mods made for that version: from the folder the player gave, else, where the
+    /// update holds only its changed files, the base's copy.
+    pub fn older_copy(&self, rel: &str) -> Option<PathBuf> {
+        if let Some(o) = &self.older {
+            return find_ci(o, rel);
+        }
+        let (base, update) = self.roots.split_last()?;
+        update.iter().find_map(|r| find_ci(r, rel)).and_then(|_| find_ci(base, rel))
     }
     pub fn one(romfs: &Path) -> Dump {
         Dump::new(romfs, None)
@@ -178,6 +196,11 @@ fn mod_dir_named(mods_root: &Path, folder: &str) -> Option<PathBuf> {
     find_mods(mods_root).into_iter().find(|(n, d)| n.eq_ignore_ascii_case(folder) || d.file_name().is_some_and(|f| f.to_string_lossy().eq_ignore_ascii_case(folder))).map(|(_, d)| d)
 }
 
+/// The mod holds data files the merge looks at.
+pub fn has_data(dir: &Path) -> bool {
+    dir.join("romfs").is_dir() || (crate::host::reads_romfs_ext() && dir.join("romfs_ext").is_dir())
+}
+
 fn romfs_on(dir: &Path) -> bool {
     part_on(dir, "romfs")
 }
@@ -217,6 +240,19 @@ pub fn merge_state(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: 
                 out.push(format!("file\t{name}\t{f}\t{what}"));
             }
         }
+        if r && crate::host::reads_romfs_ext() {
+            let ext = d.join("romfs_ext");
+            let mut files = Vec::new();
+            files_below(&ext, "", &mut files);
+            for f in files {
+                let low = f.to_ascii_lowercase();
+                if low.ends_with(".stub") {
+                    out.push(format!("ext\t{name}\t{f}\tremoved"));
+                } else if low.ends_with(".ips") {
+                    out.push(format!("ext\t{name}\t{f}\t{}", fs::read(ext.join(&f)).map(|b| dll_fingerprint(&b)).unwrap_or_else(|_| "missing".into())));
+                }
+            }
+        }
         let ex = d.join("exefs");
         if e && ex.is_dir() {
             let mut files = Vec::new();
@@ -246,6 +282,30 @@ pub fn merge_state(dump_romfs: &Dump, mods_root: &Path, out_name: &str, merged: 
     }
     for f in merged {
         out.push(format!("dump\t{f}\t{}", dump_romfs.find(f).map(|p| meta(&p)).unwrap_or_else(|| "missing".into())));
+    }
+    // tables an update may have changed: one mod's older copy is enough to weave them
+    if let Some(d) = &dump_romfs.older {
+        out.push(format!("older-romfs\t{}", d.display()));
+    }
+    let mut tables: Vec<String> = out
+        .iter()
+        .filter_map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            let f = c.get(2)?.to_ascii_lowercase();
+            match c[0] {
+                "file" => Some(f),
+                "ext" => f.strip_suffix(".ips").map(String::from),
+                _ => None,
+            }
+        })
+        .filter(|f| f.ends_with(".bin"))
+        .collect();
+    tables.sort();
+    tables.dedup();
+    for f in tables {
+        if let Some(p) = dump_romfs.older_copy(&f) {
+            out.push(format!("older\t{f}\t{}\t{}", meta(&p), dump_romfs.find(&f).map(|p| meta(&p)).unwrap_or_else(|| "missing".into())));
+        }
     }
     out.sort();
     out
@@ -277,6 +337,9 @@ pub fn changed_since_merge(dump_romfs: &Dump, mods_root: &Path, out_name: &str, 
             ("mod", false) => format!("{} was added or switched ({}, {})", c[1], c.get(2).unwrap_or(&""), c.get(3).unwrap_or(&"")),
             ("code", _) => format!("{}'s code mod or its settings changed", c[1]),
             ("file", _) => format!("{}'s file {} changed", c[1], c.get(2).unwrap_or(&"")),
+            ("ext", _) => format!("{}'s romfs_ext file {} changed", c[1], c.get(2).unwrap_or(&"")),
+            ("older", _) => format!("the game's {} or its older version changed", c[1]),
+            ("older-romfs", _) => "the folder set for the older game version changed".to_string(),
             ("dump", _) => format!("the game's {} changed", c[1]),
             ("order", _) => "the setting for which mod wins a file changed".to_string(),
             ("program", _) => "the program you play on changed".to_string(),
@@ -363,6 +426,36 @@ pub fn read_picks(out_root: &Path) -> Vec<SavedPick> {
         .collect()
 }
 
+/// Mods in a folder named by a DLC's ID or another game's (`find_mods` leaves them out).
+fn other_titles(mods_root: &Path) -> Vec<String> {
+    fn walk(d: &Path, name: &str, depth: u32, below: bool, out: &mut Vec<String>) {
+        if depth > 0 && ["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| d.join(k).is_dir()) {
+            if below {
+                out.push(name.to_string());
+            }
+            return;
+        }
+        if depth >= crate::host::mod_depth() {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(d) else { return };
+        for e in rd.flatten().filter(|e| e.path().is_dir()) {
+            let s = e.file_name().to_string_lossy().into_owned();
+            if s.starts_with(['-', '_', '.']) {
+                continue;
+            }
+            let n = if name.is_empty() { s.clone() } else { format!("{name}/{s}") };
+            walk(&e.path(), &n, depth + 1, below || crate::host::other_title(&s), out);
+        }
+    }
+    let mut out = Vec::new();
+    if crate::host::loads_code_mods() {
+        walk(mods_root, "", 0, false, &mut out);
+    }
+    out.sort();
+    out
+}
+
 /// A mod's name as the load order sorts it: inside a title ID folder, its own name.
 fn order_name(name: &str) -> &str {
     let parts: Vec<&str> = name.split('/').collect();
@@ -442,7 +535,7 @@ pub fn merge_folder(
         return Err(format!("{} looks like a single mod or the game's own folder, not the folder your mods are in", mods_root.display()));
     }
     let mut mods: Vec<(String, PathBuf)> =
-        find_mods(mods_root).into_iter().filter(|(n, d)| n != out_name && !d.join(MARKER).is_file() && d.join("romfs").is_dir() && romfs_on(d)).collect();
+        find_mods(mods_root).into_iter().filter(|(n, d)| n != out_name && !d.join(MARKER).is_file() && has_data(d) && romfs_on(d)).collect();
     // fefw-recomp and EmblemWeave sort the whole folder path (title folder included); the others the mod's own name
     let key = |n: &str| -> String { if crate::host::fefw_family() { n.to_string() } else { order_name(n).to_string() } };
     mods.sort_by(|a, b| crate::host::order_by(first_wins, &key(&a.0), &key(&b.0)));
@@ -452,7 +545,14 @@ pub fn merge_folder(
     let mut rep = FolderReport { mods: mods.iter().map(|(n, _)| n.clone()).collect(), ..Default::default() };
     // lower-case path -> (spelling, mods with a copy in winning order)
     let mut by_path: BTreeMap<String, (String, Vec<usize>)> = BTreeMap::new();
+    let mut ext = Ext::default();
     for (i, (_, d)) in mods.iter().enumerate() {
+        if crate::host::reads_romfs_ext() {
+            let mut files = Vec::new();
+            files_below(&d.join("romfs_ext"), "", &mut files);
+            files.sort();
+            ext.add(i, &d.join("romfs_ext"), &files);
+        }
         let mut files = Vec::new();
         files_below(&d.join("romfs"), "", &mut files);
         for f in files {
@@ -461,6 +561,14 @@ pub fn merge_folder(
                 e.1.push(i);
             }
         }
+    }
+    // files a mod only patches
+    for lower in ext.ips.keys() {
+        by_path.entry(lower.clone()).or_insert_with(|| (dump_romfs.spell(lower), Vec::new()));
+    }
+    let others = other_titles(mods_root);
+    if !others.is_empty() {
+        rep.notes.push(format!("Not part of the merge, as they are for a DLC or another game: {}", others.join(", ")));
     }
     let out_root = mods_root.join(out_name);
     if write && out_root.exists() && !out_root.join(MARKER).is_file() {
@@ -547,37 +655,122 @@ pub fn merge_folder(
         }
     }
     let mut absorbed: Vec<String> = Vec::new();
+    let mut removed: BTreeMap<String, usize> = BTreeMap::new();
     // merged files, written once every file is merged (a failure part-way leaves the last merge as it was)
     let mut pending: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    // files whose mods' patches are in the merged copy
+    let mut pending_ext: Vec<String> = Vec::new();
     for (lower, (path, idx)) in by_path {
         let mut file_dlls: Vec<&DllEdit> = dlls.iter().filter(|e| e.key.trim_start_matches('/').eq_ignore_ascii_case(&lower)).collect();
         file_dlls.sort_by(|a, b| b.order.cmp(&a.order));
-        if idx.len() + file_dlls.len() < 2 {
-            continue;
-        }
+        // every mod with a copy or a patch of the file, in winning order
+        let ips = ext.ips.get(&lower).map(Vec::as_slice).unwrap_or_default();
+        let ips_of = |i: usize| ips.iter().find(|(k, _)| *k == i).map(|(_, p)| p.as_path());
+        let mut part: Vec<usize> = idx.iter().copied().chain(ips.iter().map(|(k, _)| *k)).collect();
+        part.sort();
+        part.dedup();
+        let own = |i: usize| idx.contains(&i).then(|| find_ci(&mods[i].1.join("romfs"), &path)).flatten();
         // (two DLLs of one mod are told apart by their file names, so a pick belongs to one of them)
         let mut names: Vec<String> = file_dlls
             .iter()
             .map(|e| if file_dlls.iter().filter(|x| x.folder == e.folder).count() > 1 { format!("{}/{} (DLL)", e.folder, e.dll) } else { format!("{} (DLL)", e.folder) })
             .collect();
-        let mut copies: Vec<PathBuf> = file_dlls.iter().map(|e| e.copy(dll_edits.unwrap()).unwrap()).collect();
-        names.extend(idx.iter().map(|&i| mods[i].0.clone()));
-        copies.extend(idx.iter().map(|&i| find_ci(&mods[i].1.join("romfs"), &path).unwrap()));
+        let gone = ext.removed_by(&lower);
+        if !gone.is_empty() {
+            // taken out of the game whoever has a copy, so a merged one would go too
+            names.extend(part.iter().filter(|i| !gone.contains(i)).map(|&i| mods[i].0.clone()));
+            if !names.is_empty() {
+                let by: Vec<String> = gone.iter().map(|&i| mods[i].0.clone()).collect();
+                if !lower.ends_with(".bin") {
+                    *removed.entry(by.join(" and ")).or_insert(0usize) += 1;
+                    continue;
+                }
+                rep.files.push(FileClash { path, mods: names.into_iter().chain(by.iter().cloned()).collect(), outcome: Outcome::Removed { by } });
+            }
+            continue;
+        }
+        let bytes = |p: Option<PathBuf>| p.and_then(|p| fs::read(p).ok());
+        // the table as it was before the game's update, where that changed it
+        let is_bin = lower.ends_with(".bin");
+        let (mut game, mut old) = (None, None);
+        if is_bin {
+            old = bytes(dump_romfs.older_copy(&path));
+            if old.is_some() || part.len() + file_dlls.len() >= 2 {
+                game = bytes(dump_romfs.find(&path));
+            }
+            old = old.filter(|o| game.as_ref().is_some_and(|g| g != o && Table::looks_like(g)));
+        }
+        let lone = part.len() + file_dlls.len() < 2;
+        if lone && (old.is_none() || part.is_empty()) {
+            continue;
+        }
+        if game.is_none() {
+            game = bytes(dump_romfs.find(&path));
+        }
         // not merged: the winning data mod's file (or the game's), with every DLL edit run on top at start as before
         let used = idx.first().map(|&i| mods[i].0.clone()).unwrap_or_else(|| "the game".into())
+            + if ips.is_empty() { "" } else { " (with a mod's patch on top, which may hit the wrong place)" }
             + if file_dlls.is_empty() { "" } else { " (code mods' edits on top)" };
-        let whole = |why: String| FileClash { path: path.clone(), mods: names.clone(), outcome: Outcome::WholeFile { why, used: used.clone() } };
-        let read = |p: &Path| fs::read(p).ok().and_then(|b| Table::read(&b).ok());
-        let Some(base) = dump_romfs.find(&path).and_then(|p| read(&p)) else {
-            let why = if dump_romfs.find(&path).is_some() { "not a data table" } else { "not in the game (added by the mods)" };
-            rep.files.push(whole(why.into()));
+        let every: Vec<String> = names.iter().cloned().chain(part.iter().map(|&i| mods[i].0.clone())).collect();
+        let whole = |why: String| FileClash { path: path.clone(), mods: every.clone(), outcome: Outcome::WholeFile { why, used: used.clone() } };
+        let Some((game, base)) = game.as_ref().and_then(|g| Table::read(g).ok().map(|t| (g, t))) else {
+            if !lone {
+                let why = if game.is_some() { "not a data table" } else { "not in the game (added by the mods)" };
+                rep.files.push(whole(why.into()));
+            }
             continue;
         };
-        let tables: Option<Vec<Table>> = copies.iter().map(|p| read(p)).collect();
-        let Some(tables) = tables else {
-            rep.files.push(whole("a mod's copy is not a data table".into()));
+        let mut tables: Vec<Table> = Vec::new();
+        let mut why_not = None;
+        for e in &file_dlls {
+            match bytes(e.copy(dll_edits.unwrap())).and_then(|b| Table::read(&b).ok()) {
+                Some(t) => tables.push(t),
+                None => why_not = Some("a mod's copy is not a data table".to_string()),
+            }
+        }
+        let (mut older, mut notes) = (Vec::new(), Vec::new());
+        let first = idx.first().and_then(|&w| own(w).map(|p| (mods[w].0.as_str(), p)));
+        let copy = |i: usize| copy_of(own(i).as_deref(), ips_of(i), game, old.as_deref(), first.as_ref().map(|(n, p)| (*n, p.as_path())));
+        // (several at a time: bringing a big table over takes a while)
+        let at_once = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let mut copies = Vec::new();
+        for some in part.chunks(at_once) {
+            std::thread::scope(|s| {
+                let runs: Vec<_> = some.iter().map(|&i| s.spawn({ let copy = &copy; move || copy(i) })).collect();
+                copies.extend(runs.into_iter().map(|r| r.join().unwrap_or_else(|p| std::panic::resume_unwind(p))));
+            });
+        }
+        for (&i, c) in part.iter().zip(copies) {
+            let name = &mods[i].0;
+            match c {
+                Ok(c) => {
+                    if c.older {
+                        older.push((name.clone(), path.clone()));
+                    }
+                    if let Some(o) = c.unsure {
+                        notes.push(format!("{name}'s patch of {path} could also be made for {o}, where it changes something else. Fateloom took it as made for the game's own table. Check in game that it does what it should."));
+                    }
+                    names.push(name.clone());
+                    tables.push(c.table);
+                }
+                Err(e) if !idx.contains(&i) => {
+                    if !lone {
+                        notes.push(format!("{name}'s patch of {path} was left out: {e}."));
+                    }
+                }
+                Err(e) => why_not = Some(e),
+            }
+        }
+        if let Some(why) = why_not {
+            if !lone || old.is_some() {
+                rep.files.push(whole(why));
+            }
             continue;
-        };
+        }
+        if lone && older.is_empty() {
+            rep.notes.extend(notes);
+            continue;
+        }
         let named: Vec<(String, Table)> = names.iter().cloned().zip(tables).collect();
         let (acc, conflicts) = match merge_tables(&base, &named, &|sheet: &str, row: &str, what: &str| pick(&path, sheet, row, what)) {
             Ok(r) => r,
@@ -586,8 +779,13 @@ pub fn merge_folder(
                 continue;
             }
         };
+        rep.older.extend(older);
+        rep.notes.extend(notes);
         if write {
             pending.push((out_root.join("romfs").join(&path), acc.write()));
+            if !ips.is_empty() {
+                pending_ext.push(format!("{path}.ips"));
+            }
             // the game skips these DLL edits of this file from now on: the merged copy holds them
             for e in &file_dlls {
                 absorbed.push(format!("{}\t{}\t{}\t{}\n", e.folder, e.dll, e.key, e.fingerprint));
@@ -595,13 +793,18 @@ pub fn merge_folder(
         }
         rep.files.push(FileClash { path, mods: names, outcome: Outcome::Merged { conflicts } });
     }
+    for (by, n) in removed {
+        rep.notes.push(format!("{by} takes {n} file(s) out of the game that other mods have too (models, textures, sound...), so nobody's copy of them is used."));
+    }
     if write && !pending.is_empty() {
-        swap_in(&out_root, pending, &mut rep.written)?;
+        swap_in(&out_root, pending, &pending_ext, &mut rep.written)?;
     } else if write && out_root.join(MARKER).is_file() {
         // nothing to merge any more: the old merged files go (the folder and its marker stay, so the record says why)
         let _ = fs::remove_file(out_root.join(DLL_EDITS));
         fs::write(out_root.join(INPUTS), "# merge stopped part-way\nincomplete\n").map_err(|e| e.to_string())?;
-        fs::remove_dir_all(out_root.join("romfs")).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| e.to_string())?;
+        for d in ["romfs", "romfs_ext"] {
+            fs::remove_dir_all(out_root.join(d)).or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| e.to_string())?;
+        }
     }
     if write && !rep.written.is_empty() {
         let mut note = String::from("Made by Fateloom from these mods' RomFS clashes (winner first). Run it again after changing your mods.\n");
@@ -643,8 +846,9 @@ pub fn merge_folder(
 }
 
 /// Writes the merged files into `romfs.new` inside the merged mod (no program loads that name), then swaps it for `romfs`. A write
-/// that fails (a full disk, a file the game or a virus scanner holds) leaves the last merge as it was.
-fn swap_in(out_root: &Path, pending: Vec<(PathBuf, Vec<u8>)>, written: &mut Vec<PathBuf>) -> Result<(), String> {
+/// that fails (a full disk, a file the game or a virus scanner holds) leaves the last merge as it was. `patched`: files that get a
+/// patch that changes nothing beside them (copies.rs `NO_CHANGE`).
+fn swap_in(out_root: &Path, pending: Vec<(PathBuf, Vec<u8>)>, patched: &[String], written: &mut Vec<PathBuf>) -> Result<(), String> {
     let (live, new, old) = (out_root.join("romfs"), out_root.join("romfs.new"), out_root.join("romfs.old"));
     if !out_root.join(MARKER).is_file() {
         // a first merge that stops part-way must still be known as ours (cleared next time) and as not finished (the game leaves
@@ -670,6 +874,15 @@ fn swap_in(out_root: &Path, pending: Vec<(PathBuf, Vec<u8>)>, written: &mut Vec<
         }
         finals.push(dst);
     }
+    // the mods' patches must not run on a merged file, so these are there before the files are, and those of the last merge go after
+    let ext = out_root.join("romfs_ext");
+    for f in patched {
+        let p = ext.join(f);
+        if let Err(e) = fs::create_dir_all(p.parent().unwrap()).and_then(|_| fs::write(&p, NO_CHANGE)) {
+            let _ = gone(&new);
+            return Err(format!("{}: {e} (the last merged mod is left as it was)", p.display()));
+        }
+    }
     // from here the record changes: if this stops part-way, the game must run every DLL edit itself again (no list), and the next
     // refresh must see a changed record (not a missing one, which is taken as an older merge and only recorded)
     let _ = fs::remove_file(out_root.join(DLL_EDITS));
@@ -684,6 +897,14 @@ fn swap_in(out_root: &Path, pending: Vec<(PathBuf, Vec<u8>)>, written: &mut Vec<
         let _ = fs::rename(&old, &live);
         let _ = gone(&new);
         return Err(format!("{}: {e} (the last merged mod is left as it was; weave again)", live.display()));
+    }
+    let mut had = Vec::new();
+    files_below(&ext, "", &mut had);
+    if patched.is_empty() {
+        gone(&ext).map_err(|e| format!("{}: {e} (some mods' data patches may not run; weave again)", ext.display()))?;
+    }
+    for f in had.iter().filter(|f| !patched.is_empty() && !patched.iter().any(|p| p.eq_ignore_ascii_case(f))) {
+        fs::remove_file(ext.join(f)).map_err(|e| format!("{}: {e} (a mod's data patch may not run; weave again)", ext.join(f).display()))?;
     }
     let _ = gone(&old);
     written.extend(finals);
@@ -768,6 +989,18 @@ pub fn refresh(dump_romfs: &Dump, mods_root: &Path, out_name: &str, first_wins: 
         write_inputs(dump_romfs, mods_root, out_name, &merged, "yes", first_wins)?;
         return Ok(Refresh::Recorded);
     }
+    // the older game version's folder the merge was made with, when this call names none: without it the update would be undone again
+    let mut dump = dump_romfs.clone();
+    if dump.older.is_none() {
+        let text = fs::read_to_string(out_root.join(INPUTS)).unwrap_or_default();
+        if let Some(p) = text.lines().find_map(|l| l.strip_prefix("older-romfs\t")).map(PathBuf::from) {
+            if !p.is_dir() {
+                return Err(format!("the merge was made with the older game version's files in {}, which are not there now: say where they are", p.display()));
+            }
+            dump.older = Some(p);
+        }
+    }
+    let dump_romfs = &dump;
     // never empty a folder inside the mods folder (a mod's own folder could pass the checks below)
     if inside_mods(capture_dir, mods_root) {
         return Err(format!("{} is inside the mods folder: capture code mods' edits somewhere else", capture_dir.display()));
@@ -922,6 +1155,150 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn put(p: PathBuf, b: &[u8]) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, b).unwrap();
+    }
+
+    fn values(p: &Path) -> Vec<(String, u32)> {
+        let t = Table::read(&fs::read(p).unwrap()).unwrap();
+        row_keys(&t).into_iter().enumerate().map(|(i, k)| (k, row_value(&t, i))).collect()
+    }
+
+    /// The patch that makes `to` of `from` (same length).
+    fn ips(from: &[u8], to: &[u8]) -> Vec<u8> {
+        let mut b = b"PATCH".to_vec();
+        for i in (0..from.len()).filter(|&i| from[i] != to[i]) {
+            b.extend_from_slice(&(i as u32).to_be_bytes()[1..]);
+            b.extend_from_slice(&[0, 1, to[i]]);
+        }
+        b.extend_from_slice(b"EOF");
+        b
+    }
+
+    #[test]
+    fn mods_made_before_the_update_keep_the_updates_changes() {
+        let dir = std::env::temp_dir().join(format!("fateloom_older_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (base, update, mods) = (dir.join("romfs"), dir.join("update"), dir.join("mods"));
+        let old = [(1, "A", 7), (2, "B", 3), (3, "C", 9), (4, "D", 1)];
+        put(base.join("GameData/T.bin"), &row_table(&old).write());
+        put(base.join("GameData/U.bin"), &row_table(&old).write());
+        put(base.join("GameData/V.bin"), &row_table(&old).write());
+        // the update changes B and D of T and U; V is as before
+        let new = [(1, "A", 7), (2, "B", 4), (3, "C", 9), (4, "D", 2)];
+        put(update.join("GameData/T.bin"), &row_table(&new).write());
+        put(update.join("GameData/U.bin"), &row_table(&new).write());
+        put(mods.join("Old/romfs/GameData/T.bin"), &row_table(&[(1, "A", 70), old[1], old[2], old[3]]).write());
+        put(mods.join("New/romfs/GameData/T.bin"), &row_table(&[new[0], new[1], (3, "C", 90), new[3]]).write());
+        // no other mod changes U and V: U is woven to keep the update's changes, V needs nothing
+        put(mods.join("Old/romfs/GameData/U.bin"), &row_table(&[(1, "A", 71), old[1], old[2], old[3]]).write());
+        put(mods.join("Old/romfs/GameData/V.bin"), &row_table(&[(1, "A", 72), old[1], old[2], old[3]]).write());
+        put(mods.join("New/romfs/GameData/V.txt"), b"x");
+        let dump = Dump::new(&base, Some(&update));
+        let rep = merge_folder(&dump, &mods, "00-Merged", true, true, None, &|_, _, _, _| None).unwrap();
+        assert_eq!(rep.older, [("Old".to_string(), "GameData/T.bin".to_string()), ("Old".to_string(), "GameData/U.bin".to_string())]);
+        let v = |f: &str| values(&mods.join("00-Merged/romfs/GameData").join(f)).into_iter().map(|x| x.1).collect::<Vec<_>>();
+        assert_eq!(rep.written.len(), 2);
+        assert_eq!(v("T.bin"), [70, 4, 90, 2]);
+        assert_eq!(v("U.bin"), [71, 4, 9, 2]);
+        assert!(rep.files.iter().all(|f| matches!(&f.outcome, Outcome::Merged { conflicts } if conflicts.is_empty())));
+        assert_eq!(changed_since_merge(&dump, &mods, "00-Merged", true), None);
+        // a table only one mod has, changed by an update after the weave, is out of date too
+        put(update.join("GameData/V.bin"), &row_table(&new).write());
+        assert!(changed_since_merge(&dump, &mods, "00-Merged", true).is_some());
+        fs::remove_file(update.join("GameData/V.bin")).unwrap();
+        // a full dump of the update and the older version's folder given by hand do the same
+        let full = Dump { older: Some(base.clone()), ..Dump::one(&update) };
+        let rep = merge_folder(&full, &mods, "00-Merged", true, true, None, &|_, _, _, _| None).unwrap();
+        assert_eq!(rep.older.len(), 2);
+        assert_eq!(v("T.bin"), [70, 4, 90, 2]);
+        // refresh finds the older folder in the record
+        put(mods.join("Extra/romfs/GameData/T.bin"), &row_table(&[new[0], new[1], new[2], new[3], (8, "X", 8)]).write());
+        assert!(matches!(refresh(&Dump::one(&update), &mods, "00-Merged", true, None, Path::new("/nonexistent-capture")).unwrap(), Refresh::Remade { .. }));
+        assert_eq!(v("T.bin"), [70, 4, 90, 2, 8]);
+        // a change of the older folder's table makes the merge out of date
+        put(base.join("GameData/T.bin"), &row_table(&[old[0], old[1], old[2], old[3], (9, "Z", 1)]).write());
+        assert!(changed_since_merge(&full, &mods, "00-Merged", true).unwrap().contains("older version"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_data_patch_is_woven_in_and_not_run_again() {
+        let dir = std::env::temp_dir().join(format!("fateloom_ext_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (dump, mods) = (dir.join("romfs"), dir.join("mods"));
+        let v = [(1, "A", 7), (2, "B", 3), (3, "C", 9), (4, "D", 1)];
+        let game = row_table(&v).write();
+        put(dump.join("GameData/T.bin"), &game);
+        put(dump.join("GameData/U.bin"), &game);
+        put(dump.join("GameData/Pic.dat"), b"abc");
+        // Adds puts a row in front; Patch sets D by its place in the game's file; Other sets C the same way
+        put(mods.join("Adds/romfs/GameData/T.bin"), &row_table(&[(9, "N", 5), v[0], v[1], v[2], v[3]]).write());
+        put(mods.join("Patch/romfs_ext/gamedata/t.bin.ips"), &ips(&game, &row_table(&[v[0], v[1], v[2], (4, "D", 11)]).write()));
+        put(mods.join("Other/romfs_ext/GameData/T.bin.ips"), &ips(&game, &row_table(&[v[0], v[1], (3, "C", 99), v[3]]).write()));
+        // a patch of a file nobody else has needs no merge; one of a picture another mod replaces is only named
+        put(mods.join("Patch/romfs_ext/GameData/U.bin.ips"), &ips(&game, &row_table(&[v[0], v[1], v[2], (4, "D", 11)]).write()));
+        put(mods.join("Patch/romfs_ext/GameData/Pic.dat.ips"), b"PATCHEOF");
+        put(mods.join("Adds/romfs/GameData/Pic.dat"), b"new");
+        let d = Dump::one(&dump);
+        let run = || merge_folder(&d, &mods, "00-Merged", true, true, None, &|_, _, _, _| None).unwrap();
+        let rep = run();
+        assert_eq!(rep.files.len(), 2);
+        assert_eq!(rep.files.iter().find(|f| f.path.ends_with("T.bin")).unwrap().mods, ["Adds", "Other", "Patch"]);
+        assert!(matches!(&rep.files.iter().find(|f| f.path.ends_with("Pic.dat")).unwrap().outcome, Outcome::WholeFile { used, .. } if used.contains("Adds (with a mod's patch on top")));
+        let t = mods.join("00-Merged/romfs/GameData/T.bin");
+        assert_eq!(values(&t).iter().map(|x| x.1).collect::<Vec<_>>(), [5, 7, 3, 99, 11]);
+        // the merged mod's own patch of the file wins over the mods' and changes nothing
+        assert_eq!(fs::read(mods.join("00-Merged/romfs_ext/GameData/T.bin.ips")).unwrap(), NO_CHANGE);
+        assert!(!mods.join("00-Merged/romfs_ext/GameData/U.bin.ips").exists());
+        assert_eq!(changed_since_merge(&d, &mods, "00-Merged", true), None);
+        // a patch that can't be read is left out, and still kept off the merged file
+        put(mods.join("Patch/romfs_ext/gamedata/t.bin.ips"), b"junk");
+        assert!(changed_since_merge(&d, &mods, "00-Merged", true).unwrap().contains("Patch"));
+        let rep = run();
+        assert!(rep.notes.iter().any(|n| n.contains("Patch") && n.contains("left out")));
+        assert_eq!(values(&t)[4].1, 1);
+        // with the patches gone, so is ours
+        fs::remove_dir_all(mods.join("Patch/romfs_ext")).unwrap();
+        fs::remove_dir_all(mods.join("Other/romfs_ext")).unwrap();
+        put(mods.join("Other/romfs/GameData/T.bin"), &row_table(&[(1, "A", 8), v[1], v[2], v[3]]).write());
+        run();
+        assert!(!mods.join("00-Merged/romfs_ext").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_removed_file_and_other_titles_are_not_merged() {
+        let dir = std::env::temp_dir().join(format!("fateloom_stub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (dump, mods) = (dir.join("romfs"), dir.join("mods"));
+        let v = [(1, "A", 7), (2, "B", 3)];
+        for f in ["T", "U", "W"] {
+            put(dump.join(format!("GameData/{f}.bin")), &row_table(&v).write());
+            put(mods.join(format!("M1/romfs/GameData/{f}.bin")), &row_table(&[(1, "A", 8), v[1]]).write());
+        }
+        put(mods.join("M2/romfs/GameData/T.bin"), &row_table(&[v[0], (2, "B", 4)]).write());
+        put(mods.join("Takes/romfs_ext/GameData/T.bin.stub"), b"");
+        put(mods.join("Takes/romfs_ext/GameData/U.bin.stub"), b"");
+        // a DLC's folder and another game's: the game lays neither over its own files; its own title folder counts
+        put(mods.join("04007EF01F8AF001/Dlc/romfs/GameData/W.bin"), &row_table(&[v[0], (2, "B", 5)]).write());
+        put(mods.join("contents/0123456789abcdef/Else/romfs/GameData/W.bin"), &row_table(&[v[0], (2, "B", 6)]).write());
+        put(mods.join("contents/04007ef01f8ae000/M3/romfs/GameData/W.bin"), &row_table(&[v[0], (2, "B", 7)]).write());
+        let rep = merge_folder(&Dump::one(&dump), &mods, "00-Merged", true, true, None, &|_, _, _, _| None).unwrap();
+        for (f, m) in [("GameData/T.bin", vec!["M1", "M2", "Takes"]), ("GameData/U.bin", vec!["M1", "Takes"])] {
+            let x = rep.files.iter().find(|x| x.path == f).unwrap();
+            assert_eq!(x.mods, m);
+            assert!(matches!(&x.outcome, Outcome::Removed { by } if by == &["Takes"]));
+        }
+        assert_eq!(rep.written.len(), 1);
+        assert_eq!(rep.files.iter().find(|x| x.path == "GameData/W.bin").unwrap().mods, ["M1", "contents/04007ef01f8ae000/M3"]);
+        assert_eq!(values(&rep.written[0])[1].1, 7);
+        assert_eq!(rep.notes.len(), 1);
+        assert!(rep.notes[0].contains("Dlc") && rep.notes[0].contains("Else"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn picks_keep_names_with_tabs_and_line_breaks() {
         let dir = std::env::temp_dir().join(format!("fateloom_picks_{}", std::process::id()));
@@ -955,14 +1332,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let live = dir.join("romfs");
         let mut w = Vec::new();
-        swap_in(&dir, vec![(live.join("GameData/a.bin"), b"one".to_vec()), (live.join("GameData/b.bin"), b"b".to_vec())], &mut w).unwrap();
+        swap_in(&dir, vec![(live.join("GameData/a.bin"), b"one".to_vec()), (live.join("GameData/b.bin"), b"b".to_vec())], &[], &mut w).unwrap();
         assert!(dir.join(MARKER).is_file());
-        swap_in(&dir, vec![(live.join("GameData/a.bin"), b"two".to_vec())], &mut w).unwrap();
+        swap_in(&dir, vec![(live.join("GameData/a.bin"), b"two".to_vec())], &[], &mut w).unwrap();
         assert_eq!(fs::read(live.join("GameData/a.bin")).unwrap(), b"two");
         assert!(!live.join("GameData/b.bin").exists());
         assert!(!dir.join("romfs.new").exists() && !dir.join("romfs.old").exists());
         // a file that can't be written leaves the last merge as it was
-        let e = swap_in(&dir, vec![(live.join("GameData/a.bin"), b"three".to_vec()), (dir.join("elsewhere.bin"), b"x".to_vec())], &mut w).unwrap_err();
+        let e = swap_in(&dir, vec![(live.join("GameData/a.bin"), b"three".to_vec()), (dir.join("elsewhere.bin"), b"x".to_vec())], &[], &mut w).unwrap_err();
         assert!(e.contains("left as it was"));
         assert_eq!(fs::read(live.join("GameData/a.bin")).unwrap(), b"two");
         assert!(!dir.join("romfs.new").exists());

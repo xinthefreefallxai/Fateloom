@@ -7,6 +7,8 @@
    - ObeliskChamber: use **Fill from ObeliskChamber.ini**.
    - fefw-recomp and EmblemWeave: use **Fill from fefw.ini**.
 4. Set the game's RomFS folder from your own copy of the game. In the Eden family, right-click the game, then **Dump RomFS**.
+   - If a game update changed tables, mods made before it can undo the update. When you also have the game files from before the
+     update, set them under **Romfs of the game version before the update**. If you filled in **Update romfs**, Fateloom already has them.
 5. Press **Read mods** and look through the pages:
    - **Data tables** lists every table two or more mods change, and every place where they disagree: the same value set two
      ways, a row one mod removes and another changes, or the same new row added in different ways. Each place shows every
@@ -65,6 +67,14 @@ Fateloom warns you when a mod's name would sort past the merged mod, since that 
 What merges and what doesn't:
 - Tables (`GameData/*.bin`) are compared row by row against the game's own copy. Every row that only one mod changes or adds
   is kept.
+- A table made for the game version before the update keeps only the mod's own changes, so the update's other changes stay. Where both changed the same value,
+  the mod's is used. This needs the
+  game files from before the update (step 4). Fateloom weaves such a table even when only one mod changes it.
+- Small patches of data files (`romfs_ext`, `.ips`) are woven in like any other change. Fateloom says so when it
+  can't tell which copy of the table a patch was made for. This is for ObeliskChamber and the Eden family.
+- When a mod takes a file out of the game (`romfs_ext`, `.stub`), no mod's copy of it counts. Fateloom names the mod; switch it off
+  to keep the file.
+- Mods for a DLC, or for another game, in the same mods folder are left alone on the PC ports.
 - Other files (models, textures, sound) can't be merged. Fateloom says which mod's copy is used.
 - A table Fateloom can't read is not merged either: one mod's copy is used, and Fateloom says so.
 
@@ -110,6 +120,7 @@ mods is read too.
 
 ```
 fateloom-cli merge-folder <game romfs> <mods folder> [--dry-run]   merge every table two or more mods change
+        [--older <romfs before the update>]                         and keep the update's changes for older mods
 fateloom-cli code <mods folder> [--game <game folder>]              code patches and hooks, and where they clash
     [--game-code <main>] [--other-code <main of another version>]   the game's code to check hooks against, if not found
     [--win "<mod with the patch>@0x<address>=hook"]   who wins where a patch sits on a hook: hook or patch
@@ -117,6 +128,7 @@ fateloom-cli code <mods folder> [--game <game folder>]              code patches
     [--resolve]   write or update the copies that keep the rest of both mods
 fateloom-cli hooks <mods folder> [--add | --remove]                 the hook helper: add or remove it, and what it saw
 fateloom-cli refresh <game romfs> <mods folder>                    merge again if the mods changed
+        (add the same --patch <update romfs> you merged with)
 ```
 
 ## ObeliskChamber only
