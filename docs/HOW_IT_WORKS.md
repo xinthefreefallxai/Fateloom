@@ -141,7 +141,7 @@ hook, see the next section).
 
 ### A patch on another mod's hook
 
-`codefix.rs`, ObeliskChamber only. Set up leaves out every patch of a mod that writes a hooked instruction
+`codefix.rs`. This is how it works for ObeliskChamber; "The other programs" below has the differences. Set up leaves out every patch of a mod that writes a hooked instruction
 (`apply_exefs_patches`). The player picks who counts at that spot, and Fateloom writes a copy of the patching mod's code patches and
 whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the original out and applies the copy.
 
@@ -173,11 +173,10 @@ whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the orig
   original's change at the hook can then stay out, because both want the same free space for added code.
 - **The folder** carries `fateloom_code.txt`. Only a folder with it is replaced or removed, and Fateloom doesn't read it as a mod.
   Fateloom compares it with the mods on every read, and Weave refreshes it.
-- **fefw-recomp and EmblemWeave:** their Set up stops as long as the original mod is in the folder, so a copy doesn't help.
 
 ### Two mods' patches on the same code
 
-`clash.rs` and `codefix.rs`, ObeliskChamber only, in `main`. Needs the game's own code without any mod in it: once Set up has written
+`clash.rs` and `codefix.rs`, in `main`. Needs the game's own code without any mod in it: once Set up has written
 the mods into the `main` the recomp runs, only the one from the dump will do. Without it nothing is compared, and what our folders
 hold already stays as it is.
 
@@ -192,13 +191,14 @@ hold already stays as it is.
   `zz-Fateloom code/exefs/<build>.ips`, which Set up applies last. A mod whose name sorts after that folder can't be handled. The
   picks are in that folder's `fateloom_code.txt`, by address; a pick still counts while the clash
   overlaps the place it was made for.
-- **Not compared:** a mod with a patch outside the code and data (what Set up does then depends on the file and the settings), or with
+- **Not compared:** a mod with a patch outside the code, the data and the empty memory behind it (the recomp patch rules: and the data), or with
   text in a `.pchtxt`. Its overlaps are only listed, nobody can win a clash it is part of, and a mod that shares free space with it isn't
   compared either.
 - **With a copy of ours in play** (a hook, or moved code) there is always a winner, by default the last mod by name, since the copy
   comes first and the order would otherwise change.
 - **Added code in the same place:** the space behind the game's code up to the end of the page is free, and a second mod that writes
-  there is left out whole (`cave_owner`). Its copy has that code moved to where nobody else's is (`relocate`): direct branches, `adr`
+  there is left out whole (`cave_owner`). Its copy has that code moved to where nobody else's is (`relocate`). When only the first mod's
+  can move, that one goes, and a copy of the second mod's patches as they are keeps the place from the first mod's own files. Direct branches, `adr`
   and loads by distance are changed on both sides, and followed from the mod's own patches through the added code. Nothing is
   moved when a way in or out can't be followed (a page address, a stored pointer, code reached only another way), when there is no
   room, or when the free space behind the fixed data is what both want (even the same bytes). An address the mod works out piece by piece in registers is
@@ -209,6 +209,41 @@ hold already stays as it is.
 - **Not seen:** that one mod's changes in different places need each other, and two patches that change different instructions
   without touching.
 - **Stale:** as with the copies, a mod that goes away must be taken out by Fateloom too before Set up runs, or its piece stays in.
+
+### The other programs
+
+What they do with a clash, read from their source:
+
+| | A patch on a hooked instruction | Two patches, different bytes | Added code in the same place | Patch files read |
+|---|---|---|---|---|
+| fefw-recomp (`game-build/release/fefw_build.py` `collect_exefs_patches`, `apply_exefs_patches`, d1c7ce4) | Set up stops | the last mod by name counts | Set up stops, also for two files of one mod | `.ips`, `.pchtxt` directly in `exefs/` |
+| EmblemWeave (`apps/emblemweave/src/patches.rs` `can_build`, 516176d) | the build stops | the build stops | as for any other bytes | `.ips`, `.ips32`, `.pchtxt`, subfolders too |
+| Eden family (yuzu `patch_manager.cpp` `CollectPatches`, `PatchNSO`) | no hooks | the last mod by name counts | the last mod overwrites the first one's code | `.ips`, `.pchtxt` directly in `exefs/` |
+
+None of them leaves a clashing mod out, so a copy beside it is not enough (`host.rs` `switches_files_off`):
+
+- **One file:** all corrected patches for a game version go into `00-Fateloom code/exefs/<build>.ips`, so that no two files write the
+  free space.
+- **Switched off:** each patch file that is corrected there gets `.fateloom-off` at the end of its name, which none of them reads.
+  Its bytes don't change. Fateloom still reads it as the mod's patch. When the mod is updated and the real file is there again, that
+  one counts; if it has to be switched off too, the older one is kept with `.old1` (`.old2`...) behind its name. Files are switched on first, then the folders are written, then files
+  are switched off. `remove_all` switches every file on again, also when the folder with the marker is gone.
+- **The name** is the build ID in capital letters: yuzu compares it with `HexToString`, which gives capitals. A mod's `.ips` named in
+  small letters does nothing there, so it is left out of the comparison.
+- **Eden family:** two mods that write the same bytes in the free space do no harm, so both stay as they are. A copy folder that is switched off
+  in the emulator is reported, since the mods' own files are off too.
+- **EmblemWeave** has no last word by name, so nothing goes to `zz-Fateloom code`. Each loser's patch is corrected instead, and the picks
+  are in the first folder's marker. Without a pick nothing can be written, since its build stops anyway.
+- **EmblemWeave and added code:** it writes patches by their place in the file, into a `main` whose parts are stored back to back
+  (its `tools/nso/nso_unpack.py`). What a patch writes behind the game's code, or in the data, so ends up elsewhere. Fateloom doesn't
+  compare such mods there and says so.
+  Not looked at: its `exefs_patches/` folders, and what stops its build with one mod alone (a patch for another version, a file that
+  isn't named for one, two files of one mod that differ).
+- **fefw-recomp** also stops at a jump into another of the game's code files, and at a write behind the data. Such a mod is left
+  out of the merge, so that Set up names the mod itself.
+
+`core/examples/codepairs.rs` checks all this on a folder of real mods: every two that touch, for each program, with either one
+winning, and as many at once as go together. It reads the result again the way each program does.
 
 Not covered: patches removed since the last Set up (they are still in the game's `main`), hooks a DLL makes on its own, code outside `main`, and a function whose meaning changed around an unchanged hook.
 

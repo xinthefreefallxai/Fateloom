@@ -209,7 +209,7 @@ impl Settings {
         let root = self.mods_root();
         let mut all = codefix::saved_picks(&root);
         all.extend(picks);
-        if self.kind() != Kind::ObeliskChamber || scan.patches.is_empty() {
+        if scan.patches.is_empty() {
             return (codefix::Plan::default(), all, CodeViews::new());
         }
         let (ours, build) = (self.game_sites(scan).0, build_of_mods(scan));
@@ -217,7 +217,8 @@ impl Settings {
         let plan = |game| codefix::plan(scan, &root, &ours, build.as_deref(), game, &all);
         let mut found = plan(None);
         let mut views = CodeViews::new();
-        if !found.fixes.is_empty() || found.unseen.is_some() {
+        // (one mod alone can stop fefw-recomp's Set up, which only shows against the game's code)
+        if !found.fixes.is_empty() || found.unseen.is_some() || self.kind() == Kind::FefwRecomp && scan.patches.len() > 1 {
             let exe = PathBuf::from(clean(&self.exe));
             let dir = exe.parent().filter(|d| !d.as_os_str().is_empty());
             let game = codefix::Original::find(&movehook::own_mains(&self.dump().roots, dir), dir.and_then(movehook::running_build).as_deref(), scan, &root);
@@ -514,7 +515,7 @@ impl ScanResult {
 
     /// The fix in place for a mod's patch on this hook.
     pub fn code_fix(&self, patcher: &str, addr: u64) -> Option<&codefix::Fix> {
-        self.plan.fixes.iter().find(|f| (f.nothing_left || self.fix_state == Ok(codefix::State::Current)) && f.blocked.is_none() && f.mod_name == patcher && f.spots.contains_key(&addr))
+        self.plan.fixes.iter().find(|f| (f.nothing_left && !host::switches_files_off() || self.fix_state == Ok(codefix::State::Current)) && f.blocked.is_none() && f.mod_name == patcher && f.spots.contains_key(&addr))
     }
 }
 
@@ -569,18 +570,18 @@ pub fn fix_code(s: &Settings, picks: &codefix::Picks) -> Result<Option<String>, 
     }
     Ok(Some(match codefix::write(&scan, &root, &plan)? {
         codefix::State::Current => {
-            let names: Vec<&str> = plan.fixes.iter().filter(|f| f.blocked.is_none() && !f.nothing_left).map(|f| f.mod_name.as_str()).collect();
+            let names: Vec<&str> = plan.fixes.iter().filter(|f| f.blocked.is_none() && (!f.nothing_left || host::switches_files_off())).map(|f| f.mod_name.as_str()).collect();
             let mut did = Vec::new();
             if !names.is_empty() {
-                did.push(format!("a merged copy of the code patches of {}", names.join(", ")));
+                did.push(format!("a merged copy of the code patches of {}{}", names.join(", "), if host::switches_files_off() { " (their own patch files are switched off)" } else { "" }));
             }
             let won = plan.clashes.iter().filter(|c| c.winner.is_some()).count();
             if won > 0 {
                 did.push(format!("the winner's code at {won} place{}", if won == 1 { "" } else { "s" }));
             }
-            format!("Wrote {}. Run Set up (Rebuild the game code) before you play.", did.join(" and "))
+            format!("Wrote {}. {}", did.join(" and "), host::after_code_change())
         }
-        _ => "Took away the merged copies of code patches: nothing needs them any more. Run Set up (Rebuild the game code) before you play.".into(),
+        _ => format!("Took away the merged copies of code patches: nothing needs them any more. {}", host::after_code_change()),
     }))
 }
 
@@ -597,7 +598,7 @@ pub fn remove(s: &Settings) -> Result<String, String> {
     }
     fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let had_copies = remove_copies(s)?;
-    Ok(format!("Removed {}{}", dir.display(), if had_copies { " and the merged copies of code patches. Run Set up before you play." } else { "" }))
+    Ok(format!("Removed {}{}", dir.display(), if had_copies { format!(" and the merged copies of code patches. {}", host::after_code_change()) } else { String::new() }))
 }
 
 #[cfg(test)]

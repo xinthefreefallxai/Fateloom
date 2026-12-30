@@ -667,7 +667,11 @@ impl App {
             ui.label(RichText::new("Pick who wins at each spot. Everything else both mods change is kept.").color(MUTED));
         }
         for f in &s.plan.fixes {
-            if let Some(m) = &f.moved {
+            if f.joined {
+                ui.add_space(6.0);
+                ui.label(format!("{} has two patch files that add the same code, which stops Set up. Fateloom puts them in one, so there is nothing to pick.", f.mod_name));
+            }
+            if let Some(m) = f.moved.as_ref().filter(|m| m.from != m.to || m.same) {
                 ui.add_space(6.0);
                 if m.same {
                     ui.label(format!("{} and {} both add the same piece of code. Fateloom uses it once, so there is nothing to pick.", f.mod_name, m.with));
@@ -729,10 +733,10 @@ impl App {
                 });
             }
             let (text, color) = match &f.blocked {
-                Some(why) => (format!("Fateloom can't merge these: {why}. Set up leaves out all of {}'s code patches.", f.mod_name), CRIMSON),
-                None if f.nothing_left => (format!("This is all {}'s code patches change, so there is nothing else of it to keep.", f.mod_name), SAGE),
-                None if state == State::Current => (format!("Merged: Set up uses Fateloom's copy of {}'s code patches.", f.mod_name), SAGE),
-                None => (format!("Not merged yet: Set up would leave out all of {}'s code patches.", f.mod_name), GOLD),
+                Some(why) => (format!("Fateloom can't merge {}'s code patches: {why}. {}.", f.mod_name, fateloom::host::when_not_fixed(&f.mod_name)), CRIMSON),
+                None if f.nothing_left && !fateloom::host::switches_files_off() => (format!("This is all {}'s code patches change, so there is nothing else of it to keep.", f.mod_name), SAGE),
+                None if state == State::Current => (format!("Merged: Fateloom's copy of {}'s code patches is used.", f.mod_name), SAGE),
+                None => (format!("{} is not merged yet. {}.", f.mod_name, fateloom::host::when_not_fixed(&f.mod_name)), GOLD),
             };
             ui.label(RichText::new(text).color(color));
         }
@@ -757,7 +761,12 @@ impl App {
             out = Some(FixDo::Remove);
         }
         if state != State::None {
-            ui.label(RichText::new("Your mods' own files are not changed. Afterwards run ObeliskChamber's Set up (Rebuild the game code), and it may name an original as left out: with a copy in place, that is expected. Play a little with both to see that they get along.").color(MUTED).small());
+            let how = if fateloom::host::switches_files_off() {
+                format!("Merging switches the patch files it replaces off, by adding \"{}\" to their names. What is in them doesn't change, and \"Take the copies away\" switches them on again. {}", codefix::OFF, fateloom::host::after_code_change())
+            } else {
+                "Your mods' own files are not changed. Afterwards run ObeliskChamber's Set up (Rebuild the game code), and it may name an original as left out: with a copy in place, that is expected.".into()
+            };
+            ui.label(RichText::new(format!("{how} Play a little with both to see that they get along.")).color(MUTED).small());
         }
         out
     }
@@ -823,9 +832,12 @@ impl App {
                 (Some(m), None) => {
                     ui.label(RichText::new(format!("You picked {m}. Nothing is written until it can win again or you change the pick.")).color(CRIMSON).small());
                 }
+                (None, None) if !fateloom::host::last_patch_counts() => {
+                    ui.label(RichText::new("No pick: the game can't be built until you pick a mod here.").color(GOLD).small());
+                }
                 (None, None) => {
                     let rest = if c.mixed { " Parts of the other change stay around it, which can crash unless one mod was made to go on top of the other." } else { "" };
-                    ui.label(RichText::new(format!("No pick: Set up puts {last}'s change on top, because it loads last.{rest}")).color(MUTED).small());
+                    ui.label(RichText::new(format!("No pick: {last}'s change goes on top, because it loads last.{rest}")).color(MUTED).small());
                 }
                 (None, Some(m)) => {
                     ui.label(RichText::new(format!("{m} wins here until you pick.")).color(MUTED).small());
@@ -895,7 +907,7 @@ impl App {
         ui.label(RichText::new(if obelisk {
             "What each code mod hooks or patches, in its maker's words where the mod includes a hooks.txt, and where mods clash."
         } else {
-            "Where two mods' code patches (exefs .pchtxt, .ips) write the same bytes: only one of them can work there."
+            "Where two mods' code patches (exefs .pchtxt, .ips) change the same place in the game. Pick who wins there; Fateloom keeps the rest of both."
         }).color(MUTED));
         let Some(s) = &self.scan else { return };
         if !s.sites_note.is_empty() {
@@ -922,7 +934,9 @@ impl App {
                 ui.label(RichText::new(if all_inline { "Every mod's hook runs, in load order." } else { "The hooks run in load order, and the first that handles the call stops the ones after it, unless the hook helper below orders them." }).color(MUTED).small());
             }
             for c in s.byte_clashes() {
-                ui.label(RichText::new(format!("{} and {} patch the same {} byte(s) from 0x{:x}: {} wins.", c.first.0, c.later.0, c.bytes, c.at, c.later.0)).color(CRIMSON));
+                let end = if fateloom::host::last_patch_counts() { format!("{} wins.", c.later.0) } else { "the game can't be built while they differ.".into() };
+                let why = [&c.first.0, &c.later.0].into_iter().find_map(|m| Some(format!(" Fateloom can't compare them. About {m}: {}.", s.plan.odd.get(m)?)));
+                ui.label(RichText::new(format!("{} and {} patch the same {} byte(s) from 0x{:x}: {end}{}", c.first.0, c.later.0, c.bytes, c.at, why.unwrap_or_default())).color(CRIMSON));
             }
             for x in s.code.patches_over_sites.iter().filter(|x| s.code_fix(&x.patch.0, x.addr).is_none()) {
                 ui.label(RichText::new(format!("{} patches over {}'s hook at 0x{:x}.", x.patch.0, x.site.0, x.addr)).color(CRIMSON));
@@ -1001,7 +1015,7 @@ impl App {
                 self.code_picks.clashes.extend(v);
                 self.start_scan(ui.ctx());
             }
-            Some(FixDo::Remove) => self.run(ui.ctx(), "Taking the copies away...", |s, _, _| Done::Fix(work::remove_copies(&s).map(|_| "Took the copies away. Run Set up (Rebuild the game code) before you play.".into()))),
+            Some(FixDo::Remove) => self.run(ui.ctx(), "Taking the copies away...", |s, _, _| Done::Fix(work::remove_copies(&s).map(|_| format!("Took the copies away. {}", fateloom::host::after_code_change())))),
             None => {}
         }
         if let Some(act) = act {

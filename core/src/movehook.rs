@@ -12,6 +12,8 @@ pub struct Code {
     pub words: Vec<u32>,
     /// (address below the start of `main`, size) of the code, the fixed data and the data; empty when not known.
     pub parts: Vec<(u64, u64)>,
+    /// Where the game's empty memory behind the data ends, below the start of `main`; 0 when not known.
+    pub image_end: u64,
     /// `words` with what a rebuild moves blanked out (`plain`).
     plain: Vec<u32>,
     /// Where each four instructions in a row stand, made when first looked for.
@@ -76,7 +78,7 @@ fn plain(i: u32) -> u32 {
 impl Code {
     pub fn new(build: String, words: Vec<u32>) -> Code {
         let plain = words.iter().map(|i| plain(*i)).collect();
-        Code { build, words, parts: Vec::new(), plain, fours: OnceLock::new() }
+        Code { build, words, parts: Vec::new(), image_end: 0, plain, fours: OnceLock::new() }
     }
 
     /// Reads `main`, stored plainly, with LZ4, or with ZBIC as in the player's own dump.
@@ -106,6 +108,8 @@ impl Code {
         let parts: Vec<(u64, u64)> = (0..3).map(|i| (at(0x14 + 0x10 * i) as u64, at(0x18 + 0x10 * i) as u64)).collect();
         // one after the other, each on pages of its own; anything else is no layout to go by
         if parts[0].0 == 0 && parts.windows(2).all(|p| p[0].0 + p[0].1 <= p[1].0 && p[1].0 % 0x1000 == 0) {
+            // yuzu nso.cpp LoadModule, fefw_build.py `nso_image_end`
+            c.image_end = (parts[2].0 + parts[2].1 + at(0x3c) as u64).div_ceil(0x1000) * 0x1000;
             c.parts = parts;
         }
         Ok(c)
@@ -347,7 +351,8 @@ fn game_mains(game_dir: &Path) -> Vec<PathBuf> {
 /// that Set up made (`build/exefs_base`; it takes it away when it is done), then the one the recomp runs.
 pub fn own_mains(romfs: &[PathBuf], game_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = romfs.iter().filter_map(|r| Some(r.parent()?.join("exefs/main"))).collect();
-    if let Some(d) = game_dir {
+    // (the other recomps patch the file they run and keep no list of it)
+    if let Some(d) = game_dir.filter(|_| crate::host::kind() == crate::host::Kind::ObeliskChamber) {
         v.push(d.join("build/exefs_base/main"));
         v.extend(game_mains(d));
     }

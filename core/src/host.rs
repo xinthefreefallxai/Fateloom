@@ -34,7 +34,7 @@ pub enum Kind {
 
 /// fefw-recomp and EmblemWeave share one mods-folder runtime.
 pub fn fefw_family() -> bool {
-    matches!(kind(), Kind::FefwRecomp | Kind::EmblemWeave)
+    fefw_kind(kind())
 }
 
 #[derive(Clone, Debug, Default)]
@@ -131,8 +131,58 @@ pub fn on_patched_hook(patcher: &str) -> String {
     if kind() == Kind::ObeliskChamber {
         format!("Set up leaves {patcher} out because of this")
     } else {
-        "Set up stops because of this until one of the mods is switched off".into()
+        "Set up stops because of this until Fateloom merges them or one of the mods is switched off".into()
     }
+}
+
+/// What a program does with a mod's code patch that clashes with another mod's hook or patch, so what Fateloom has to do.
+/// - ObeliskChamber's Set up leaves the mod's patches out by itself (`apply_exefs_patches`): a corrected copy beside them is enough.
+/// - fefw-recomp's Set up stops at a patch on a hook, and where two mods add code in the same place (its `apply_exefs_patches`).
+///   EmblemWeave's stops wherever two mods write different bytes (apps/emblemweave/src/patches.rs `can_build`). The yuzu family
+///   applies everything (patch_manager.cpp `PatchNSO`). There the clashing file itself has to be switched off: all three read only
+///   files that end in .ips or .pchtxt (EmblemWeave also .ips32), so another ending does it.
+pub fn switches_files_off() -> bool {
+    matches!(kind(), Kind::FefwRecomp | Kind::EmblemWeave | Kind::YuzuFamily)
+}
+
+/// Where two mods' patches write the same bytes, the last mod by name counts. EmblemWeave refuses them instead.
+pub fn last_patch_counts() -> bool {
+    kind() != Kind::EmblemWeave
+}
+
+/// Code a patch adds behind the game's own is run. EmblemWeave writes patches by their place in the file, where the fixed data comes
+/// right behind the code (its tools/nso/nso_unpack.py stores the segments back to back), so added code would land in that data.
+pub fn runs_added_code() -> bool {
+    kind() != Kind::EmblemWeave
+}
+
+/// Only patch files directly in exefs/ that end in .ips or .pchtxt are read (fefw-recomp `collect_exefs_patches`, yuzu
+/// `CollectPatches`); the others look in subfolders too, and at .ips32.
+pub fn plain_patch_files() -> bool {
+    matches!(kind(), Kind::FefwRecomp | Kind::YuzuFamily)
+}
+
+/// What the player has to do for changed code patches to count.
+pub fn after_code_change() -> &'static str {
+    match kind() {
+        Kind::ObeliskChamber => "Run Set up (Rebuild the game code) before you play.",
+        Kind::FefwRecomp => "Run Set up before you play.",
+        Kind::EmblemWeave => "Build the game again in EmblemWeave before you play.",
+        Kind::YuzuFamily | Kind::Ryujinx => "If the game is running, start it again.",
+    }
+}
+
+/// What happens to a mod's code patches that Fateloom can't correct.
+pub fn when_not_fixed(mod_name: &str) -> String {
+    match kind() {
+        Kind::ObeliskChamber => format!("Set up leaves out all of {mod_name}'s code patches"),
+        k if fefw_kind(k) => "Set up stops until one of the mods is switched off".into(),
+        _ => "The game can crash with both mods on".into(),
+    }
+}
+
+fn fefw_kind(k: Kind) -> bool {
+    matches!(k, Kind::FefwRecomp | Kind::EmblemWeave)
 }
 
 /// Load-order compare of two mod names: name bytes, or ignoring case for Ryujinx on Windows.

@@ -315,7 +315,7 @@ pub(crate) fn in_title(mod_name: &str) -> &str {
 }
 
 pub(crate) fn mod_rules_recomp(d: &Path) -> bool {
-    crate::host::recomp_patch_rules() || (crate::host::reads_mod_ini() && mod_ini_rules(d) == Some(true))
+    crate::host::recomp_patch_rules() || crate::host::fefw_patch_rules() || (crate::host::reads_mod_ini() && mod_ini_rules(d) == Some(true))
 }
 
 /// `patch_rules = emulator | recomp` in a mod's mod.ini (Some(true): recomp), as Set up reads it: the last one counts, quotes are
@@ -340,10 +340,10 @@ pub(crate) fn mod_ini_rules(d: &Path) -> Option<bool> {
 
 /// A `.pchtxt` as fefw-recomp's Set up reads it (game-build/release/fefw_build.py `parse_pchtxt`): `//` comments, lines off
 /// until `@enabled`, a patch line is exactly 8 hex digits then a value, `offset_shift` is a Python `int(x, 0)` (256 is decimal).
-fn parse_pchtxt_fefw(text: &str) -> (Option<String>, Vec<(u64, u64)>) {
+fn parse_pchtxt_fefw(text: &str) -> (Option<String>, Vec<(usize, u64, u64)>) {
     let mut out = Vec::new();
     let (mut shift, mut enabled, mut bid) = (0i64, false, None::<String>);
-    for raw in text.lines() {
+    for (at, raw) in text.lines().enumerate() {
         let line = raw.split("//").next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -398,7 +398,7 @@ fn parse_pchtxt_fefw(text: &str) -> (Option<String>, Vec<(u64, u64)>) {
             (hx.len() / 2) as u64
         };
         let Ok(a) = u64::from_str_radix(&line[..8], 16) else { continue };
-        out.push(((a as i64 + shift) as u64, len));
+        out.push((at, (a as i64 + shift) as u64, len));
     }
     (bid, out)
 }
@@ -559,15 +559,15 @@ fn value_len(val: &str, emulator: bool) -> Option<u64> {
 
 /// A .pchtxt file's build ID (the last @nsobid- line on Eden's rules, the first otherwise) and the ranges it writes.
 pub fn parse_pchtxt(text: &str, emulator: bool) -> (Option<String>, Vec<(u64, u64)>) {
-    if !emulator && crate::host::fefw_patch_rules() {
-        return parse_pchtxt_fefw(text);
-    }
     let (bid, out) = pchtxt_lines(text, emulator);
     (bid, out.into_iter().map(|(_, a, n)| (a, n)).collect())
 }
 
-/// `parse_pchtxt` with the line each range is on, counted from 0. Not for fefw-recomp's rules.
+/// `parse_pchtxt` with the line each range is on, counted from 0.
 pub(crate) fn pchtxt_lines(text: &str, emulator: bool) -> (Option<String>, Vec<(usize, u64, u64)>) {
+    if !emulator && crate::host::fefw_patch_rules() {
+        return parse_pchtxt_fefw(text);
+    }
     let mut out = Vec::new();
     let mut shift: i64 = 0;
     let mut enabled = if emulator { None } else { Some(true) };
@@ -673,11 +673,19 @@ pub fn scan(mods_root: &Path) -> Scan {
         let mut files = Vec::new();
         files_below(&ex, &mut files);
         for f in files {
-            let rel = f.strip_prefix(&d).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+            // a file Fateloom switched off (codefix.rs) is still what the mod brings, unless the mod has a new one by that name
+            let on = crate::codefix::switched_on(&f);
+            if on != f && on.exists() {
+                continue;
+            }
+            let rel = on.strip_prefix(&d).unwrap_or(&on).to_string_lossy().replace('\\', "/");
             let where_ = format!("{name}/{rel}");
-            let fname = f.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let fname = on.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let lower = fname.to_lowercase();
-            let stem = fname.split('.').next().unwrap_or("");
+            if crate::host::plain_patch_files() && (lower.ends_with(".ips32") || (f.parent() != Some(ex.as_path()) && [".ips", ".pchtxt"].iter().any(|e| lower.ends_with(e)))) {
+                continue;
+            }
+            let stem = if crate::host::fefw_family() { fname.rsplit_once('.').map_or("", |x| x.0) } else { fname.split('.').next().unwrap_or("") };
             if (["main", "sdk", "rtld"].contains(&lower.as_str()) || lower.strip_prefix("subsdk").is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())) && f.parent() == Some(ex.as_path()) {
                 // a mod read by the recomp rules brings no whole files (fefw_build.py layered_picks)
                 if patches_on && emulator {
@@ -686,6 +694,11 @@ pub fn scan(mods_root: &Path) -> Scan {
             } else if !patches_on && [".ips", ".ips32", ".pchtxt"].iter().any(|e| lower.ends_with(e)) {
                 continue;
             } else if lower.ends_with(".ips") || lower.ends_with(".ips32") {
+                if crate::host::kind() == crate::host::Kind::YuzuFamily && stem != stem.to_uppercase() {
+                    // yuzu patch_manager.cpp `CollectPatches`: compared with the ID in capital letters
+                    s.problems.push(format!("{where_}: the name is not a build ID in capital letters, so the emulator doesn't read it"));
+                    continue;
+                }
                 let Some(build) = norm_build(stem) else {
                     s.problems.push(format!("{where_}: the name is not a build ID"));
                     continue;
@@ -979,7 +992,7 @@ mod tests {
         let t = "@nsobid-ABCD\n@flag offset_shift 256\n00000010 AABB\nFade 00\n@enabled\nFade 00\n00000020 \"hi\\x00\" // two plus one\n00000030 11 22 33\n";
         let (bid, r) = parse_pchtxt_fefw(t);
         assert_eq!(bid.as_deref(), Some("abcd"));
-        assert_eq!(r, vec![(0x20 + 256, 3), (0x30 + 256, 3)]);
+        assert_eq!(r, vec![(6, 0x20 + 256, 3), (7, 0x30 + 256, 3)]);
         assert_eq!(python_int0("0x100"), Some(256));
         assert_eq!(python_int0("0100"), None);
         assert_eq!(python_int0("-16"), Some(-16));
