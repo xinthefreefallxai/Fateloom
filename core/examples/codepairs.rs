@@ -68,7 +68,8 @@ fn patches(m: &Path, build: &str, kind: Kind) -> Option<Vec<(PathBuf, BTreeMap<u
         let name = f.file_name().unwrap().to_string_lossy().to_lowercase();
         let of = |id: &str| id.len() >= 16 && id.chars().all(|c| c.is_ascii_hexdigit()) && format!("{id:0<64}") == build;
         let recs = if name.ends_with(".ips") || (name.ends_with(".ips32") && matches!(kind, Kind::EmblemWeave | Kind::ObeliskChamber)) {
-            if !of(name.split('.').next().unwrap()) { continue }
+            let stem = f.file_name().unwrap().to_string_lossy().split('.').next().unwrap().to_string();
+            if !of(&stem.to_lowercase()) || kind == Kind::YuzuFamily && stem != stem.to_uppercase() { continue }
             ips(&fs::read(&f).ok()?)?
         } else if name.ends_with(".pchtxt") {
             let (id, r) = pchtxt(&String::from_utf8_lossy(&fs::read(&f).ok()?), kind)?;

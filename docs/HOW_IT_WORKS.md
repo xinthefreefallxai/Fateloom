@@ -226,13 +226,19 @@ None of them leaves a clashing mod out, so a copy beside it is not enough (`host
   free space.
 - **Switched off:** each patch file that is corrected there gets `.fateloom-off` at the end of its name, which none of them reads.
   Its bytes don't change. Fateloom still reads it as the mod's patch. When the mod is updated and the real file is there again, that
-  one counts and the switched-off one stays where it is. Files are switched on first, then the folders are written, then files
+  one counts; if it has to be switched off too, the older one is kept with `.old1` (`.old2`...) behind its name. Files are switched on first, then the folders are written, then files
   are switched off. `remove_all` switches every file on again, also when the folder with the marker is gone.
+- **The name** is the build ID in capital letters: yuzu compares it with `HexToString`, which gives capitals. A mod's `.ips` named in
+  small letters does nothing there, so it is left out of the comparison.
+- **Eden family:** two mods that write the same bytes in the free space do no harm, so both stay as they are. A copy folder that is switched off
+  in the emulator is reported, since the mods' own files are off too.
 - **EmblemWeave** has no last word by name, so nothing goes to `zz-Fateloom code`. Each loser's patch is corrected instead, and the picks
   are in the first folder's marker. Without a pick nothing can be written, since its build stops anyway.
 - **EmblemWeave and added code:** it writes patches by their place in the file, into a `main` whose parts are stored back to back
   (its `tools/nso/nso_unpack.py`). What a patch writes behind the game's code, or in the data, so ends up elsewhere. Fateloom doesn't
   compare such mods there and says so.
+  Not looked at: its `exefs_patches/` folders, and what stops its build with one mod alone (a patch for another version, a file that
+  isn't named for one, two files of one mod that differ).
 - **fefw-recomp** also stops at a jump into another of the game's code files, and at a write behind the data. Such a mod is left
   out of the merge, so that Set up names the mod itself.
 

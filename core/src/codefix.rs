@@ -332,6 +332,8 @@ struct Record {
     detours: BTreeSet<(u64, Option<u32>, u64, u64)>,
     /// Something in our folders needs the game's code without mods to be made again: a winner's piece, or moved code.
     needs_clean: bool,
+    /// Mods with their patch files put into one, which only the game's code shows to be needed.
+    joined: BTreeSet<String>,
 }
 
 fn record(mods_root: &Path) -> Option<Record> {
@@ -358,6 +360,9 @@ fn record(mods_root: &Path) -> Option<Record> {
                 hex(a).map(|a| r.picks.spots.insert((m.into(), a), if w == "hook" { Winner::Hook } else { Winner::Patch }));
             }
             ["moved", _, _] => r.needs_clean = true,
+            ["joined", m] => {
+                r.joined.insert(m.into());
+            }
             ["detour", at, was, from, to] => {
                 if let (Some(at), Some(from), Some(to)) = (hex(at), hex(from), hex(to)) {
                     r.detours.insert((at, hex(was).map(|w| w as u32), from, to));
@@ -521,11 +526,16 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
                 out.len() - 1
             });
             out[k].joined = true;
-            out[k].blocked = out[k].blocked.take().or_else(|| unreadable(s, m)).or_else(|| (on_ours(m) || far.contains_key(m)).then(|| "it can't be used with this program anyway".into()));
+            let mine: Option<Vec<Records>> = s.patches.iter().filter(|p| p.mod_name == *m && same_build(&p.build, &g.code.build)).map(bytes).collect();
+            let mut seen = Bytes::new();
+            let differ = mine.is_some_and(|v| v.iter().any(|r| flat(r.iter()).range(g.text_end()..g.text_limit()).any(|(a, b)| *seen.entry(*a).or_insert(*b) != *b)));
+            out[k].blocked = out[k].blocked.take().or_else(|| unreadable(s, m)).or_else(|| differ.then(|| "two of its patch files add different code in the same place, so one of the files has to go".into())).or_else(|| (on_ours(m) || far.contains_key(m)).then(|| "it can't be used with this program anyway".into()));
             settle(s, mods_root, &mut out[k]);
         }
     }
     let mut plan = Plan { fixes: out, ..Plan::default() };
+    // (`kept` asks: could two files of one mod be looked at?)
+    plan.build = game.filter(|g| g.clean() && crate::host::kind() == crate::host::Kind::FefwRecomp).map(|g| g.code.build.clone()).unwrap_or_default();
     // whole instructions: two mods can each change other bytes of one
     let whole: Vec<Vec<(u64, u64)>> = s.patches.iter().map(|p| spans(&p.ranges, 4)).collect();
     if !s.patches.iter().enumerate().any(|(i, p)| (i + 1..s.patches.len()).any(|k| p.mod_name != s.patches[k].mod_name && same_build(&p.build, &s.patches[k].build) && !common(&whole[i], &whole[k]).is_empty())) {
@@ -541,6 +551,7 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         return plan;
     }
     let build = game.code.build.clone();
+    plan.build = build.clone();
     let mut layers: Vec<Layer> = Vec::new();
     let mut odd: Vec<&str> = Vec::new();
     let mut why: BTreeMap<&str, String> = BTreeMap::new();
@@ -627,6 +638,7 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
     let (gap, data_gap) = ((game.text_end(), game.text_limit()), game.data_gap());
     let mut owner: BTreeMap<u64, (String, u8)> = BTreeMap::new();
     let mut stays: BTreeMap<String, String> = BTreeMap::new();
+    let mut twice: BTreeSet<String> = BTreeSet::new();
     let mut k = 0;
     while k < layers.len() {
         let l = &layers[k];
@@ -652,6 +664,16 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
             continue;
         };
         let (with, equal) = (with.clone(), both.iter().all(|(_, b, o)| *b == o.1));
+        if equal && crate::host::kind() == crate::host::Kind::YuzuFamily {
+            // the same bytes twice do no harm there; the first mod keeps them
+            for (a, b) in adds(gap).chain(adds(data_gap)) {
+                owner.entry(a).or_insert((l.name.clone(), b));
+            }
+            twice.insert(l.name.clone());
+            twice.insert(with);
+            k += 1;
+            continue;
+        }
         let owners: BTreeSet<String> = both.iter().map(|x| x.2 .0.clone()).collect();
         let shared: BTreeSet<u64> = both.iter().map(|x| x.0).collect();
         // where all mods but this one write
@@ -663,7 +685,7 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         let (mut goes, mut with) = (k, with);
         if !in_data && !equal && owners.len() == 1 && clash::relocate(&l.bytes, game, &taken(&l.name)).is_err() {
             // the one that has the space may be able to go instead
-            let other = layers[..k].iter().position(|o| o.name == with && !o.copied && !plan.fixes.iter().any(|f| f.moved.as_ref().is_some_and(|m| m.needs.contains(&o.name))));
+            let other = layers[..k].iter().position(|o| o.name == with && !o.copied && !twice.contains(&with) && !plan.fixes.iter().any(|f| f.moved.as_ref().is_some_and(|m| m.needs.contains(&o.name))));
             if let Some(o) = other.filter(|o| clash::relocate(&layers[*o].bytes, game, &taken(&with)).is_ok()) {
                 with = l.name.clone();
                 if !crate::host::switches_files_off() {
@@ -675,7 +697,10 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         }
         let taken = taken(&layers[goes].name);
         let mut l = layers.remove(goes);
-        let mut f = Fix::new(&l.name);
+        // it can be corrected at a hook already, or for its two files
+        let before = plan.fixes.iter().position(|f| f.mod_name == l.name).map(|i| plan.fixes.remove(i));
+        let known = before.is_some();
+        let mut f = before.unwrap_or_else(|| Fix::new(&l.name));
         f.leave = leave(s, &l.name, Some(game));
         let mut needs = BTreeSet::new();
         let moved = if in_data {
@@ -698,7 +723,7 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
                 used.extend(bytes.range(gap.0..gap.1).map(|(a, _)| (*a, a + 1)));
                 l.bytes = bytes.clone();
                 f.moved = Some(Moved { with, from, to, same: !needs.is_empty(), needs, build: build.clone(), bytes });
-                f.blocked = blocked(s, &f, Some(game)).or_else(|| (!names.insert(copy_name(&f.mod_name).to_lowercase())).then(|| "another mod's copy would have the same folder name".into()));
+                f.blocked = blocked(s, &f, Some(game)).or_else(|| (!known && !names.insert(copy_name(&f.mod_name).to_lowercase()) && !crate::host::switches_files_off()).then(|| "another mod's copy would have the same folder name".into()));
                 settle(s, mods_root, &mut f);
             }
             Err(e) => f.blocked = Some(format!("{with} adds code in the same free space, and {e}")),
@@ -719,7 +744,6 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
     // who counts where they overlap is settled by our last folder, so by the names the player knows
     layers.sort_by_key(|l| s.patch_order.iter().position(|m| *m == l.name));
     let odd: Vec<clash::Odd> = odd.iter().map(|m| (*m, places(m))).collect();
-    plan.build = build.clone();
     plan.clashes = loop {
         let found = clash::find(&layers, game, &odd, &picks.clashes);
         // a copy can't come in without a word on who counts where it overlaps
@@ -857,7 +881,7 @@ fn detour(s: &Scan, mod_name: &str, addr: u64, ours: &[(u64, String, String)], g
     if !crate::host::runs_added_code() {
         return Err("EmblemWeave can't run the added code this takes".into());
     }
-    let game = game.ok_or(NO_GAME)?;
+    let game = game.ok_or(if crate::host::kind() == crate::host::Kind::ObeliskChamber { NO_GAME } else { NO_CLEAN })?;
     let build = &game.code.build;
     if !hooked_patches(s, mod_name, addr).any(|p| same_build(&p.build, build)) {
         return Err("it is for another game version than the one set up".into());
@@ -1133,7 +1157,7 @@ fn files(s: &Scan, mods_root: &Path, f: &Fix) -> Result<Vec<(PathBuf, Vec<u8>)>,
             }
             b = cut;
         }
-        out.push((below(&p.path)?, b));
+        out.push((below(&switched_on(&p.path))?, b));
     }
     for (_, w) in s.whole.iter().filter(|(m, _)| *m == f.mod_name) {
         writes = true;
@@ -1250,10 +1274,17 @@ fn wanted(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<Want, String> {
     Ok(Want { folders: [(FOLDER, first), (LAST, last(plan))], off })
 }
 
-/// The name of a patch file for this version: EmblemWeave wants the build ID's 40 digits, the zeros behind them don't count.
+/// The name of a patch file for this version. EmblemWeave wants 32 or 40 digits of the build ID (`build_matches`); the zeros behind them
+/// don't count. The yuzu family compares the name with the ID in capital letters (`CollectPatches`, `HexToString`).
 fn ips_name(build: &str) -> String {
-    let short = build.get(..40).filter(|_| build[40..].bytes().all(|c| c == b'0'));
-    format!("{}.ips", short.unwrap_or(build))
+    let short = [32, 40].into_iter().filter_map(|n| build.get(..n)).find(|t| build[t.len()..].bytes().all(|c| c == b'0'));
+    format!("{}.ips", short.unwrap_or(build).to_uppercase())
+}
+
+/// This version as the mod that names it most fully does.
+fn full(s: &Scan, build: &str) -> String {
+    let all = s.patches.iter().map(|p| &p.build).chain(s.sites.iter().map(|t| &t.build));
+    all.filter(|b| same_build(b, build)).max_by_key(|b| (b.trim_end_matches('0').len(), *b)).map_or(build, |b| b).to_string()
 }
 
 fn copies(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<(Folder, BTreeSet<PathBuf>), String> {
@@ -1269,7 +1300,7 @@ fn copies(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<(Folder, BTreeSet<P
     for f in order {
         if one_file {
             let (made, files) = pieces(s, f)?;
-            made.into_iter().for_each(|(build, b)| joined.entry(build).or_default().extend(b));
+            made.into_iter().for_each(|(build, b)| joined.entry(full(s, &build)).or_default().extend(b));
             for p in files {
                 note += &format!("off\t{}\n", p.strip_prefix(mods_root).unwrap_or(&p).display());
                 off.insert(p);
@@ -1278,6 +1309,9 @@ fn copies(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<(Folder, BTreeSet<P
             for (p, b) in files(s, mods_root, f)? {
                 all.insert(Path::new(&copy_name(&f.mod_name)).join(p), b);
             }
+        }
+        if f.joined {
+            note += &format!("joined\t{}\n", f.mod_name);
         }
         if let Some(m) = &f.moved {
             note += &format!("moved\t{}\t0x{:x}\n", f.mod_name, m.to);
@@ -1327,6 +1361,7 @@ fn kept(s: &Scan, mods_root: &Path, plan: &Plan) -> Option<String> {
     let why = match &plan.unseen {
         Some(why) if r.needs_clean || plan.fixes.iter().any(|f| copy(&f)) => why.clone(),
         Some(_) => return None,
+        None if plan.build.is_empty() && s.patches.iter().any(|p| r.joined.contains(&p.mod_name)) => NO_CLEAN.into(),
         None => {
             // a mod picked before that can't be compared since
             let lost = |(at, (end, m)): (&u64, &(u64, String))| plan.odd.contains_key(m) && !plan.clashes.iter().any(|c| c.meets(*at, *end) && c.mods.contains(m));
@@ -1354,6 +1389,9 @@ pub fn state(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<State, String> {
     if let Some(why) = kept(s, mods_root, plan) {
         return Err(why);
     }
+    if let Some(d) = [FOLDER, LAST].iter().map(|n| mods_root.join(n)).find(|d| crate::host::switches_files_off() && d.join(MARKER).is_file() && crate::host::is_off(d)) {
+        return Err(format!("The mod folder \"{}\" is switched off, but it stands in for code patches of your mods. Switch it on again, or take the copies away here", d.file_name().unwrap_or_default().to_string_lossy()));
+    }
     let want = wanted(s, mods_root, plan)?;
     let off = off_files(mods_root);
     let (mut on_disk, mut fits, mut any) = (!off.is_empty(), off == want.off, false);
@@ -1378,12 +1416,20 @@ pub fn state(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<State, String> {
 /// Every patch file that is switched off, by the path it has when on; also in mods that are off themselves. One whose mod has a new
 /// file by that name since is only a leftover.
 fn off_files(mods_root: &Path) -> BTreeSet<PathBuf> {
-    fn walk(d: &Path, depth: u32, out: &mut BTreeSet<PathBuf>) {
+    // links are followed, as the programs do, but not round in circles
+    fn walk(d: &Path, above: &mut Vec<PathBuf>, out: &mut BTreeSet<PathBuf>) {
+        let Ok(real) = fs::canonicalize(d) else { return };
+        if above.len() > 8 || above.contains(&real) {
+            return;
+        }
+        above.push(real);
         for e in fs::read_dir(d).into_iter().flatten().flatten() {
             let p = e.path();
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
-                if depth < 8 && !["romfs", "romfslite", "romfs_ext"].iter().any(|n| e.file_name().eq_ignore_ascii_case(n)) {
-                    walk(&p, depth + 1, out);
+            if p.is_dir() {
+                // spelled as `code::scan` does where both name the same folder
+                let p = Some(d.join("exefs")).filter(|x| e.file_name().eq_ignore_ascii_case("exefs") && x.is_dir()).unwrap_or(p);
+                if !["romfs", "romfslite", "romfs_ext"].iter().any(|n| e.file_name().eq_ignore_ascii_case(n)) {
+                    walk(&p, above, out);
                 }
             } else {
                 let on = switched_on(&p);
@@ -1392,9 +1438,10 @@ fn off_files(mods_root: &Path) -> BTreeSet<PathBuf> {
                 }
             }
         }
+        above.pop();
     }
     let mut out = BTreeSet::new();
-    walk(mods_root, 0, &mut out);
+    walk(mods_root, &mut Vec::new(), &mut out);
     out
 }
 
@@ -1449,7 +1496,13 @@ pub fn write(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<State, String> {
         write_folder(mods_root, name, want)?;
     }
     for p in off.difference(&was) {
-        switch(p, &switched_off(p))?;
+        let to = switched_off(p);
+        // from before the mod was updated: kept under another name
+        if to.exists() {
+            let old = (1..).map(|n| PathBuf::from(format!("{}.old{n}", to.display()))).find(|o| !o.exists());
+            switch(&to, &old.unwrap())?;
+        }
+        switch(p, &to)?;
     }
     Ok(if all.iter().all(|(_, w)| w.is_empty()) { State::None } else { State::Current })
 }

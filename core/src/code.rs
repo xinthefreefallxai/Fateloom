@@ -694,6 +694,11 @@ pub fn scan(mods_root: &Path) -> Scan {
             } else if !patches_on && [".ips", ".ips32", ".pchtxt"].iter().any(|e| lower.ends_with(e)) {
                 continue;
             } else if lower.ends_with(".ips") || lower.ends_with(".ips32") {
+                if crate::host::kind() == crate::host::Kind::YuzuFamily && stem != stem.to_uppercase() {
+                    // yuzu patch_manager.cpp `CollectPatches`: compared with the ID in capital letters
+                    s.problems.push(format!("{where_}: the name is not a build ID in capital letters, so the emulator doesn't read it"));
+                    continue;
+                }
                 let Some(build) = norm_build(stem) else {
                     s.problems.push(format!("{where_}: the name is not a build ID"));
                     continue;

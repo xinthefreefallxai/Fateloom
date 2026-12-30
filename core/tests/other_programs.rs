@@ -48,7 +48,8 @@ fn built(root: &Path, strict: bool, hooks: &[u64]) -> BTreeMap<u64, u8> {
         let mut files: Vec<PathBuf> = fs::read_dir(m.join("exefs")).into_iter().flatten().flatten().map(|e| e.path()).collect();
         files.sort();
         for f in files.iter().filter(|f| f.extension().is_some_and(|e| e == "ips")) {
-            assert_eq!(f.file_stem().unwrap().to_string_lossy().to_uppercase(), ID);
+            // Eden compares it with capital letters
+            assert_eq!(f.file_stem().unwrap().to_string_lossy(), ID);
             let b = fs::read(f).unwrap();
             let wide = if b.starts_with(b"IPS32") { 4 } else { 3 };
             let mut p = 5;
@@ -140,6 +141,8 @@ fn every_program() {
             assert_eq!(state(&s, &root, &p), Ok(State::Outdated));
             write(&s, &root, &p).unwrap();
             assert_eq!(word(&built(&root, strict, &hooked), BASE + 0x2800), Some(9));
+            // the older file is still there
+            assert_eq!(fs::read(root.join(format!("A/exefs/{ID}.ips.fateloom-off.old1"))).unwrap(), own);
         }
         // with the folder gone by hand, the mods' files come back
         fs::remove_dir_all(root.join(FOLDER)).or_else(|e| if kind == Kind::YuzuFamily { Ok(()) } else { Err(e) }).unwrap();
@@ -213,8 +216,50 @@ fn every_program() {
     assert_eq!(word(&built(&root, false, &[]), BASE + 0x3c00), Some(0x5280_0020));
     let (s, p) = look(&Picks::default());
     assert_eq!(state(&s, &root, &p), Ok(State::Current));
+    // without the game's code the need for it can't be seen: the copy stays
+    let p = plan(&s, &root, &[], None, None, &Picks::default());
+    assert!(state(&s, &root, &p).is_err() && write(&s, &root, &p).is_err());
     remove_all(&root).unwrap();
     fs::remove_dir_all(&root).unwrap();
+    // the same mods folder used with ObeliskChamber afterwards: its copy has the files' own names, and the mods' files are on again
+    put("A", &[(0x1100, w(&[1])), (0x2100, w(&[2]))]);
+    put("H", &[]);
+    fs::write(root.join("H/exefs/h.sites"), format!("@nsobid {ID}\ninline 0x7100001000\n")).unwrap();
+    let (s, p) = look(&Picks::default());
+    write(&s, &root, &p).unwrap();
+    set(Host::default());
+    let (s, p) = look(&Picks::default());
+    write(&s, &root, &p).unwrap();
+    assert!(root.join(FOLDER).join(format!("A/exefs/{ID}.ips")).exists() && root.join(format!("A/exefs/{ID}.ips")).exists());
+    let (s, p) = look(&Picks::default());
+    assert_eq!(state(&s, &root, &p), Ok(State::Current));
+    set(Host { kind: Kind::FefwRecomp, ..Default::default() });
+    remove_all(&root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    // different code there: only the mod's maker knows which one is meant
+    put("A", &two);
+    fs::write(root.join(format!("A/exefs/{ID}{}.ips", "0".repeat(24))), ips(&[(0x3d00, w(&[0x5280_0040, 0xd65f_03c0]))])).unwrap();
+    assert!(look(&Picks::default()).1.fixes[0].blocked.as_ref().unwrap().contains("different code"));
+    fs::remove_dir_all(&root).unwrap();
+    // a mod folder that is a link
+    #[cfg(unix)]
+    {
+        put("A", &[(0x2100, w(&[1]))]);
+        let far = dir.join("elsewhere");
+        fs::rename(root.join("A"), &far).unwrap();
+        std::os::unix::fs::symlink(&far, root.join("A")).unwrap();
+        std::os::unix::fs::symlink(&root, far.join("round")).unwrap();
+        put("H", &[]);
+        fs::write(root.join("H/exefs/h.sites"), format!("@nsobid {ID}\ninline 0x7100002000\n")).unwrap();
+        let (s, p) = look(&Picks::default());
+        write(&s, &root, &p).unwrap();
+        assert!(!far.join(format!("exefs/{ID}.ips")).exists());
+        let (s, p) = look(&Picks::default());
+        assert_eq!((state(&s, &root, &p), write(&s, &root, &p)), (Ok(State::Current), Ok(State::Current)));
+        assert_eq!(remove_all(&root), Ok(true));
+        assert!(far.join(format!("exefs/{ID}.ips")).exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
     // a jump into another code file stops it too, whatever Fateloom does: that mod is left alone
     put("A", &[(0x1200, w(&[bl(BASE + 0x1100, BASE - 0x10000)])), (0x2100, w(&[1]))]);
     put("B", &[(0x2100, w(&[2]))]);

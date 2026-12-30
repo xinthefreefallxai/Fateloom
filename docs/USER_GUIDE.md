@@ -44,12 +44,15 @@
      - To switch a copy off, press **Take the copies away**. Don't use the game's mod menu for it: Fateloom writes the folder new.
      - Before you delete Fateloom or the folder `00-Fateloom code` by hand, press **Take the copies away**, so that your mods' patch
        files are switched on again. If the folder is already gone, read your mods in Fateloom again and press it then.
+     - In the Eden family, keep Fateloom's folders switched on under Add-Ons, and open Fateloom after you remove or switch off a mod
+       before you play: its patches are in the merged copy too.
      - Sometimes only one of the two can win, or neither. Fateloom says why.
 
      **Two code patches change the same code** (every program): without a pick, the last mod by name goes on top, and parts of the
      other mod's change can stay around it. EmblemWeave doesn't build the game at all until you pick. Fateloom shows each place with every mod's version side by side:
      - Keep your dump's `exefs` folder beside the `romfs` folder you set on the Overview. Fateloom compares the patches with the game's
-       own code in it.
+       own code in it. In the Eden family, **Dump RomFS** doesn't make that folder: turn on **Dump ExeFS** in the emulator's
+       Filesystem settings and start the game once without mods, then put the `exefs` folder it makes beside your `romfs` folder.
      - Pick who wins at each place, or let one mod win everywhere. One mod's changes often need each other, so the same mod everywhere
        is the safer pick. All the places the mods don't share are kept from both.
      - If one mod was made to go on top of the other, leave it without a pick.
