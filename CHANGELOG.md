@@ -8,7 +8,12 @@
   the result wins (for decimal results you pick). `fateloom-cli hooks` does the same from a terminal.
 - From trying mods on GameBanana: mods made for 131072 that change AssetTable or Skill work with 1.2.0's new columns, mods that
   number their added groups in their own way are read, a mod that changes nearly every row can be merged, and two code mods that
-  carry the same helper code can both be used (ObeliskChamber).
+  carry the same helper code can both be used.
+- Clashing code patches can now be merged for fefw-recomp, EmblemWeave and the Eden family too, not only for ObeliskChamber: pick who
+  wins where a patch sits on a hook or two patches change the same code, and the rest of both mods is kept. Those programs would still
+  use the mods' own patch files, so Fateloom switches a clashing one off by adding `.fateloom-off` to its name, and on again when
+  you take the copies away. What is in the file doesn't change.
+- When two mods want the same free space for added code, either of them can now be the one that moves.
 
 ## 0.1.0 (unreleased)
 

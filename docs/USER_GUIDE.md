@@ -18,39 +18,47 @@
    - **Code and hooks** lists where code patches and hooks clash. On a PC port, with its exe set on the Overview and its Set up
      done, each hook is also checked against the game's code:
      - **No other change found**: no mod's patch touches that spot.
-     - **A mod changes the exact spot**: on ObeliskChamber, pick who wins there (see below). fefw-recomp's and
-       EmblemWeave's Set up stops, so choose one of the two mods there.
+     - **A mod changes the exact spot**: pick who wins there (see below).
      - **Made for another game version**: the spot may be somewhere else in your game. Fateloom shows the new address for the mod's maker. It doesn't
        change the mod: many mods hold more addresses inside their DLL, and those need updating too.
      - **No clear spot**: Fateloom can't tell where the hook belongs. Ask the mod's maker.
 
-     **Two mods change the same spot** (ObeliskChamber): one mod's code patch changes the exact place another mod hooks. Set up
-     would leave out all of the first mod's code patches. Fateloom shows both changes side by side:
+     **Two mods change the same spot** (recomps): one mod's code patch changes the exact place another mod hooks. ObeliskChamber's
+     Set up would leave out all of the first mod's code patches; fefw-recomp's and EmblemWeave's would stop. Fateloom shows both
+     changes side by side:
      - On one side is the mod with the hook, with what its maker says it does. On the other is the game's code as the patch
        changes it.
      - Pick who wins there. The other mod's change at that spot does nothing; everything else both mods change is kept. The mod
        with the hook wins until you pick.
      - Press **Merge with these picks**, or Weave. Fateloom writes a copy of the patches in a mod folder named
-       `00-Fateloom code`. Your mods' own files stay as they are.
-     - Run Set up (Rebuild the game code). It still names the mod with the patches as left out and uses the copy in its place.
+       `00-Fateloom code`.
+       - On ObeliskChamber your mods' own files stay as they are.
+       - On fefw-recomp, EmblemWeave and the Eden family, the mod's own patch file would still be used. So Fateloom switches it off:
+         it adds `.fateloom-off` to the end of the file's name. What is in the file doesn't change, and it gets its name back when it
+         isn't needed any more or you press **Take the copies away**.
+     - Run Set up (ObeliskChamber: Rebuild the game code; EmblemWeave: build the game again). In the Eden family, just start the game
+       again. ObeliskChamber's Set up still names the mod with the patches as left out and uses the copy in its place.
      - Play a little with both mods. Fateloom can't tell whether they get along in the game.
      - After you add, update, switch off or remove one of these mods, read your mods in Fateloom again and update the copies or
        take them away, then run Set up. Until then the copy stays in the game, and it can keep the first mod's own patches out.
      - To switch a copy off, press **Take the copies away**. Don't use the game's mod menu for it: Fateloom writes the folder new.
+     - Before you delete Fateloom or the folder `00-Fateloom code` by hand, press **Take the copies away**, so that your mods' patch
+       files are switched on again. If the folder is already gone, read your mods in Fateloom again and press it then.
      - Sometimes only one of the two can win, or neither. Fateloom says why.
 
-     **Two code patches change the same code** (ObeliskChamber): without a pick, Set up puts the last mod by name on top, and parts of the
-     other mod's change can stay around it. Fateloom shows each place with every mod's version side by side:
+     **Two code patches change the same code** (every program): without a pick, the last mod by name goes on top, and parts of the
+     other mod's change can stay around it. EmblemWeave doesn't build the game at all until you pick. Fateloom shows each place with every mod's version side by side:
      - Keep your dump's `exefs` folder beside the `romfs` folder you set on the Overview. Fateloom compares the patches with the game's
        own code in it.
      - Pick who wins at each place, or let one mod win everywhere. One mod's changes often need each other, so the same mod everywhere
        is the safer pick. All the places the mods don't share are kept from both.
      - If one mod was made to go on top of the other, leave it without a pick.
-     - Merge and run Set up as above. The picks are in a second mod folder, `zz-Fateloom code`.
-     - Two mods can also add code of their own in the same free space. Set up would leave the second one out. Fateloom moves its
-       code out of the way in a copy, so there is nothing to pick. When it can't, it says why.
+     - Merge and run Set up as above. The picks are in a second mod folder, `zz-Fateloom code` (not on EmblemWeave).
+     - Two mods can also add code of their own in the same free space. They would get in each other's way. Fateloom moves one mod's
+       code in a copy, so there is nothing to pick. When it can't, it says why: that space is small, and a few big mods fill it.
+       On EmblemWeave, mods that add code there don't work at all.
        When both add the very same code, as mods by one author can, it is used once.
-     - Update or take away the copies **before** you run Set up when you remove one of these mods. A leftover piece of a removed mod can
+     - Update or take away the copies **before** you run Set up or start the game when you remove one of these mods. A leftover piece of a removed mod can
        crash the game.
 
      For a mod made for another game version, Fateloom also needs that version's code. ObeliskChamber keeps it when you switch

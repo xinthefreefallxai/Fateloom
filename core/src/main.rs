@@ -272,9 +272,14 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
 /// The mods whose patches sit on another mod's hook, both changes at each spot, and Fateloom's copies; `write`: make them now.
 fn print_fixes(s: &fateloom::code::Scan, root: &Path, plan: &fateloom::codefix::Plan, game: Option<&fateloom::codefix::Original>, write: bool) -> Result<fateloom::codefix::State, String> {
     use fateloom::codefix::{self, State, Winner, FOLDER, LAST};
+    for (m, why) in &plan.odd {
+        println!("  {m} can't be compared with other mods: {why}");
+    }
     for f in &plan.fixes {
         if let Some(m) = f.moved.as_ref().filter(|m| m.same) {
             println!("  {} and {} both add the same code at 0x{:x}: {}'s copy leaves that to {}", m.with, f.mod_name, m.from, f.mod_name, m.with);
+        } else if let Some(m) = f.moved.as_ref().filter(|m| m.from == m.to) {
+            println!("  {} and {} both add code at the same place: {}'s stays at 0x{:x}", m.with, f.mod_name, f.mod_name, m.from);
         } else if let Some(m) = &f.moved {
             println!("  {} and {} both add code at the same place: {}'s moves from 0x{:x} to 0x{:x}", m.with, f.mod_name, f.mod_name, m.from, m.to);
         }
@@ -294,6 +299,12 @@ fn print_fixes(s: &fateloom::code::Scan, root: &Path, plan: &fateloom::codefix::
             for (name, w, why) in [(&hooks, Winner::Hook, &x.no_hook), (&f.mod_name, Winner::Patch, &x.no_patch)] {
                 println!("    {} {name}{}", if x.winner == Some(w) { "wins:" } else { "or:  " }, why.as_ref().map(|t| format!(" (not possible: {t})")).unwrap_or_default());
             }
+        }
+        if f.joined {
+            println!("  {}: two of its patch files both add code, which stops Set up: the copy has them in one", f.mod_name);
+        }
+        if !f.lost.is_empty() {
+            println!("  {}: gives way to other mods at {} byte(s)", f.mod_name, f.lost.len());
         }
         if let Some(why) = &f.blocked {
             println!("  {}: can't be fixed: {why}", f.mod_name);
@@ -317,6 +328,7 @@ fn print_fixes(s: &fateloom::code::Scan, root: &Path, plan: &fateloom::codefix::
         }
         match &c.winner {
             Some(w) => println!("    wins: {w}{}", if c.pick.is_none() { " (not picked)" } else { "" }),
+            None if !fateloom::host::last_patch_counts() => println!("    no pick: the game can't be built until one is picked"),
             None => println!("    no pick: {} comes last and counts{}", c.mods.last().unwrap(), if c.mixed { ", with parts of the others left around it" } else { "" }),
         }
         for (m, why) in &c.no {
@@ -326,7 +338,7 @@ fn print_fixes(s: &fateloom::code::Scan, root: &Path, plan: &fateloom::codefix::
     let was = codefix::state(s, root, plan)?;
     if write && matches!(was, State::Needed | State::Outdated) {
         let now = codefix::write(s, root, plan)?;
-        println!("  {}", if now == State::Current { format!("wrote Fateloom's copies ({FOLDER}, {LAST}); run Set up before you play") } else { format!("removed Fateloom's copies: nothing needs them any more; run Set up before you play") });
+        println!("  {}", if now == State::Current { format!("wrote Fateloom's copies ({FOLDER}, {LAST}). {}", fateloom::host::after_code_change()) } else { format!("removed Fateloom's copies: nothing needs them any more. {}", fateloom::host::after_code_change()) });
         return Ok(now);
     }
     match was {
@@ -550,7 +562,8 @@ fn code_cmd(args: &[String]) -> ExitCode {
     }
     println!("same bytes patched by two mods: {}", r.byte_clashes.len());
     for c in &r.byte_clashes {
-        println!("  {} bytes from offset 0x{:x}: {} ({}) then {} ({}) - {} wins", c.bytes, c.at, c.first.0, c.first.1, c.later.0, c.later.1, c.later.0);
+        let end = if fateloom::host::last_patch_counts() { format!("{} wins", c.later.0) } else { "the game can't be built while they differ".into() };
+        println!("  {} bytes from offset 0x{:x}: {} ({}) then {} ({}) - {end}", c.bytes, c.at, c.first.0, c.first.1, c.later.0, c.later.1);
     }
     println!("places two or more mods hook: {}", r.shared_sites.len());
     for x in &r.shared_sites {
