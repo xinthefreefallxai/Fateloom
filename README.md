@@ -6,7 +6,7 @@
 
 When two mods change the same game file, only one of them normally works. Fateloom finds those clashes and weaves the data
 tables that several mods change into one merged mod, so every mod's rows are kept. It also shows where mods' code patches and
-hooks collide. Your own mods are never changed: Fateloom only adds its merged mod (and, for ObeliskChamber code mods, a folder of their recorded table edits; for code mods, the hook helper if you add it), and can remove what it added.
+hooks collide. Your own mods are never changed: Fateloom only adds its merged mod (and, for ObeliskChamber code mods, a folder of their recorded table edits and folders of fixed code patches; for code mods, the hook helper if you add it), and can remove what it added.
 
 ## Works with
 
@@ -32,7 +32,7 @@ Full steps, including where each program keeps its mods: [user guide](docs/USER_
 | Same value changed by several mods | You pick which mod's version is used (the load-order winner until you pick). For rows without a name of their own, you can keep every version. |
 | Models, textures, sound | Can't be merged. Fateloom says which mod's copy is used. |
 | Code mods that hook the same place (recomps) | The optional hook helper puts them in an order where every mod gets its turn. When two replace the same thing, both count if the game only looks something up there. Otherwise one of them runs, and you pick which. |
-| Code patches | Reported when two mods write the same bytes. |
+| Code patches | Reported when two mods write the same bytes, and when a hook no longer stands on the game's own code (PC ports). On ObeliskChamber, you can pick who wins where a patch sits on a hook or two patches change the same code, and the rest of both mods is kept. |
 | DLL mods' table edits (ObeliskChamber) | Recorded by starting the game once without a window, then merged like data mods. Needs an ObeliskChamber version that can record them (coming soon; Fateloom tells you when yours can't yet). |
 
 ## For mod makers

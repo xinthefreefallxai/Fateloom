@@ -89,6 +89,98 @@ The list beside the exe is the one the game was built with: the port's sites, th
 a build ID in its heading comment, else its folder's name; a list for another version gives no sites. A build ID may be
 given as its start (16 or more hex digits).
 
+### Hooks against the game's code
+
+`movehook.rs` compares each `.sites` hook with the code the game will run. It only reports; no mod is changed (for a patch on a
+hook, see the next section).
+
+- **The game's code** is the `main` the recomp runs: the one its settings file names (`[fs] main`, else `[fs] exefs`), else the one
+  Set up unpacked, `exefs/main` in the folder of its exe (release package) or `game/dump/exefs/main` (source tree). Set up
+  writes the mods' patches into that file, so patches are looked up by address, not by comparing code. Set up unpacks the game's own packed file; Fateloom reads plain and LZ4 files only.
+- **Changed by a mod:** a patch for the same build covers the hooked instruction (the mod's own patch counts too). Set up refuses
+  that: ObeliskChamber leaves the patching mod out (`apply_exefs_patches`), fefw-recomp and EmblemWeave stop.
+- **Whole `main` files:** only ObeliskChamber uses them (`layered_picks`, `collect_layered`): the first by name, left out when it is
+  for another build or shorter, else its changed bytes count as patches, so it never moves code. Off with
+  `[mods] layered_exefs = off` or the recomp patch rules. `exefs = off` in a mod's `mod.ini` leaves out its patches and whole
+  files, not its hooks. Such hooks give way when another mod's patch is on them (`sites_for_patches`).
+- **Moved:** the hook is for another game version, and that version's `main` is at hand: the player gave it, or ObeliskChamber kept
+  it after a version switch (`build/versions/<build ID>/exefs/main`, `build_paths`). A mod with hooks for the game's own version
+  is checked by those alone.
+- **Finding a place again** (`locate`): call targets, page addresses and load offsets are left out of each instruction, since a
+  new build changes them. The place is where the most instructions in a row are the same (up to 64 each way, at least 12), and
+  must be the only such place in both versions. With equal places on either side, how far the code around the hook moved
+  decides. Anything else is "no place is clearly the same".
+
+### A patch on another mod's hook
+
+`codefix.rs`, ObeliskChamber only. Set up leaves out every patch of a mod that writes a hooked instruction
+(`apply_exefs_patches`). The player picks who counts at that spot, and Fateloom writes a copy of the patching mod's code patches and
+whole code files to `00-Fateloom code/<mod>/exefs`. Set up still leaves the original out and applies the copy.
+
+- **The hook wins** (the default): the copy leaves out the bytes it writes to the hooked instruction, so the hook runs over the
+  game's own code there.
+- **The patch wins:** Set up accepts no write on a hooked instruction, so the copy goes around it. The instruction before it becomes
+  a branch to the free end of the last page of the game's code, where that instruction, the patched one and a branch back stand
+  (`exefs/fateloom/<build>.ips`; `arm.rs` moves them). The hook stays set and never runs. Not possible when the game reaches the
+  spot any other way (a direct branch to it, a function's start), when the instruction before is hooked, changed by another mod or
+  a call, when one of the two can't be moved, when the spot is the comparison before a jump table (the lifter reads the number of
+  cases there), when there is no free space, or when another midhook is within 0x4000 bytes: the way around cuts the game's
+  function in two, and the lifter may then not call that hook.
+- **Why not both:** running the hook and then the patched instruction does both changes at once, which neither mod expects.
+- **The game's own code** is needed for the patch to win: the `main` beside the player's game files (packed as in the dump:
+  `zbic.rs` unpacks it and checks the hash the file gives), a copy without mods that Set up made (`build/exefs_base`, gone when it is done), or the
+  one the recomp runs. Only a file for the game version the recomp is set up with counts. Set up writes the mods' patches into that last one and lists them in
+  `exefs_mods.txt`; it is used only when it holds just what those mods' files say now, and what our own copies replaced is in
+  the marker file. A pick that can't win for want of this code is kept, and nothing is written until it can or the player picks
+  again.
+- **Load order:** of whole code files the first mod by name counts (`layered_picks`), so the copy sorts first. Of patches on the
+  same bytes the last mod counts, which the copy's place would change: see the next section for who counts then. Patch files for
+  another game version that overlap another mod's stay out of the copy.
+- **Not merged either:** a whole `main`, a code file another mod replaces too, whole code files in a folder that sorts before the
+  copies, a mod with a file Fateloom can't read, and a patch on one of the port's own hook places (Set up refuses the copy too;
+  only known when the port's hook list is found). The hook can't win over a change of several instructions in a row.
+- **Not seen:** related changes a few instructions away from the spot (the copy keeps those), and a jump to the spot through an
+  address worked out while the game runs.
+- **Stale copies:** if the hook mod goes away and Set up runs before Fateloom does, the copy is applied before the original. The
+  original's change at the hook can then stay out, because both want the same free space for added code.
+- **The folder** carries `fateloom_code.txt`. Only a folder with it is replaced or removed, and Fateloom doesn't read it as a mod.
+  Fateloom compares it with the mods on every read, and Weave refreshes it.
+- **fefw-recomp and EmblemWeave:** their Set up stops as long as the original mod is in the folder, so a copy doesn't help.
+
+### Two mods' patches on the same code
+
+`clash.rs` and `codefix.rs`, ObeliskChamber only, in `main`. Needs the game's own code without any mod in it: once Set up has written
+the mods into the `main` the recomp runs, only the one from the dump will do. Without it nothing is compared, and what our folders
+hold already stays as it is.
+
+- **What Set up does:** it applies the mods by name, ignoring case (`mod_sort_key`, `[mods] exefs_order`), and a later mod's bytes
+  stand over an earlier one's. So parts of the earlier mod's change can stay around the later one's.
+- **A clash in code** is a row of changed instructions of one mod that meets another mod's, unless they agree on every instruction
+  both write. An instruction written as the game has it counts only where another mod changes it. A mod that wins gets its whole
+  row, and where only the loser changed something, the game's own instruction comes back. Rows that meet through a third mod are one
+  clash.
+- **A clash in data** is just the bytes both write.
+- **Picks:** without one, nothing is written and Set up does as above. With one, the winner's piece is written again to
+  `zz-Fateloom code/exefs/<build>.ips`, which Set up applies last. A mod whose name sorts after that folder can't be handled. The
+  picks are in that folder's `fateloom_code.txt`, by address; a pick still counts while the clash
+  overlaps the place it was made for.
+- **Not compared:** a mod with a patch outside the code and data (what Set up does then depends on the file and the settings), or with
+  text in a `.pchtxt`. Its overlaps are only listed, nobody can win a clash it is part of, and a mod that shares free space with it isn't
+  compared either.
+- **With a copy of ours in play** (a hook, or moved code) there is always a winner, by default the last mod by name, since the copy
+  comes first and the order would otherwise change.
+- **Added code in the same place:** the space behind the game's code up to the end of the page is free, and a second mod that writes
+  there is left out whole (`cave_owner`). Its copy has that code moved to where nobody else's is (`relocate`): direct branches, `adr`
+  and loads by distance are changed on both sides, and followed from the mod's own patches through the added code. Nothing is
+  moved when a way in or out can't be followed (a page address, a stored pointer, code reached only another way), when there is no
+  room, or when the free space behind the fixed data is what both want. An address the mod works out piece by piece in registers is
+  not seen.
+- **Not seen:** that one mod's changes in different places need each other, and two patches that change different instructions
+  without touching.
+- **Stale:** as with the copies, a mod that goes away must be taken out by Fateloom too before Set up runs, or its piece stays in.
+
+Not covered: patches removed since the last Set up (they are still in the game's `main`), hooks a DLL makes on its own, code outside `main`, and a function whose meaning changed around an unchanged hook.
+
 ## Hook helper
 
 `hooks/` builds `fateloom_hooks.dll`, a code mod that Fateloom puts into `00-Fateloom hooks/exefs/` (`core/src/hookmod.rs`). It

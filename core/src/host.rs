@@ -108,6 +108,17 @@ pub fn last_wins() -> bool {
     fefw_family()
 }
 
+/// What Set up does when a mod's patch writes the instruction another mod hooks. ObeliskChamber leaves the patching mod out
+/// (game-build/release/fefw_build.py `apply_exefs_patches`); fefw-recomp (same function) and EmblemWeave (docs/PATCHES.md, "Hook
+/// sites and patch conflicts") stop.
+pub fn on_patched_hook(patcher: &str) -> String {
+    if kind() == Kind::ObeliskChamber {
+        format!("Set up leaves {patcher} out because of this")
+    } else {
+        "Set up stops because of this until one of the mods is switched off".into()
+    }
+}
+
 /// Load-order compare of two mod names: name bytes, or ignoring case for Ryujinx on Windows.
 pub fn order(a: &str, b: &str) -> std::cmp::Ordering {
     order_for(kind(), a, b)
