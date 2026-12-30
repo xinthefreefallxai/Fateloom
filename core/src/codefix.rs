@@ -95,13 +95,17 @@ struct Detour {
     code: Vec<u32>,
 }
 
-/// Code a mod adds, moved out of another mod's way.
+/// Code a mod adds, moved out of another mod's way, or left out where the other mod adds the very same bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moved {
     /// The mod that has the space.
     pub with: String,
     pub from: u64,
     pub to: u64,
+    /// Nothing moves: what both add there is the same, and the copy leaves it to the other mod.
+    pub same: bool,
+    /// The mods the copy leaves bytes to: it only works beside them.
+    needs: BTreeSet<String>,
     build: String,
     bytes: Bytes,
 }
@@ -536,16 +540,20 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
     layers.sort_by_cached_key(|l| if l.copied { (0, copy_name(&l.name).to_lowercase()) } else { (1, String::new()) });
     // the space behind the code, and behind the fixed data: the first mod to write there has it, and Set up leaves the next one out
     let (gap, data_gap) = ((game.text_end(), game.text_limit()), game.data_gap());
-    let mut owner: BTreeMap<u64, String> = BTreeMap::new();
+    let mut owner: BTreeMap<u64, (String, u8)> = BTreeMap::new();
     let mut k = 0;
     while k < layers.len() {
         let l = &layers[k];
-        let adds = |g: (u64, u64)| l.bytes.range(g.0..g.1).map(|(a, _)| *a);
-        let Some(with) = adds(gap).chain(adds(data_gap)).find_map(|a| owner.get(&a)).cloned() else {
-            owner.extend(adds(gap).chain(adds(data_gap)).map(|a| (a, l.name.clone())));
+        let adds = |g: (u64, u64)| l.bytes.range(g.0..g.1).map(|(a, b)| (*a, *b));
+        let both: Vec<(u64, u8, &(String, u8))> = adds(gap).chain(adds(data_gap)).filter_map(|(a, b)| Some((a, b, owner.get(&a)?))).collect();
+        let Some((from, _, (with, _))) = both.first().cloned() else {
+            owner.extend(adds(gap).chain(adds(data_gap)).map(|(a, b)| (a, (l.name.clone(), b))));
             k += 1;
             continue;
         };
+        let (with, equal) = (with.clone(), both.iter().all(|(_, b, o)| *b == o.1));
+        let owners: BTreeSet<String> = both.iter().map(|x| x.2 .0.clone()).collect();
+        let shared: BTreeSet<u64> = both.iter().map(|x| x.0).collect();
         let mut l = layers.remove(k);
         let mut f = Fix::new(&l.name);
         f.leave = leave(s, &l.name, Some(game));
@@ -554,12 +562,27 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
             taken.extend(p.ranges.iter().filter(|r| r.0 >= 0x100).map(|(o, n)| (o - 0x100 + MAIN_BASE, o + n - 0x100 + MAIN_BASE)));
         }
         let in_data = l.bytes.range(data_gap.0..data_gap.1).any(|(a, _)| owner.contains_key(a));
-        let moved = if in_data { Err("both add data in the same free space, and Fateloom can only move code".into()) } else { clash::relocate(&l.bytes, game, &taken) };
+        let mut needs = BTreeSet::new();
+        let moved = if in_data {
+            Err("both add data in the same free space, and Fateloom can only move code".into())
+        } else {
+            // moved first: that copy works on its own
+            clash::relocate(&l.bytes, game, &taken).or_else(|e| {
+                if !equal {
+                    return Err(e);
+                }
+                // the same helper code, as mods of one author often carry
+                needs = owners;
+                let mut b = l.bytes.clone();
+                b.retain(|a, _| !shared.contains(a));
+                Ok((b, from, from))
+            })
+        };
         match moved {
             Ok((bytes, from, to)) => {
                 used.extend(bytes.range(gap.0..gap.1).map(|(a, _)| (*a, a + 1)));
                 l.bytes = bytes.clone();
-                f.moved = Some(Moved { with, from, to, build: build.clone(), bytes });
+                f.moved = Some(Moved { with, from, to, same: !needs.is_empty(), needs, build: build.clone(), bytes });
                 f.blocked = blocked(s, &f, Some(game)).or_else(|| (!names.insert(copy_name(&f.mod_name).to_lowercase())).then(|| "another mod's copy would have the same folder name".into()));
                 settle(s, mods_root, &mut f);
             }
@@ -567,7 +590,7 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         }
         if f.blocked.is_none() {
             // it now comes first; what it writes there is nobody else's
-            owner.extend(l.bytes.range(gap.0..gap.1).chain(l.bytes.range(data_gap.0..data_gap.1)).map(|(a, _)| (*a, l.name.clone())));
+            owner.extend(l.bytes.range(gap.0..gap.1).chain(l.bytes.range(data_gap.0..data_gap.1)).map(|(a, b)| (*a, (l.name.clone(), *b))));
             let name = copy_name(&l.name).to_lowercase();
             let at = layers.iter().take_while(|x| x.copied && copy_name(&x.name).to_lowercase() < name).count();
             layers.insert(at, Layer { copied: true, beyond: None, ..l });
@@ -591,6 +614,11 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         layers.retain(|l| l.name != name);
         if let Some(f) = plan.fixes.iter_mut().find(|f| f.mod_name == name) {
             f.blocked = Some(format!("another mod patches some of the same places, and {why}"));
+        }
+        // a copy that leaves code to a mod without one now has nothing there to call
+        while let Some(f) = plan.fixes.iter_mut().find(|f| f.blocked.is_none() && f.moved.as_ref().is_some_and(|m| m.needs.iter().any(|n| !layers.iter().any(|l| l.name == *n)))) {
+            f.blocked = Some("it shares added code with a mod that can't be used here".into());
+            layers.retain(|l| l.name != f.mod_name);
         }
     };
     plan.looked = layers.into_iter().map(|l| l.name).collect();
@@ -1640,6 +1668,53 @@ mod tests {
         let s = crate::code::scan(&root);
         let p = plan(&s, &root, &[], None, Some(&game), &Picks::default());
         assert!(p.fixes[0].blocked.as_ref().unwrap().contains("can't follow"));
+    }
+
+    #[test]
+    fn shared_added_code_is_written_once() {
+        let base = 0x7100000000u64;
+        // 16 bytes free behind the code
+        let (game, free) = (nops(0xbfc), base + 0x2ff0);
+        let bl = |from: u64, to: u64| arm::b(from, to).unwrap() | 0x8000_0000;
+        let call = |off: u32, to: u64| (off, code(&[bl(base + off as u64 - 0x100, to)]));
+        // both carry the same helper; B has more behind it
+        let help = code(&[0x3f80_0000, 0xd65f_03c0]);
+        let more = code(&[bl(free + 8, free), 0xd65f_03c0]);
+        let a = [call(0x1100, free), (0x30f0, help.clone())];
+        let b = [call(0x1200, free + 8), (0x30f0, [help.clone(), more.clone()].concat())];
+        fn refs(v: &[(u32, Vec<u8>)]) -> Vec<(u32, &[u8])> {
+            v.iter().map(|(o, d)| (*o, d.as_slice())).collect()
+        }
+        let look = |name: &str, mods: &[(&str, &[(u32, Vec<u8>)])], game: &Original| {
+            let mods: Vec<_> = mods.iter().map(|(n, v)| (*n, refs(v))).collect();
+            let root = patches(name, &mods.iter().map(|(n, v)| (*n, v.as_slice())).collect::<Vec<_>>());
+            let s = crate::code::scan(&root);
+            let p = plan(&s, &root, &[], None, Some(game), &Picks::default());
+            (root, s, p)
+        };
+        let (root, s, p) = look("shared", &[("A", &a), ("B", &b)], &game);
+        let f = &p.fixes[0];
+        let m = f.moved.as_ref().unwrap();
+        assert_eq!((p.fixes.len(), f.mod_name.as_str(), f.blocked.clone(), m.with.as_str(), m.same), (1, "B", None, "A", true));
+        assert!(p.clashes.is_empty());
+        write(&s, &root, &p).unwrap();
+        let got = applied(&root, &[&format!("{FOLDER}/B")]);
+        assert!(!got.contains_key(&free) && !got.contains_key(&(free + 7)));
+        assert_eq!(at(&got, free + 8).to_le_bytes(), more[..4]);
+        assert_eq!(arm::target(at(&got, base + 0x1100), base + 0x1100), Some(free + 8));
+        // one byte of it differs: nothing to share
+        let mut other = b.to_vec();
+        other[1].1[1] ^= 1;
+        let (_, _, p) = look("shared2", &[("A", &a), ("B", &other)], &game);
+        assert!(p.fixes[0].blocked.is_some());
+        // C leaves code to A and B. B can't be used (a mod after our last folder changes its place): C can't either
+        let b = [call(0x1200, free), (0x30f0, [help.clone(), more[..4].to_vec()].concat())];
+        let c = [call(0x1300, free + 8), (0x30f0, [help, more].concat())];
+        let z = [(0x1200, code(&[0x5280_0020]))];
+        let (_, _, p) = look("shared3", &[("A", &a), ("B", &b), ("C", &c)], &game);
+        assert!(p.fixes.len() == 2 && p.fixes.iter().all(|f| f.blocked.is_none()));
+        let (_, _, p) = look("shared4", &[("A", &a), ("B", &b), ("C", &c), ("zz_Z", &z)], &game);
+        assert_eq!(p.fixes.iter().map(|f| (f.mod_name.as_str(), f.blocked.is_some())).collect::<Vec<_>>(), [("B", true), ("C", true)]);
     }
 
     #[test]

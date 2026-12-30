@@ -273,7 +273,9 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
 fn print_fixes(s: &fateloom::code::Scan, root: &Path, plan: &fateloom::codefix::Plan, game: Option<&fateloom::codefix::Original>, write: bool) -> Result<fateloom::codefix::State, String> {
     use fateloom::codefix::{self, State, Winner, FOLDER, LAST};
     for f in &plan.fixes {
-        if let Some(m) = &f.moved {
+        if let Some(m) = f.moved.as_ref().filter(|m| m.same) {
+            println!("  {} and {} both add the same code at 0x{:x}: {}'s copy leaves that to {}", m.with, f.mod_name, m.from, f.mod_name, m.with);
+        } else if let Some(m) = &f.moved {
             println!("  {} and {} both add code at the same place: {}'s moves from 0x{:x} to 0x{:x}", m.with, f.mod_name, f.mod_name, m.from, m.to);
         }
         for (a, x) in &f.spots {

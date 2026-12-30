@@ -6,6 +6,9 @@
   game all get their turn. Code and hooks shows what each mod does at a shared place and lets you choose who goes first when two
   replace the same thing. Where the game only looks something up, two replacements both count: the one that changed
   the result wins (for decimal results you pick). `fateloom-cli hooks` does the same from a terminal.
+- From trying mods on GameBanana: mods made for 131072 that change AssetTable or Skill work with 1.2.0's new columns, mods that
+  number their added groups in their own way are read, a mod that changes nearly every row can be merged, and two code mods that
+  carry the same helper code can both be used (ObeliskChamber).
 
 ## 0.1.0 (unreleased)
 

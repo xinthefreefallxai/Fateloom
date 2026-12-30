@@ -669,7 +669,11 @@ impl App {
         for f in &s.plan.fixes {
             if let Some(m) = &f.moved {
                 ui.add_space(6.0);
-                ui.label(format!("{} and {} both add code of their own in the same free space. Fateloom moves {0}'s out of the way, so there is nothing to pick.", f.mod_name, m.with));
+                if m.same {
+                    ui.label(format!("{} and {} both add the same piece of code. Fateloom uses it once, so there is nothing to pick.", f.mod_name, m.with));
+                } else {
+                    ui.label(format!("{} and {} both add code of their own in the same free space. Fateloom moves {0}'s out of the way, so there is nothing to pick.", f.mod_name, m.with));
+                }
             }
             for (a, x) in &f.spots {
                 let hooks = x.hooks.iter().cloned().collect::<Vec<_>>().join(" and ");

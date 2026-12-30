@@ -49,6 +49,7 @@
      - Merge and run Set up as above. The picks are in a second mod folder, `zz-Fateloom code`.
      - Two mods can also add code of their own in the same free space. Set up would leave the second one out. Fateloom moves its
        code out of the way in a copy, so there is nothing to pick. When it can't, it says why.
+       When both add the very same code, as mods by one author can, it is used once.
      - Update or take away the copies **before** you run Set up when you remove one of these mods. A leftover piece of a removed mod can
        crash the game.
 

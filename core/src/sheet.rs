@@ -487,8 +487,10 @@ impl Sheets {
                         r.zero(o, 8, &what)?;
                         r.zero(o + 0x18, 8, &what)?;
                         let key = r.str_at(o + 8, &what)?;
-                        if u16_at(d, o + 0x10) as usize != g || (o + 0x10..o + 0x18).any(|s| r.slots.contains(&s)) || r.slots.contains(&(o + 0x28)) {
-                            return Err(format!("{what}: its numbers are out of order"));
+                        // (the group's own number, at +0x10, is its place in the game's files. Some mod tools add groups without counting on:
+                        // it is not kept, `write` numbers the groups by place)
+                        if (o + 0x10..o + 0x18).any(|s| r.slots.contains(&s)) || r.slots.contains(&(o + 0x28)) {
+                            return Err(format!("{what}: a pointer in its numbers"));
                         }
                         let n = u16_at(d, o + 0x12) as usize;
                         let rp = r.ptr(o + 0x20, &what)?;
