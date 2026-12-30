@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::merge::merge_sheets;
-use crate::sheet::{Body, Row, Sheets};
+use crate::sheet::{Body, Col, Group, Row, Sheets, Val};
 use crate::table::Table;
 
 /// Applies an IPS (PATCH ... EOF) or IPS32 (IPS32 ... EEOF) patch as the game program does: a bad start, a record past the end of
@@ -176,18 +176,138 @@ fn sides(old: &Sheets, new: &Sheets, m: &Sheets) -> (usize, usize) {
 /// newer version (a place both changed goes to the mod). Err: made from the older version, but its changes can't be brought over.
 pub fn bring_over(old: &Table, new: &Table, m: &Table) -> Result<Option<Table>, String> {
     let (Ok(so), Ok(sn), Ok(sm)) = (Sheets::read(old), Sheets::read(new), Sheets::read(m)) else { return Ok(None) };
-    if same_shape(&sm, &so) && !same_shape(&sm, &sn) {
-        return Err("the update changed the table's columns".into());
-    }
-    let (o, n) = sides(&so, &sn, &sm);
+    // (other columns than the game's own now, and those of before: older whatever the rows say)
+    let by_columns = same_shape(&sm, &so) && !same_shape(&sm, &sn);
+    let (o, n) = if by_columns { (1, 0) } else { sides(&so, &sn, &sm) };
     if o <= n {
         return Ok(None);
     }
     put_on(&so, sn, sm).map(Some)
 }
 
+/// How an update changed a table's sheets and columns: what an older copy needs to have the new ones. A column is the same when its
+/// name is. A new column holds what most rows of the updated table have there, in the game's older copy and the mod's alike, so the
+/// merge sees the update's own values as the update's change.
+struct Columns<'a> {
+    old: &'a Sheets,
+    new: &'a Sheets,
+    /// Per new sheet: the older sheet, and per new column where it comes from. None: a sheet the update added.
+    from: Vec<Option<(usize, Vec<Source>)>>,
+}
+
+enum Source {
+    Same(usize),
+    /// The column's type changed: what each older value became, seen in the game's own rows.
+    Changed(usize, HashMap<Val, Val>),
+    Fill(Val),
+}
+
+fn most<T: Clone + Eq + Hash>(l: impl Iterator<Item = T>) -> Option<T> {
+    let mut c: HashMap<T, (usize, usize)> = HashMap::new();
+    for (i, v) in l.enumerate() {
+        c.entry(v).or_insert((0, usize::MAX - i)).0 += 1;
+    }
+    c.into_iter().max_by_key(|(_, n)| *n).map(|(v, _)| v)
+}
+
+impl<'a> Columns<'a> {
+    fn of(old: &'a Sheets, new: &'a Sheets) -> Result<Columns<'a>, String> {
+        let mut from = Vec::new();
+        for n in &new.sheets {
+            let mut at = old.sheets.iter().enumerate().filter(|(_, o)| o.name == n.name);
+            let Some((oi, o)) = at.next() else {
+                from.push(None);
+                continue;
+            };
+            let cant = |why: &str| Err(format!("the update changed the columns of the sheet {}{why}", n.name));
+            if at.next().is_some() || o.kind != n.kind {
+                return cant("");
+            }
+            let mut cols = Vec::new();
+            for (ci, c) in n.cols.iter().enumerate() {
+                // (two columns can share a name: the first is the first in both, as long as there are as many)
+                let nth = n.cols[..ci].iter().filter(|x| x.name == c.name).count();
+                let many = |l: &[Col]| l.iter().filter(|x| x.name == c.name).count();
+                let same = o.cols.iter().enumerate().filter(|(_, x)| x.name == c.name).nth(nth);
+                if many(&o.cols) > 0 && many(&o.cols) != many(&n.cols) {
+                    return cant(": two have the same name");
+                }
+                cols.push(match same {
+                    Some((k, x)) if x.type_name == c.type_name && x.size == c.size => Source::Same(k),
+                    Some((k, _)) => {
+                        // rows with a key of their own in both
+                        let (ro, rn) = (keyed(&o.body), keyed(&n.body));
+                        let mut became = HashMap::new();
+                        for (key, a) in &ro {
+                            let (Some(a), Some(Some(b))) = (a, rn.get(key)) else { continue };
+                            became.entry(a.cells[k].clone()).or_insert_with(Vec::new).push(b.cells[ci].clone());
+                        }
+                        Source::Changed(k, became.into_iter().filter_map(|(a, b)| Some((a, most(b.into_iter())?))).collect())
+                    }
+                    None => match most(rows(&n.body).iter().map(|(_, r)| r.cells[ci].clone())) {
+                        Some(v) => Source::Fill(v),
+                        None => return cant(""),
+                    },
+                });
+            }
+            from.push(Some((oi, cols)));
+        }
+        Ok(Columns { old, new, from })
+    }
+
+    /// An older copy with the new columns.
+    fn widen(&self, s: &Sheets) -> Result<Sheets, String> {
+        if !same_shape(s, self.old) {
+            return Err("its columns are not the older version's".into());
+        }
+        let mut out = self.new.clone();
+        for (n, from) in out.sheets.iter_mut().zip(&self.from) {
+            let Some((oi, cols)) = from else { continue };
+            let gaps = most(rows(&n.body).iter().map(|(_, r)| r.gaps.clone()));
+            let row = |r: &Row| -> Result<Row, String> {
+                let mut cells = Vec::new();
+                for (c, col) in cols.iter().zip(&n.cols) {
+                    cells.push(match c {
+                        Source::Same(k) => r.cells[*k].clone(),
+                        Source::Fill(v) => v.clone(),
+                        Source::Changed(k, became) => became.get(&r.cells[*k]).cloned().ok_or_else(|| format!("the update changed what the column {} of the sheet {} holds", col.label(0), n.name))?,
+                    });
+                }
+                // (the bytes between columns have another length when the row's size changed)
+                let gaps = gaps.clone().filter(|g| g.len() != r.gaps.len()).unwrap_or_else(|| r.gaps.clone());
+                Ok(Row { cells, gaps, ..r.clone() })
+            };
+            n.body = match &s.sheets[*oi].body {
+                Body::Rows(l) => Body::Rows(l.iter().map(row).collect::<Result<_, _>>()?),
+                Body::Groups(l) => Body::Groups(l.iter().map(|g| Ok(Group { rows: g.rows.iter().map(row).collect::<Result<_, String>>()?, ..g.clone() })).collect::<Result<_, String>>()?),
+            };
+        }
+        Ok(out)
+    }
+}
+
+/// Rows by key, with their group's; None: a key more than one row has.
+fn keyed(b: &Body) -> HashMap<(Option<String>, String), Option<&Row>> {
+    let mut m = HashMap::new();
+    for (g, r) in rows(b) {
+        if let Some(k) = &r.key {
+            m.entry((g, k.clone())).and_modify(|x| *x = None).or_insert(Some(r));
+        }
+    }
+    m
+}
+
 /// What `m` changed of `old`, put on `new`.
 fn put_on(so: &Sheets, sn: Sheets, sm: Sheets) -> Result<Table, String> {
+    let wide;
+    let (so, sm) = if same_shape(so, &sn) {
+        (so, sm)
+    } else {
+        // the update changed columns: both older copies get the new ones first
+        let c = Columns::of(so, &sn)?;
+        wide = c.widen(so)?;
+        (&wide, c.widen(&sm)?)
+    };
     // (the merge the copy goes into checks that the table it ends up in reads back the same)
     let two = [sm, sn];
     let (mut out, _) = merge_sheets(so, &two, &["the mod".into(), "the game's update".into()], &|_, _, _| None).map_err(|e| e.to_string())?;
@@ -409,9 +529,55 @@ mod tests {
         let mut v = vals(&bring_over(&old, &new, &t(&[("a", 10), ("b", 2), ("c", 3)])).unwrap().unwrap());
         v.sort();
         assert_eq!(v, [2, 3, 8, 10]);
-        // the update adds a sheet: the copy is the older one's, and it is said
-        let two = table_of(&Sheets { extra: [0; 16], sheets: vec![sheet("S", vec![r3(None, "a", 1, &[])]), sheet("T", vec![r3(None, "a", 1, &[])])] });
-        assert!(bring_over(&old, &two, &t(&[("a", 10), ("b", 2), ("c", 3)])).is_err());
+        // the update adds a sheet: it comes along
+        let two = table_of(&Sheets { extra: [0; 16], sheets: vec![sheet("S", vec![r3(None, "a", 1, &["a"]), r3(None, "b", 5, &["b"]), r3(None, "c", 3, &["c"])]), sheet("T", vec![r3(None, "a", 1, &[])])] });
+        let got = Sheets::read(&bring_over(&old, &two, &t(&[("a", 10), ("b", 2), ("c", 3)])).unwrap().unwrap()).unwrap();
+        assert_eq!(got.sheets[1], Sheets::read(&two).unwrap().sheets[1]);
+        assert_eq!(vals(&table_of(&got)), [10, 5, 3]);
+    }
+
+    #[test]
+    fn a_column_the_update_added() {
+        use crate::sheet::tests::{r3, s as text, sheet, table_of};
+        // (two of the columns share a name, as in the game's Skill table)
+        let sheets = |v: Vec<Row>| {
+            let mut s = sheet("S", v);
+            let name = s.cols[1].name.clone();
+            s.cols[2].name = name;
+            Sheets { extra: [0; 16], sheets: vec![s] }
+        };
+        let old = sheets(vec![r3(Some("A"), "a", 1, &["x"]), r3(Some("B"), "b", 2, &["x"]), r3(None, "c", 3, &["y"]), r3(Some("D"), "d", 4, &["x"])]);
+        // 1.2.0-like: a text column in second place, most rows empty; B's number changes, E is new
+        let widen = |s: &Sheets, v: &[Val]| {
+            let mut s = s.clone();
+            let sh = &mut s.sheets[0];
+            let at = sh.cols[1].off;
+            sh.cols.iter_mut().skip(1).for_each(|c| c.off += 8);
+            sh.cols.insert(1, Col { name: Some("new".into()), type_name: Some("string".into()), flags: 0, size: 8, off: at });
+            sh.row_size += 8;
+            let Body::Rows(r) = &mut sh.body else { panic!() };
+            r.iter_mut().zip(v).for_each(|(r, v)| r.cells.insert(1, v.clone()));
+            s
+        };
+        let mut n = old.clone();
+        let Body::Rows(r) = &mut n.sheets[0].body else { panic!() };
+        r[1].cells[1] = crate::sheet::tests::n(20);
+        r.push(r3(Some("E"), "e", 5, &["x"]));
+        let none = Val::Str(None);
+        let new = widen(&n, &[text("voice"), none.clone(), none.clone(), none.clone(), none.clone()]);
+        let mut m = old.clone();
+        let Body::Rows(r) = &mut m.sheets[0].body else { panic!() };
+        r[0].cells[1] = crate::sheet::tests::n(100);
+        r.push(r3(Some("M"), "m", 9, &["x"]));
+        let got = Sheets::read(&bring_over(&table_of(&old), &table_of(&new), &table_of(&m)).unwrap().unwrap()).unwrap();
+        assert!(got.sheets[0].same_layout(&new.sheets[0]));
+        let Body::Rows(r) = &got.sheets[0].body else { panic!() };
+        let mut all: Vec<_> = r.iter().map(|r| (r.first_text().unwrap().to_string(), r.cells[1].clone(), r.cells[2].clone())).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        let num = crate::sheet::tests::n;
+        assert_eq!(all, [("a".into(), text("voice"), num(100)), ("b".into(), none.clone(), num(20)), ("c".into(), none.clone(), num(3)), ("d".into(), none.clone(), num(4)), ("e".into(), none.clone(), num(5)), ("m".into(), none, num(9))]);
+        // a mod made for the new version is left as it is
+        assert!(bring_over(&table_of(&old), &table_of(&new), &table_of(&new)).unwrap().is_none());
     }
 
     #[test]

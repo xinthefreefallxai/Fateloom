@@ -50,7 +50,9 @@ also the string pool.
   places where the two versions differ decide: a copy that has the older value in most of them was made from it. Its changes are then
   worked out against the older file and put on the newer one (a place both changed goes to the mod). This is done for a table only one
   mod changes too. The older file is the base's copy when the update's RomFS holds only its changed files (`[fs] romfs_patch`), else the
-  one in the folder the player gives. Without either, nothing is checked. A mod made to bring the older values back looks the
+  one in the folder the player gives. An update can also add a column or change a column's type (1.2.0 did both): the older
+  file and the mod's copy get the new columns first. A new column holds what most rows of the updated table have there, and a changed
+  type holds what the game's own rows became; a value the game's rows never had can't be brought over. Without either, nothing is checked. A mod made to bring the older values back looks the
   same as one made from the older file, so its values are not kept.
 - **Patches of data files** (`romfs_ext/<path>.ips`, ObeliskChamber and the Eden family). Their places are byte offsets in the file they
   were made for, and the game applies them to the merged file, where rows have moved. So each mod's patch is applied to its own copy, or to
@@ -198,6 +200,8 @@ hold already stays as it is.
   moved when a way in or out can't be followed (a page address, a stored pointer, code reached only another way), when there is no
   room, or when the free space behind the fixed data is what both want. An address the mod works out piece by piece in registers is
   not seen.
+  When every byte both write there is the same (one author's mods often carry the same helper code), nothing moves: the copy leaves
+  those bytes to the other mod.
 - **Not seen:** that one mod's changes in different places need each other, and two patches that change different instructions
   without touching.
 - **Stale:** as with the copies, a mod that goes away must be taken out by Fateloom too before Set up runs, or its piece stays in.

@@ -80,8 +80,8 @@ trait Item: Clone {
     fn key(&self) -> Option<&str>;
     fn same(&self, o: &Self) -> bool;
     fn content_hash(&self) -> u64;
-    /// Close enough to count as the same row changed (for rows matched by content).
-    fn similar(&self, o: &Self) -> bool;
+    /// How alike two rows matched by content are; 0: too little to be the same row changed.
+    fn likeness(&self, o: &Self) -> usize;
     /// For naming a row without a key.
     fn text(&self) -> Option<String>;
     /// Whether `out` holds every change `m` made to `base` (for groups: the group's own numbers; its rows are checked by their
@@ -125,12 +125,12 @@ impl Item for Row {
     fn content_hash(&self) -> u64 {
         hash(&(&self.key, self.f12, self.f14, &self.cells, &self.gaps))
     }
-    fn similar(&self, o: &Row) -> bool {
+    fn likeness(&self, o: &Row) -> usize {
         // columns only: key, header numbers and gaps match for almost any two unkeyed rows, so they say nothing
         let n = self.fields();
         let cols = n.saturating_sub(3);
         let eq = (3..n).filter(|&f| self.field_eq(o, f)).count();
-        cols > 0 && eq > 0 && eq * 2 >= cols
+        if eq * 2 >= cols { eq } else { 0 }
     }
     fn text(&self) -> Option<String> {
         self.first_text().map(String::from)
@@ -212,8 +212,8 @@ impl Item for Group {
     fn content_hash(&self) -> u64 {
         hash(&(&self.key, self.f14, self.w28, self.rows.iter().map(|r| r.content_hash()).collect::<Vec<_>>()))
     }
-    fn similar(&self, o: &Group) -> bool {
-        self.key == o.key
+    fn likeness(&self, o: &Group) -> usize {
+        (self.key == o.key) as usize
     }
     fn text(&self) -> Option<String> {
         self.rows.iter().find_map(|r| r.text())
@@ -275,6 +275,18 @@ fn diff(a: &[u64], b: &[u64]) -> Result<Vec<Edit>, String> {
         let mut d: isize = 0;
         'outer: loop {
             if d as usize > MAX_EDITS {
+                // as many rows on both sides: a mod that changed nearly every row in place
+                if n == m {
+                    for i in 0..n as usize {
+                        if ma[i] == mb[i] {
+                            out.push(Edit::Same(head + i, head + i));
+                        } else {
+                            out.extend([Edit::Delete(head + i), Edit::Insert(head + i)]);
+                        }
+                    }
+                    out.extend((0..tail).map(|i| Edit::Same(a.len() - tail + i, b.len() - tail + i)));
+                    return Ok(out);
+                }
                 return Err(format!("more than {MAX_EDITS} rows differ"));
             }
             let mut cur = vec![0u32; (2 * d + 1) as usize];
@@ -365,6 +377,47 @@ fn tokens<T: Item>(l: &[T], keyed: &HashSet<&str>) -> Vec<u64> {
     l.iter().map(|r| match r.key().filter(|k| keyed.contains(k)) { Some(k) => hash(&("key", k)), None => hash(&("row", r.content_hash())) }).collect()
 }
 
+/// Which added row each removed one became, both in order: the pairs that are the most alike together. `alike(a, b)` is 0 for two
+/// rows that are not the same one changed.
+fn pair_up(n: usize, m: usize, alike: &dyn Fn(usize, usize) -> usize) -> Vec<(usize, usize)> {
+    // too many to try every way: place by place when there are as many, else the first alike one
+    if n * m > 400_000 {
+        if n == m {
+            return (0..n).filter(|&i| alike(i, i) > 0).map(|i| (i, i)).collect();
+        }
+        let mut next = 0;
+        return (0..n)
+            .filter_map(|a| {
+                let b = (next..m).find(|&b| alike(a, b) > 0)?;
+                next = b + 1;
+                Some((a, b))
+            })
+            .collect();
+    }
+    let l: Vec<u32> = (0..n * m).map(|i| alike(i / m, i % m) as u32).collect();
+    // best[a][b]: the most alike the rows from a and b on can be together
+    let mut best = vec![0u32; (n + 1) * (m + 1)];
+    let at = |a: usize, b: usize| a * (m + 1) + b;
+    for a in (0..n).rev() {
+        for b in (0..m).rev() {
+            let both = if l[a * m + b] > 0 { l[a * m + b] + best[at(a + 1, b + 1)] } else { 0 };
+            best[at(a, b)] = both.max(best[at(a + 1, b)]).max(best[at(a, b + 1)]);
+        }
+    }
+    let (mut a, mut b, mut out) = (0, 0, Vec::new());
+    while a < n && b < m {
+        if l[a * m + b] > 0 && best[at(a, b)] == l[a * m + b] + best[at(a + 1, b + 1)] {
+            out.push((a, b));
+            (a, b) = (a + 1, b + 1);
+        } else if best[at(a, b)] == best[at(a + 1, b)] {
+            a += 1;
+        } else {
+            b += 1;
+        }
+    }
+    out
+}
+
 /// One mod's changes to the game's list.
 fn changes<T: Item>(base: &[T], m: &[T]) -> Result<Changes, String> {
     let keyed = unique_keys(base, m);
@@ -389,17 +442,10 @@ fn changes<T: Item>(base: &[T], m: &[T]) -> Result<Changes, String> {
         let block = &edits[start..i];
         let dels: Vec<usize> = block.iter().filter_map(|e| if let Edit::Delete(x) = e { Some(*x) } else { None }).collect();
         let ins: Vec<usize> = block.iter().filter_map(|e| if let Edit::Insert(y) = e { Some(*y) } else { None }).collect();
-        let mut paired: HashMap<usize, usize> = HashMap::new();
-        let mut next_ins = 0;
-        for &x in &dels {
-            if base[x].key().is_some_and(|k| keyed.contains(k)) {
-                continue;
-            }
-            if let Some(p) = (next_ins..ins.len()).find(|&p| !m[ins[p]].key().is_some_and(|k| keyed.contains(k)) && base[x].similar(&m[ins[p]])) {
-                paired.insert(ins[p], x);
-                next_ins = p + 1;
-            }
-        }
+        let free = |r: &T| !r.key().is_some_and(|k| keyed.contains(k));
+        let (from, to): (Vec<usize>, Vec<usize>) = (dels.iter().copied().filter(|&x| free(&base[x])).collect(), ins.iter().copied().filter(|&y| free(&m[y])).collect());
+        let likeness: &dyn Fn(usize, usize) -> usize = &|a, b| base[from[a]].likeness(&m[to[b]]);
+        let paired: HashMap<usize, usize> = pair_up(from.len(), to.len(), likeness).into_iter().map(|(a, b)| (to[b], from[a])).collect();
         let paired_base: HashSet<usize> = paired.values().copied().collect();
         // an added row follows the last game row before it in the mod's order: a matched row, or a changed one of this block
         // (removed rows have no place in the mod's order, so they don't count)
@@ -623,7 +669,7 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::Game(e) => write!(f, "the game's own copy is laid out in a way Fateloom does not know ({e})"),
             Refusal::Mod(m, e) => write!(f, "{m}'s copy is laid out in a way Fateloom does not know ({e})"),
-            Refusal::Layout(m) => write!(f, "{m} changes the table's columns, so its rows can't be matched with the others'"),
+            Refusal::Layout(m) => write!(f, "{m}'s table has other columns than the game's, so its rows can't be matched. It was most likely made for another game version: get the one for yours, or switch it off and the others can still be merged"),
             Refusal::Failed(e) => write!(f, "the merge could not be finished safely ({e})"),
         }
     }
@@ -942,10 +988,30 @@ mod tests {
     }
 
     #[test]
+    fn changed_rows_pair_with_the_most_alike() {
+        // the first is a little like the second's new version: the best pairs together win over the first one found
+        let l = [[0, 5, 0], [0, 9, 0], [0, 0, 7]];
+        assert_eq!(pair_up(3, 3, &|a, b| l[a][b]), [(1, 1), (2, 2)]);
+        // in order, and never one row twice
+        assert_eq!(pair_up(2, 2, &|_, _| 1), [(0, 0), (1, 1)]);
+        assert_eq!(pair_up(2, 2, &|a, b| if a != b { 4 } else { 0 }).len(), 1);
+        // too many to try: place by place, or the first alike
+        assert_eq!(pair_up(700, 700, &|a, b| (a != 3 && b < 700) as usize).len(), 699);
+        assert_eq!(pair_up(700, 701, &|a, b| (b == a + 1) as usize)[..2], [(0, 1), (1, 2)]);
+        assert!(pair_up(0, 5, &|_, _| 1).is_empty());
+    }
+
+    #[test]
     fn diff_gives_up_on_huge_differences() {
         let a: Vec<u64> = (0..20000).collect();
-        let b: Vec<u64> = (20000..40000).collect();
+        let b: Vec<u64> = (20000..40001).collect();
         assert!(diff(&a, &b).is_err());
+        // as many rows on both sides: place by place
+        let mut b: Vec<u64> = (20000..40000).collect();
+        b[5] = 5;
+        let e = diff(&a, &b).unwrap();
+        assert_eq!(e.iter().filter(|e| matches!(e, Edit::Same(5, 5))).count(), 1);
+        assert_eq!(e.len(), 2 * 19999 + 1);
         let _ = names(1);
     }
 }
