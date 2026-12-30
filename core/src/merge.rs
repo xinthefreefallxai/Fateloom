@@ -379,20 +379,29 @@ fn tokens<T: Item>(l: &[T], keyed: &HashSet<&str>) -> Vec<u64> {
 
 /// Which added row each removed one became, both in order: the pairs that are the most alike together. `alike(a, b)` is 0 for two
 /// rows that are not the same one changed.
-fn pair_up(n: usize, m: usize, alike: &dyn Fn(usize, usize) -> usize) -> Vec<(usize, usize)> {
+fn pair_up(n: usize, m: usize, alike: &dyn Fn(usize, usize) -> usize) -> Result<Vec<(usize, usize)>, String> {
     // too many to try every way: place by place when there are as many, else the first alike one
     if n * m > 400_000 {
         if n == m {
-            return (0..n).filter(|&i| alike(i, i) > 0).map(|i| (i, i)).collect();
+            // only when no row moved: a piece that fits better a few places off would put other mods' changes on the wrong rows
+            for from in (0..n).step_by(200) {
+                let rows = from..(from + 200).min(n);
+                let fit = |by: isize| -> usize { rows.clone().filter_map(|i| Some(alike(i, i.checked_add_signed(by).filter(|&x| x < n)?))).sum() };
+                let here = fit(0);
+                if (1..=8).any(|by| fit(by) > here || fit(-by) > here) {
+                    return Err("nearly every row is changed, and some moved, so they can't be told apart".into());
+                }
+            }
+            return Ok((0..n).filter(|&i| alike(i, i) > 0).map(|i| (i, i)).collect());
         }
         let mut next = 0;
-        return (0..n)
+        return Ok((0..n)
             .filter_map(|a| {
                 let b = (next..m).find(|&b| alike(a, b) > 0)?;
                 next = b + 1;
                 Some((a, b))
             })
-            .collect();
+            .collect());
     }
     let l: Vec<u32> = (0..n * m).map(|i| alike(i / m, i % m) as u32).collect();
     // best[a][b]: the most alike the rows from a and b on can be together
@@ -415,7 +424,7 @@ fn pair_up(n: usize, m: usize, alike: &dyn Fn(usize, usize) -> usize) -> Vec<(us
             b += 1;
         }
     }
-    out
+    Ok(out)
 }
 
 /// One mod's changes to the game's list.
@@ -445,7 +454,7 @@ fn changes<T: Item>(base: &[T], m: &[T]) -> Result<Changes, String> {
         let free = |r: &T| !r.key().is_some_and(|k| keyed.contains(k));
         let (from, to): (Vec<usize>, Vec<usize>) = (dels.iter().copied().filter(|&x| free(&base[x])).collect(), ins.iter().copied().filter(|&y| free(&m[y])).collect());
         let likeness: &dyn Fn(usize, usize) -> usize = &|a, b| base[from[a]].likeness(&m[to[b]]);
-        let paired: HashMap<usize, usize> = pair_up(from.len(), to.len(), likeness).into_iter().map(|(a, b)| (to[b], from[a])).collect();
+        let paired: HashMap<usize, usize> = pair_up(from.len(), to.len(), likeness)?.into_iter().map(|(a, b)| (to[b], from[a])).collect();
         let paired_base: HashSet<usize> = paired.values().copied().collect();
         // an added row follows the last game row before it in the mod's order: a matched row, or a changed one of this block
         // (removed rows have no place in the mod's order, so they don't count)
@@ -669,7 +678,7 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::Game(e) => write!(f, "the game's own copy is laid out in a way Fateloom does not know ({e})"),
             Refusal::Mod(m, e) => write!(f, "{m}'s copy is laid out in a way Fateloom does not know ({e})"),
-            Refusal::Layout(m) => write!(f, "{m}'s table has other columns than the game's, so its rows can't be matched. It was most likely made for another game version: get the one for yours, or switch it off and the others can still be merged"),
+            Refusal::Layout(m) => write!(f, "{m}'s table has other columns than the game's, so its rows can't be matched. It was most likely made for another game version. Get the one for yours, or switch it off so the others can be merged. If you play a newer version than it was made for, setting the RomFS from before the update on the Overview can be enough"),
             Refusal::Failed(e) => write!(f, "the merge could not be finished safely ({e})"),
         }
     }
@@ -991,14 +1000,16 @@ mod tests {
     fn changed_rows_pair_with_the_most_alike() {
         // the first is a little like the second's new version: the best pairs together win over the first one found
         let l = [[0, 5, 0], [0, 9, 0], [0, 0, 7]];
-        assert_eq!(pair_up(3, 3, &|a, b| l[a][b]), [(1, 1), (2, 2)]);
+        assert_eq!(pair_up(3, 3, &|a, b| l[a][b]).unwrap(), [(1, 1), (2, 2)]);
         // in order, and never one row twice
-        assert_eq!(pair_up(2, 2, &|_, _| 1), [(0, 0), (1, 1)]);
-        assert_eq!(pair_up(2, 2, &|a, b| if a != b { 4 } else { 0 }).len(), 1);
+        assert_eq!(pair_up(2, 2, &|_, _| 1).unwrap(), [(0, 0), (1, 1)]);
+        assert_eq!(pair_up(2, 2, &|a, b| if a != b { 4 } else { 0 }).unwrap().len(), 1);
         // too many to try: place by place, or the first alike
-        assert_eq!(pair_up(700, 700, &|a, b| (a != 3 && b < 700) as usize).len(), 699);
-        assert_eq!(pair_up(700, 701, &|a, b| (b == a + 1) as usize)[..2], [(0, 1), (1, 2)]);
-        assert!(pair_up(0, 5, &|_, _| 1).is_empty());
+        assert_eq!(pair_up(700, 700, &|a, b| (a != 3 && b < 700) as usize).unwrap().len(), 699);
+        assert_eq!(pair_up(700, 701, &|a, b| (b == a + 1) as usize).unwrap()[..2], [(0, 1), (1, 2)]);
+        // a piece that moved by one
+        assert!(pair_up(700, 700, &|a, b| if a + 1 == b { 9 } else { 5 }).is_err());
+        assert!(pair_up(0, 5, &|_, _| 1).unwrap().is_empty());
     }
 
     #[test]

@@ -199,7 +199,8 @@ enum Source {
     Same(usize),
     /// The column's type changed: what each older value became, seen in the game's own rows.
     Changed(usize, HashMap<Val, Val>),
-    Fill(Val),
+    /// A new column's value, and whether most rows have it (else only the game's own rows can have it: they get the update's).
+    Fill(Val, bool),
 }
 
 fn most<T: Clone + Eq + Hash>(l: impl Iterator<Item = T>) -> Option<T> {
@@ -235,24 +236,65 @@ impl<'a> Columns<'a> {
                 cols.push(match same {
                     Some((k, x)) if x.type_name == c.type_name && x.size == c.size => Source::Same(k),
                     Some((k, _)) => {
-                        // rows with a key of their own in both
+                        // rows with a key of their own in both, in the table's order
                         let (ro, rn) = (keyed(&o.body), keyed(&n.body));
                         let mut became = HashMap::new();
-                        for (key, a) in &ro {
-                            let (Some(a), Some(Some(b))) = (a, rn.get(key)) else { continue };
+                        for (g, r) in rows(&o.body) {
+                            let Some(key) = r.key.clone().map(|k| (g, k)) else { continue };
+                            let (Some(Some(a)), Some(Some(b))) = (ro.get(&key), rn.get(&key)) else { continue };
                             became.entry(a.cells[k].clone()).or_insert_with(Vec::new).push(b.cells[ci].clone());
                         }
                         Source::Changed(k, became.into_iter().filter_map(|(a, b)| Some((a, most(b.into_iter())?))).collect())
                     }
-                    None => match most(rows(&n.body).iter().map(|(_, r)| r.cells[ci].clone())) {
-                        Some(v) => Source::Fill(v),
-                        None => return cant(""),
-                    },
+                    None => {
+                        let rows = rows(&n.body);
+                        let Some(v) = most(rows.iter().map(|(_, r)| r.cells[ci].clone())) else { return cant("") };
+                        let sure = rows.iter().filter(|(_, r)| r.cells[ci] == v).count() * 2 >= rows.len();
+                        Source::Fill(v, sure)
+                    }
                 });
             }
             from.push(Some((oi, cols)));
         }
         Ok(Columns { old, new, from })
+    }
+
+    /// Whether the mod's copy changes something in a sheet or column the update took out (it has no place in the new table), or
+    /// adds rows to a sheet with a new column where every row has a value of its own (nobody can guess the added row's).
+    fn loses(&self, m: &Sheets) -> Option<String> {
+        let kept: HashMap<usize, &Vec<Source>> = self.from.iter().flatten().map(|(i, c)| (*i, c)).collect();
+        for (i, (o, m)) in self.old.sheets.iter().zip(&m.sheets).enumerate() {
+            let Some(cols) = kept.get(&i) else {
+                if o.body != m.body {
+                    return Some(format!("the update took out the sheet {}, which the mod changes", o.name));
+                }
+                continue;
+            };
+            let count = |b: &Body| {
+                let mut c = HashMap::new();
+                rows(b).into_iter().for_each(|(g, r)| *c.entry((g, r.key.clone())).or_insert(0) += 1);
+                c
+            };
+            if cols.iter().any(|c| matches!(c, Source::Fill(_, false))) {
+                let had = count(&o.body);
+                if count(&m.body).iter().any(|(k, n)| had.get(k).unwrap_or(&0) < n) {
+                    return Some(format!("the update added a column to the sheet {}, and the mod's new rows have no value for it", o.name));
+                }
+            }
+            for (k, col) in o.cols.iter().enumerate() {
+                if cols.iter().any(|c| matches!(c, Source::Same(x) | Source::Changed(x, _) if *x == k)) {
+                    continue;
+                }
+                let (ro, rm) = (rows(&o.body), rows(&m.body));
+                let keys: HashSet<(&Option<String>, &Option<String>)> = ro.iter().map(|(g, r)| (g, &r.key)).collect();
+                let had: HashSet<(&Option<String>, &Option<String>, &Val)> = ro.iter().map(|(g, r)| (g, &r.key, &r.cells[k])).collect();
+                // (a row the mod adds only has no place for the value)
+                if rm.iter().any(|(g, r)| keys.contains(&(g, &r.key)) && !had.contains(&(g, &r.key, &r.cells[k]))) {
+                    return Some(format!("the update took out the column {} of the sheet {}, which the mod changes", col.label(k), o.name));
+                }
+            }
+        }
+        None
     }
 
     /// An older copy with the new columns.
@@ -269,7 +311,7 @@ impl<'a> Columns<'a> {
                 for (c, col) in cols.iter().zip(&n.cols) {
                     cells.push(match c {
                         Source::Same(k) => r.cells[*k].clone(),
-                        Source::Fill(v) => v.clone(),
+                        Source::Fill(v, _) => v.clone(),
                         Source::Changed(k, became) => became.get(&r.cells[*k]).cloned().ok_or_else(|| format!("the update changed what the column {} of the sheet {} holds", col.label(0), n.name))?,
                     });
                 }
@@ -306,7 +348,11 @@ fn put_on(so: &Sheets, sn: Sheets, sm: Sheets) -> Result<Table, String> {
         // the update changed columns: both older copies get the new ones first
         let c = Columns::of(so, &sn)?;
         wide = c.widen(so)?;
-        (&wide, c.widen(&sm)?)
+        let sm2 = c.widen(&sm)?;
+        if let Some(why) = c.loses(&sm) {
+            return Err(why);
+        }
+        (&wide, sm2)
     };
     // (the merge the copy goes into checks that the table it ends up in reads back the same)
     let two = [sm, sn];
@@ -578,6 +624,38 @@ mod tests {
         assert_eq!(all, [("a".into(), text("voice"), num(100)), ("b".into(), none.clone(), num(20)), ("c".into(), none.clone(), num(3)), ("d".into(), none.clone(), num(4)), ("e".into(), none.clone(), num(5)), ("m".into(), none, num(9))]);
         // a mod made for the new version is left as it is
         assert!(bring_over(&table_of(&old), &table_of(&new), &table_of(&new)).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_column_the_update_changed_or_took_out() {
+        use crate::sheet::tests::{n as num, r3, sheet, table_of};
+        let of = |v: Vec<Row>| Sheets { extra: [0; 16], sheets: vec![sheet("S", v)] };
+        // (the columns: text, number, list)
+        let old = of(vec![r3(Some("A"), "a", 1, &["x"]), r3(Some("B"), "b", 1, &["x"]), r3(Some("C"), "c", 1, &["x"]), r3(Some("D"), "d", 2, &["x"])]);
+        let edit = |s: &Sheets, k: usize, v: Val| {
+            let mut s = s.clone();
+            let Body::Rows(r) = &mut s.sheets[0].body else { panic!() };
+            r[3].cells[k] = v;
+            s
+        };
+        let bring = |new: &Sheets, m: &Sheets| bring_over(&table_of(&old), &table_of(new), &table_of(m));
+        // the number's column is new under another name: what a mod changed in the old one has no place
+        let mut new = old.clone();
+        new.sheets[0].cols[1].name = Some("other".into());
+        assert!(bring(&new, &edit(&old, 1, num(7))).unwrap_err().contains("took out the column"));
+        assert!(bring(&new, &edit(&old, 0, crate::sheet::tests::s("dd"))).unwrap().is_some());
+        // a new column where each row has its own number: nobody knows what the mod's rows would have
+        let Body::Rows(r) = &mut new.sheets[0].body else { panic!() };
+        r.iter_mut().enumerate().for_each(|(i, r)| r.cells[1] = num(100 + i as u32));
+        // (its changes to the game's rows are fine: those rows get the update's value)
+        let t = bring(&new, &edit(&old, 0, crate::sheet::tests::s("dd"))).unwrap().unwrap();
+        let Body::Rows(r) = &Sheets::read(&t).unwrap().sheets[0].body else { panic!() };
+        assert_eq!(r.iter().map(|r| r.cells[1].clone()).collect::<Vec<_>>(), (100..104u32).map(num).collect::<Vec<_>>());
+        assert_eq!(r[3].cells[0], crate::sheet::tests::s("dd"));
+        let mut m = old.clone();
+        let Body::Rows(r) = &mut m.sheets[0].body else { panic!() };
+        r.push(r3(Some("E"), "e", 1, &["x"]));
+        assert!(bring(&new, &m).unwrap_err().contains("new rows have no value"));
     }
 
     #[test]

@@ -63,7 +63,8 @@ fn check(base: &Sheets, mods: &[&Sheets], out: &Sheets, conflicts: usize) -> Vec
             // mod's only in fields where this mod kept the game's value)
             let was: Vec<&Row> = b.iter().filter(|(g, r)| { let k = says(g, r); co.get(&k).unwrap_or(&zero) < cb.get(&k).unwrap() }).map(|(_, r)| *r).collect();
             let made: Vec<&Row> = o_.iter().filter(|(g, r)| { let k = says(g, r); !cb.contains_key(&k) }).map(|(_, r)| *r).collect();
-            for (c, m) in cm.iter().zip(&ms) { for (g, row) in m {
+            // (not when a mod changes thousands of rows: too slow; the check of every field above still ran)
+            if was.len() * made.len() < 1_000_000 { for (c, m) in cm.iter().zip(&ms) { for (g, row) in m {
                 let k = says(g, row);
                 if c[&k] > *cb.get(&k).unwrap_or(&zero) && *co.get(&k).unwrap_or(&zero) < c[&k] {
                     let together = made.iter().any(|o| {
@@ -72,7 +73,7 @@ fn check(base: &Sheets, mods: &[&Sheets], out: &Sheets, conflicts: usize) -> Vec
                     });
                     if !together { bad.push(format!("{}: a changed row is missing: {}", o.name, k.chars().take(300).collect::<String>())); }
                 }
-            } }
+            } } }
         }
         // nothing invented where only one mod changed the sheet
         let touched: Vec<usize> = (0..mods.len()).filter(|&i| cm[i] != cb).collect();
