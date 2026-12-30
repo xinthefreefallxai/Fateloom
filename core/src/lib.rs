@@ -8,6 +8,9 @@
 //! - `merge`: any number of mods' copies of a table merged sheet by sheet against the game's (conflicts, picks, keep both).
 //! - `code`: code conflicts in the mods folder (same bytes patched, same hook site, a patch over a site, one function changed
 //!   by several mods).
+//! - `clash`: two mods' patches on the same code: whose piece counts, and moving added code.
+//! - `codefix`: a patch on another mod's hook: a copy of the patches without that spot, so both mods run.
+//! - `movehook`: the game's code: whether each hook still stands where it should, and where a moved place went.
 //! - `folder`: a whole mods folder: every RomFS clash merged in load order into one more mod, `00-Merged`.
 //! - `hookmod`: Fateloom's hook helper in the mods folder (`hooks/`): add, remove, what it saw, the player's choices.
 //! - `host`: where the player plays (ObeliskChamber or an emulator) and that host's rules for a mods folder.
@@ -21,4 +24,9 @@ pub mod host;
 pub mod model;
 pub mod sheet;
 pub mod merge;
+pub mod arm;
+pub mod clash;
+pub mod codefix;
+pub mod movehook;
 pub mod table;
+pub mod zbic;
