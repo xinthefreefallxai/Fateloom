@@ -14,7 +14,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use crate::merge::merge_sheets;
+use crate::merge::{changed_rows, merge_sheets};
 use crate::sheet::{Body, Col, Group, Row, Sheets, Val};
 use crate::table::Table;
 
@@ -199,8 +199,14 @@ enum Source {
     Same(usize),
     /// The column's type changed: what each older value became, seen in the game's own rows.
     Changed(usize, HashMap<Val, Val>),
-    /// A new column's value, and whether most rows have it (else only the game's own rows can have it: they get the update's).
-    Fill(Val, bool),
+    /// A new column's value. `unknown()` when no value is most rows': the game's own rows get the update's in the merge, and a
+    /// table where a row is left without one is refused.
+    Fill(Val),
+}
+
+/// Stands for a value nobody knows (no table has it).
+fn unknown() -> Val {
+    Val::Str(Some("\0unknown".into()))
 }
 
 fn most<T: Clone + Eq + Hash>(l: impl Iterator<Item = T>) -> Option<T> {
@@ -248,9 +254,8 @@ impl<'a> Columns<'a> {
                     }
                     None => {
                         let rows = rows(&n.body);
-                        let Some(v) = most(rows.iter().map(|(_, r)| r.cells[ci].clone())) else { return cant("") };
-                        let sure = rows.iter().filter(|(_, r)| r.cells[ci] == v).count() * 2 >= rows.len();
-                        Source::Fill(v, sure)
+                        let v = most(rows.iter().map(|(_, r)| &r.cells[ci])).filter(|v| rows.iter().filter(|(_, r)| r.cells[ci] == **v).count() * 2 > rows.len());
+                        Source::Fill(v.cloned().unwrap_or_else(unknown))
                     }
                 });
             }
@@ -259,42 +264,34 @@ impl<'a> Columns<'a> {
         Ok(Columns { old, new, from })
     }
 
-    /// Whether the mod's copy changes something in a sheet or column the update took out (it has no place in the new table), or
-    /// adds rows to a sheet with a new column where every row has a value of its own (nobody can guess the added row's).
-    fn loses(&self, m: &Sheets) -> Option<String> {
+    /// Whether the mod's copy changes something the new table has no place for: a sheet or column the update took out, or a value
+    /// that is the same one as before in the column's new type.
+    fn loses(&self, m: &Sheets) -> Result<(), String> {
         let kept: HashMap<usize, &Vec<Source>> = self.from.iter().flatten().map(|(i, c)| (*i, c)).collect();
         for (i, (o, m)) in self.old.sheets.iter().zip(&m.sheets).enumerate() {
             let Some(cols) = kept.get(&i) else {
                 if o.body != m.body {
-                    return Some(format!("the update took out the sheet {}, which the mod changes", o.name));
+                    return Err(format!("the update took out the sheet {}, which the mod changes", o.name));
                 }
                 continue;
             };
-            let count = |b: &Body| {
-                let mut c = HashMap::new();
-                rows(b).into_iter().for_each(|(g, r)| *c.entry((g, r.key.clone())).or_insert(0) += 1);
-                c
-            };
-            if cols.iter().any(|c| matches!(c, Source::Fill(_, false))) {
-                let had = count(&o.body);
-                if count(&m.body).iter().any(|(k, n)| had.get(k).unwrap_or(&0) < n) {
-                    return Some(format!("the update added a column to the sheet {}, and the mod's new rows have no value for it", o.name));
-                }
+            if cols.len() == o.cols.len() && cols.iter().all(|c| matches!(c, Source::Same(_))) {
+                continue;
             }
-            for (k, col) in o.cols.iter().enumerate() {
-                if cols.iter().any(|c| matches!(c, Source::Same(x) | Source::Changed(x, _) if *x == k)) {
-                    continue;
-                }
-                let (ro, rm) = (rows(&o.body), rows(&m.body));
-                let keys: HashSet<(&Option<String>, &Option<String>)> = ro.iter().map(|(g, r)| (g, &r.key)).collect();
-                let had: HashSet<(&Option<String>, &Option<String>, &Val)> = ro.iter().map(|(g, r)| (g, &r.key, &r.cells[k])).collect();
-                // (a row the mod adds only has no place for the value)
-                if rm.iter().any(|(g, r)| keys.contains(&(g, &r.key)) && !had.contains(&(g, &r.key, &r.cells[k]))) {
-                    return Some(format!("the update took out the column {} of the sheet {}, which the mod changes", col.label(k), o.name));
+            for (a, b) in changed_rows(&o.body, &m.body)? {
+                for (k, col) in o.cols.iter().enumerate().filter(|&(k, _)| a.cells[k] != b.cells[k]) {
+                    let lost = match cols.iter().find(|c| matches!(c, Source::Same(x) | Source::Changed(x, _) if *x == k)) {
+                        Some(Source::Changed(_, became)) => became.get(&a.cells[k]) == became.get(&b.cells[k]),
+                        Some(_) => false,
+                        None => true,
+                    };
+                    if lost {
+                        return Err(format!("the update took out or changed the column {} of the sheet {}, which the mod changes", col.label(k), o.name));
+                    }
                 }
             }
         }
-        None
+        Ok(())
     }
 
     /// An older copy with the new columns.
@@ -311,7 +308,7 @@ impl<'a> Columns<'a> {
                 for (c, col) in cols.iter().zip(&n.cols) {
                     cells.push(match c {
                         Source::Same(k) => r.cells[*k].clone(),
-                        Source::Fill(v, _) => v.clone(),
+                        Source::Fill(v) => v.clone(),
                         Source::Changed(k, became) => became.get(&r.cells[*k]).cloned().ok_or_else(|| format!("the update changed what the column {} of the sheet {} holds", col.label(0), n.name))?,
                     });
                 }
@@ -349,9 +346,7 @@ fn put_on(so: &Sheets, sn: Sheets, sm: Sheets) -> Result<Table, String> {
         let c = Columns::of(so, &sn)?;
         wide = c.widen(so)?;
         let sm2 = c.widen(&sm)?;
-        if let Some(why) = c.loses(&sm) {
-            return Err(why);
-        }
+        c.loses(&sm)?;
         (&wide, sm2)
     };
     // (the merge the copy goes into checks that the table it ends up in reads back the same)
@@ -388,6 +383,10 @@ fn put_on(so: &Sheets, sn: Sheets, sm: Sheets) -> Result<Table, String> {
             Body::Rows(r) => r.retain(|r| keep(&None, r)),
             Body::Groups(g) => g.iter_mut().for_each(|g| { let k = g.key.clone(); g.rows.retain(|r| keep(&k, r)) }),
         }
+    }
+    let none = unknown();
+    if let Some(s) = out.sheets.iter().find(|s| rows(&s.body).iter().any(|(_, r)| r.cells.contains(&none))) {
+        return Err(format!("the update added a column to the sheet {}, and nobody knows its value for the mod's rows", s.name));
     }
     out.write()
 }
@@ -642,7 +641,7 @@ mod tests {
         // the number's column is new under another name: what a mod changed in the old one has no place
         let mut new = old.clone();
         new.sheets[0].cols[1].name = Some("other".into());
-        assert!(bring(&new, &edit(&old, 1, num(7))).unwrap_err().contains("took out the column"));
+        assert!(bring(&new, &edit(&old, 1, num(7))).unwrap_err().contains("took out or changed the column"));
         assert!(bring(&new, &edit(&old, 0, crate::sheet::tests::s("dd"))).unwrap().is_some());
         // a new column where each row has its own number: nobody knows what the mod's rows would have
         let Body::Rows(r) = &mut new.sheets[0].body else { panic!() };
@@ -655,7 +654,17 @@ mod tests {
         let mut m = old.clone();
         let Body::Rows(r) = &mut m.sheets[0].body else { panic!() };
         r.push(r3(Some("E"), "e", 1, &["x"]));
-        assert!(bring(&new, &m).unwrap_err().contains("new rows have no value"));
+        assert!(bring(&new, &m).unwrap_err().contains("nobody knows its value"));
+        // rows without a name: one taken out and another added; one flips a value the other rows have too, in the column that is gone
+        let no_name = |s: &Sheets| { let mut s = s.clone(); let Body::Rows(r) = &mut s.sheets[0].body else { panic!() }; r.iter_mut().for_each(|r| r.key = None); s };
+        let (o, n) = (no_name(&old), no_name(&new));
+        let bring = |m: &Sheets| bring_over(&table_of(&o), &table_of(&n), &table_of(m));
+        let mut m = no_name(&m);
+        let Body::Rows(r) = &mut m.sheets[0].body else { panic!() };
+        r[4].cells = r3(None, "new", 9, &["other"]).cells;
+        r.remove(1);
+        assert!(bring(&m).unwrap_err().contains("nobody knows its value"));
+        assert!(bring(&edit(&o, 1, num(1))).unwrap_err().contains("took out"));
     }
 
     #[test]

@@ -24,7 +24,8 @@ also the string pool.
   inside a sheet refuses the file, and the merge then leaves that file whole.
 - `merge.rs` merges any number of mods' copies of one table against the game's copy:
   1. Each mod is compared with the game's copy on its own (rows matched by key where the key names one row, else by content,
-     in order; removed and added rows that are mostly alike are paired as one changed row). What is left is that mod's own
+     in order; removed and added rows that are mostly alike are paired as one changed row, in the way that makes all pairs the most alike together; with more than
+     about 600 on both sides, only rows at most 64 places off are looked at, and the table is refused when most rows look like another's). What is left is that mod's own
      changes: rows changed or removed, and rows added after a game row.
   2. All mods' changes are put together. Each column takes the one new value mods gave it. A column mods set in different
      ways, a row one mod removed and another changed, or one new key added in different ways is a conflict: the mod that wins
@@ -52,8 +53,9 @@ also the string pool.
   mod changes too. The older file is the base's copy when the update's RomFS holds only its changed files (`[fs] romfs_patch`), else the
   one in the folder the player gives. An update can also add a column or change a column's type (1.2.0 did both): the older
   file and the mod's copy get the new columns first. A new column holds what most rows of the updated table have there, and a changed
-  type holds what the game's own rows became. When that can't be told (the mod adds rows and each row has its own value in the new
-  column, the game's rows never had the mod's value, or the mod changed a column the update took out), the table is left whole. Without an older file, nothing is checked. A mod made to bring the older values back looks the
+  type holds what the game's own rows became. When that can't be told (a row
+  of the mod's own in a sheet where each row has its own value in the new column, a value the game's rows never had, or a change
+  in a column the update took out), the table is left whole. Without an older file, nothing is checked. A mod made to bring the older values back looks the
   same as one made from the older file, so its values are not kept.
 - **Patches of data files** (`romfs_ext/<path>.ips`, ObeliskChamber and the Eden family). Their places are byte offsets in the file they
   were made for, and the game applies them to the merged file, where rows have moved. So each mod's patch is applied to its own copy, or to
@@ -199,9 +201,9 @@ hold already stays as it is.
   there is left out whole (`cave_owner`). Its copy has that code moved to where nobody else's is (`relocate`): direct branches, `adr`
   and loads by distance are changed on both sides, and followed from the mod's own patches through the added code. Nothing is
   moved when a way in or out can't be followed (a page address, a stored pointer, code reached only another way), when there is no
-  room, or when the free space behind the fixed data is what both want. An address the mod works out piece by piece in registers is
+  room, or when the free space behind the fixed data is what both want (even the same bytes). An address the mod works out piece by piece in registers is
   not seen.
-  When it can't be moved but every byte both write there is the same (one author's mods often carry the same helper code), the copy
+  When code can't be moved but every byte both write there is the same (one author's mods often carry the same helper code), the copy
   leaves those bytes to the other mod instead. That copy only works beside the other mod: when that one is removed, the copies have
   to be updated before Set up.
 - **Not seen:** that one mod's changes in different places need each other, and two patches that change different instructions

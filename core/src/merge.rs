@@ -380,51 +380,67 @@ fn tokens<T: Item>(l: &[T], keyed: &HashSet<&str>) -> Vec<u64> {
 /// Which added row each removed one became, both in order: the pairs that are the most alike together. `alike(a, b)` is 0 for two
 /// rows that are not the same one changed.
 fn pair_up(n: usize, m: usize, alike: &dyn Fn(usize, usize) -> usize) -> Result<Vec<(usize, usize)>, String> {
-    // too many to try every way: place by place when there are as many, else the first alike one
-    if n * m > 400_000 {
-        if n == m {
-            // only when no row moved: a piece that fits better a few places off would put other mods' changes on the wrong rows
-            for from in (0..n).step_by(200) {
-                let rows = from..(from + 200).min(n);
-                let fit = |by: isize| -> usize { rows.clone().filter_map(|i| Some(alike(i, i.checked_add_signed(by).filter(|&x| x < n)?))).sum() };
-                let here = fit(0);
-                if (1..=8).any(|by| fit(by) > here || fit(-by) > here) {
-                    return Err("nearly every row is changed, and some moved, so they can't be told apart".into());
-                }
-            }
-            return Ok((0..n).filter(|&i| alike(i, i) > 0).map(|i| (i, i)).collect());
-        }
-        let mut next = 0;
-        return Ok((0..n)
-            .filter_map(|a| {
-                let b = (next..m).find(|&b| alike(a, b) > 0)?;
-                next = b + 1;
-                Some((a, b))
-            })
-            .collect());
+    // too many to try every way: only pairs that are at most this many places off, besides the rows one side has more
+    const OFF: usize = 64;
+    let large = n * m > 400_000;
+    let (up, down) = if large { (m.saturating_sub(n) + OFF, n.saturating_sub(m) + OFF) } else { (m, n) };
+    let wide = up + down + 1;
+    if large && n * wide > 1 << 22 {
+        return Err("too many rows are changed and added to tell them apart".into());
     }
-    let l: Vec<u32> = (0..n * m).map(|i| alike(i / m, i % m) as u32).collect();
-    // best[a][b]: the most alike the rows from a and b on can be together
-    let mut best = vec![0u32; (n + 1) * (m + 1)];
-    let at = |a: usize, b: usize| a * (m + 1) + b;
+    // (row a's cells: b from a - down on)
+    let at = |a: usize, b: usize| a * wide + (b + down - a);
+    let within = |a: usize, b: usize| b + down >= a && b <= a + up;
+    // best: the most alike the rows from a and b on can be together
+    let (mut l, mut best) = (vec![0u64; (n + 1) * wide], vec![0u64; (n + 1) * wide]);
+    let get = |best: &[u64], a: usize, b: usize| if a <= n && b <= m && within(a, b) { best[at(a, b)] } else { 0 };
     for a in (0..n).rev() {
-        for b in (0..m).rev() {
-            let both = if l[a * m + b] > 0 { l[a * m + b] + best[at(a + 1, b + 1)] } else { 0 };
-            best[at(a, b)] = both.max(best[at(a + 1, b)]).max(best[at(a, b + 1)]);
+        for b in (a.saturating_sub(down)..m.min(a + up + 1)).rev() {
+            // (as alike either way: the one in the same place, from the start or the end)
+            let x = match alike(a, b) as u64 { 0 => 0, x => (x << 24) + (a == b || n - a == m - b) as u64 };
+            l[at(a, b)] = x;
+            let both = if x > 0 { x + get(&best, a + 1, b + 1) } else { 0 };
+            best[at(a, b)] = both.max(get(&best, a + 1, b)).max(get(&best, a, b + 1));
         }
     }
     let (mut a, mut b, mut out) = (0, 0, Vec::new());
     while a < n && b < m {
-        if l[a * m + b] > 0 && best[at(a, b)] == l[a * m + b] + best[at(a + 1, b + 1)] {
+        let here = get(&best, a, b);
+        let x = if within(a, b) { l[at(a, b)] } else { 0 };
+        if x > 0 && here == x + get(&best, a + 1, b + 1) {
             out.push((a, b));
             (a, b) = (a + 1, b + 1);
-        } else if best[at(a, b)] == best[at(a + 1, b)] {
+        } else if within(a + 1, b) && here == get(&best, a + 1, b) {
             a += 1;
-        } else {
+        } else if within(a, b + 1) {
             b += 1;
+        } else {
+            a += 1;
         }
     }
+    // as many rows as before, yet most look like the row next to theirs: the rows moved, or each has a running number the mod raised
+    if large && n == m && out.iter().filter(|(a, b)| a != b).count() * 2 > n {
+        return Err("nearly every row is changed, and most look like another row's, so they can't be told apart".into());
+    }
     Ok(out)
+}
+
+/// The rows a mod changed: the game's and the mod's, matched as the merge matches them.
+pub(crate) fn changed_rows<'a>(base: &'a Body, m: &'a Body) -> Result<Vec<(&'a Row, &'a Row)>, String> {
+    fn of<T: Item>(a: &[T], b: &[T]) -> Result<Vec<(usize, usize)>, String> {
+        Ok(changes(a, b)?.touched.iter().filter_map(|(&x, y)| Some((x, (*y)?))).collect())
+    }
+    Ok(match (base, m) {
+        (Body::Rows(a), Body::Rows(b)) => of(a, b)?.into_iter().map(|(x, y)| (&a[x], &b[y])).collect(),
+        (Body::Groups(a), Body::Groups(b)) => {
+            let mut out = Vec::new();
+            for (x, y) in of(a, b)? {
+                out.extend(of(&a[x].rows, &b[y].rows)?.into_iter().map(|(i, j)| (&a[x].rows[i], &b[y].rows[j])));
+            }
+            out
+        }
+        _ => Vec::new(),
+    })
 }
 
 /// One mod's changes to the game's list.
@@ -1004,11 +1020,21 @@ mod tests {
         // in order, and never one row twice
         assert_eq!(pair_up(2, 2, &|_, _| 1).unwrap(), [(0, 0), (1, 1)]);
         assert_eq!(pair_up(2, 2, &|a, b| if a != b { 4 } else { 0 }).unwrap().len(), 1);
-        // too many to try: place by place, or the first alike
-        assert_eq!(pair_up(700, 700, &|a, b| (a != 3 && b < 700) as usize).unwrap().len(), 699);
+        // too many to try every way
+        assert_eq!(pair_up(700, 700, &|a, _| (a != 3) as usize).unwrap().len(), 699);
         assert_eq!(pair_up(700, 701, &|a, b| (b == a + 1) as usize).unwrap()[..2], [(0, 1), (1, 2)]);
-        // a piece that moved by one
+        // one row more at 100, one less at 160: only the rows between are off by one
+        let now = |a: usize| if a < 100 || a > 160 { a } else { a + 1 };
+        let p = pair_up(700, 700, &|a, b| if a != 160 && now(a) == b { 9 } else { 5 }).unwrap();
+        assert!(p.contains(&(99, 99)) && p.contains(&(130, 131)) && p.contains(&(161, 161)));
+        let p = pair_up(700, 701, &|a, b| if a + (a >= 100) as usize == b { 9 } else { 5 }).unwrap();
+        assert!(p.len() == 700 && p.contains(&(99, 99)) && p.contains(&(130, 131)));
+        let p = pair_up(701, 700, &|a, b| if b + (b >= 100) as usize == a { 9 } else { 5 }).unwrap();
+        assert!(p.len() == 700 && p.contains(&(99, 99)) && p.contains(&(131, 130)));
+        // most look like the next one
         assert!(pair_up(700, 700, &|a, b| if a + 1 == b { 9 } else { 5 }).is_err());
+        assert!(pair_up(40, 100_000, &|_, _| 0).unwrap().is_empty());
+        assert!(pair_up(4000, 10_000, &|_, _| 0).is_err());
         assert!(pair_up(0, 5, &|_, _| 1).unwrap().is_empty());
     }
 
