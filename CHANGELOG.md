@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
-Merging was reworked from the ground up. Read your mods again and press **Weave** once to replace a merge made by an older Fateloom.
+Fateloom now merges text and menu layouts alongside data tables. You can also settle code conflicts on more platforms and combine compatible DLL mods on Windows.
 
-Game versions
+**Coming from 0.1.0?** Close the game and extract the full download, including `fateloom_dllhost.dll`. Keep your original mods installed. Press **Read mods**, review your choices and press **Weave** to replace your old merge. After code changes, run your PC port's setup or rebuild step, or restart your emulator.
+
+### Game versions
 
 - Fateloom checks which game version each mod's tables and code were made for. A mod for the other version is named and left out.
 - A mod whose tables are known to be for your version needs no files of the other version. Fateloom asks for them only when it
@@ -12,7 +14,7 @@ Game versions
 - With complete files of both versions you can choose, mod by mod, to update a mod's tables from 131072 to 1.2.0.
 - Fateloom warns when your game files look edited or don't match the version you play.
 
-Tables
+### Tables
 
 - All changed tables go into one mod folder, also the tables only one mod changes.
 - A row added in the middle no longer makes the rows after it count as changed. Different rows that two mods add at the same
@@ -23,7 +25,7 @@ Tables
 - Every written table is read back and compared with the game and with each mod. A merge that fails the check isn't saved.
 - One question covers changes that belong together and says what each answer gives you and what the other mod loses.
 
-Texts, menus and other files
+### Text, menus and other files
 
 - Texts are merged one by one, in every language. Two mods that change the same text file both work, and you choose only where they
   change the same text.
@@ -34,7 +36,7 @@ Texts, menus and other files
   sound bank and its index. Independent changes to different parts are kept and flagged for a check in play.
 - Saved choices follow a model when another mod is switched off. Text styles follow their names across game versions.
 
-Code mods
+### Code mods
 
 - Jumps, addresses and data that point into moved code are followed, and the finished patches are checked again on their own.
   When they can't be combined safely, Fateloom says why and writes nothing for them.
@@ -44,18 +46,18 @@ Code mods
   would lose a comparison the game makes.
 - Where no side can win everywhere, Fateloom can suggest which mod's patches to leave out. It offers only choices it has checked.
 
-DLL mods (PC only)
+### DLL mods on Windows PC ports
 
-- New: **One DLL mod** combines DLL mods into one. Table edits are merged by value, and you choose the order when two mods change
+- **One DLL mod** combines compatible DLL mods. Table edits are merged by value, and you choose the order when two mods change
   the same function. Keep a copy of your saves. The originals stay installed, with `.fateloom-off` at the end of the DLL's name.
 
-Folders and window
+### Folders and window
 
 - Fateloom finds its own folders after a mod launcher renames, numbers or moves them, and says so when one is off, damaged or out of date.
 - Removing a merge restores the names of your mods' files. A stopped or interrupted change is finished or taken back the next time.
 - The window shows open questions first, checks new answers before you save them and lets you cancel reading.
 
-Earlier in this version
+### Other compatibility changes
 
 - The hook helper of earlier test builds is gone, because it could stop some mods' hooks. **One DLL mod** takes its place, and
   Fateloom removes the old helper for you when you ask it to.
@@ -68,7 +70,7 @@ Earlier in this version
   you take the copies away. What is in the file doesn't change.
 - When two mods want the same free space for added code, either of them can now be the one that moves.
 
-## 0.1.0 (unreleased)
+## 0.1.0
 
 First release as its own project (it started inside ObeliskChamber's repo as `tools/modmerge`).
 

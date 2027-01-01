@@ -45,5 +45,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: Fateloom ${{ github.ref_name }}
+          body_path: ${{ hashFiles(format('docs/releases/{0}.md', github.ref_name)) && format('docs/releases/{0}.md', github.ref_name) || '' }}
           files: Fateloom-windows.zip
           draft: true
