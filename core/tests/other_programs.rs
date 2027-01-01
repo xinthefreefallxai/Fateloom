@@ -30,6 +30,11 @@ fn game(dir: &Path, words: u32) -> PathBuf {
     for at in [0x18, 0x60] {
         f[at..at + 4].copy_from_slice(&(text.len() as u32).to_le_bytes());
     }
+    // EmblemWeave needs an unambiguous segment layout for the copies.
+    // Both empty data segments start on the page after the code.
+    for at in [0x24, 0x34] {
+        f[at..at + 4].copy_from_slice(&((text.len() as u32).div_ceil(0x1000) * 0x1000).to_le_bytes());
+    }
     f[0x40..0x54].fill(0xab);
     f.extend(text);
     let p = dir.join("dump/exefs/main");
@@ -70,6 +75,11 @@ fn built(root: &Path, strict: bool, hooks: &[u64]) -> BTreeMap<u64, u8> {
         }
     }
     out
+}
+
+/// A conditional jump `ahead` bytes on.
+fn bcond(ahead: u32, cond: u32) -> u32 {
+    0x5400_0000 | ahead / 4 << 5 | cond
 }
 
 fn word(b: &BTreeMap<u64, u8>, a: u64) -> Option<u32> {
@@ -141,8 +151,11 @@ fn every_program() {
             assert_eq!(state(&s, &root, &p), Ok(State::Outdated));
             write(&s, &root, &p).unwrap();
             assert_eq!(word(&built(&root, strict, &hooked), BASE + 0x2800), Some(9));
-            // the older file is still there
-            assert_eq!(fs::read(root.join(format!("A/exefs/{ID}.ips.fateloom-off.old1"))).unwrap(), own);
+            // The older file survives outside the loader, with a visible path.
+            let notes = fateloom::own::saved_files(&root);
+            let note = notes.iter().find(|n| n.contains("earlier-") && n.contains(&format!("{ID}.ips"))).unwrap();
+            let backup = note.split_once(" at ").unwrap().1.split_once(". Check it").unwrap().0;
+            assert_eq!(fs::read(backup).unwrap(), own);
         }
         // with the folder gone by hand, the mods' files come back
         fs::remove_dir_all(root.join(FOLDER)).or_else(|e| if kind == Kind::YuzuFamily { Ok(()) } else { Err(e) }).unwrap();
@@ -173,6 +186,86 @@ fn every_program() {
         }
         remove_all(&root).unwrap();
         fs::remove_dir_all(&root).unwrap();
+
+        // a comparison there, and a jump behind it that reads it: fefw-recomp keeps one only inside a function
+        if kind == Kind::FefwRecomp {
+            put("A", &[(0x1100, w(&[0xf100_0d1f]))]);
+            put("B", &[(0x1104, w(&[0x5400_0048]))]);
+            put("H", &[]);
+            fs::write(root.join("H/exefs/h.sites"), format!("@nsobid {ID}\nmidhook 0x7100001000\n")).unwrap();
+            let (s, p) = look(&picks);
+            assert!(p.refusal.as_ref().unwrap().contains("comparison") && write(&s, &root, &p).is_err());
+            set(Host::default());
+            let (s, p) = look(&picks);
+            assert_eq!((p.refusal.clone(), write(&s, &root, &p)), (None, Ok(State::Current)));
+            remove_all(&root).unwrap();
+            set(Host { kind, ..Default::default() });
+            fs::remove_dir_all(&root).unwrap();
+            // B stands for the game's own code around the hook: (place, instruction), A's patch at the hook, and whether it can win in
+            // fefw-recomp and in ObeliskChamber, which keeps the comparisons of the code around a patch
+            let (cmp, add) = (0xf100_0d1f, PLAIN);
+            let (ahead, second) = (bcond(0x40, 0), bcond(0x40, 8));
+            let back = |n: u32| 0x1400_0000 | (n / 4).wrapping_neg() & 0x3ff_ffff;
+            for (around, patch, fine, obelisk) in [
+                // made before the way around, read on it
+                (vec![(0xff8, cmp)], ahead, false, true),
+                // made on it, read where its jump leads
+                (vec![(0xffc, cmp), (0x1008, cmp), (0x1040, second)], 0xb400_0203, false, false),
+                (vec![(0xffc, cmp), (0x1008, cmp), (0x1040, second)], 0x1400_0010, false, false),
+                // made before it, read after it
+                (vec![(0xff8, cmp), (0x1004, second)], 0x5280_0020, false, true),
+                // nothing goes on to the reader
+                (vec![(0xff8, cmp), (0x1004, second)], 0x1400_0010, true, true),
+                (vec![(0xff8, cmp), (0x1004, second)], 0xd65f_03c0, true, true),
+                // made and read on it, or a new one is made before the reader
+                (vec![(0xffc, cmp)], ahead, true, true),
+                (vec![(0xff8, cmp), (0x1004, cmp), (0x1008, second)], add + 0x400, true, true),
+                // a loop over the hook: made behind it, read at its head
+                (vec![(0xf7c, cmp), (0xf80, ahead), (0x1010, cmp), (0x1014, back(0x94))], 0x5280_0020, false, false),
+                // the game's own jump at the hook is still read, and leads into the loop
+                (vec![(0xf80, add), (0x1000, ahead), (0x103c, cmp), (0x1040, second), (0x1050, 0xb400_0000 | (0x34u32.wrapping_neg() & 0x7_ffff) << 5)], 0xd503_201f, false, false),
+                // it works out the address of a reader, which code can jump to
+                (vec![(0x1004, 0x9101_0129), (0x103c, cmp), (0x1040, second)], 0x9000_0009, false, false),
+                (vec![(0x1004, 0x9101_0129), (0x1040, cmp), (0x1044, second)], 0x9000_0009, true, true),
+                // half of that address stands before the hook
+                (vec![(0xffc, 0xb000_0009), (0x103c, cmp), (0x1040, second)], 0x9101_0129, false, false),
+                (vec![(0xff8, 0xb000_0009), (0x103c, cmp), (0x1040, second)], 0x9101_0129, false, false),
+                (vec![(0xffc, 0xb000_0009), (0x1040, cmp), (0x1044, second)], 0x9101_0129, true, true),
+                // its head compares by itself
+                (vec![(0xf80, cmp), (0xf84, ahead), (0x1010, cmp), (0x1014, back(0x94))], 0x5280_0020, true, true),
+            ] {
+                let main = game(&dir, 0xf00);
+                let mut b = fs::read(&main).unwrap();
+                for (a, w) in &around {
+                    b[0x100 + a..0x104 + a].copy_from_slice(&u32::to_le_bytes(*w));
+                }
+                fs::write(&main, b).unwrap();
+                put("A", &[(0x1100, w(&[patch]))]);
+                put("H", &[]);
+                fs::write(root.join("H/exefs/h.sites"), format!("@nsobid {ID}\ninline 0x7100001000\n")).unwrap();
+                let (s, p) = look(&picks);
+                assert_eq!(p.refusal.is_none(), fine, "{around:x?} {patch:x} {:?}", p.refusal);
+                // the player is told why the patch can't be picked
+                let (s2, p2) = look(&Picks::default());
+                let report = fateloom::code::report(&s2, Some(ID), &Default::default(), &[]);
+                let g = Original::find(&[main.clone()], None, &s2, &root);
+                let cx = fateloom::explain::Context::new(&root, &s2, g.as_ref(), &report, &[]);
+                let said = cx.code_questions(&root, Some(ID), &p2, &Picks::default());
+                let q = said.iter().find(|q| q.subject.contains("change the same part")).unwrap();
+                assert_eq!((q.options.len(), q.reason.contains("would lose a comparison")), if fine { (2, false) } else { (1, true) }, "{q:?}");
+                if fine {
+                    assert_eq!(write(&s, &root, &p), Ok(State::Current));
+                }
+                remove_all(&root).unwrap();
+                set(Host::default());
+                let (_, p) = look(&picks);
+                assert_eq!(p.refusal.is_none(), obelisk, "{around:x?} {:?}", p.refusal);
+                set(Host { kind, ..Default::default() });
+                remove_all(&root).unwrap();
+                fs::remove_dir_all(&root).unwrap();
+            }
+            game(&dir, 0xf00);
+        }
 
         // both add code behind the game's
         let free = BASE + 0x3c00;
@@ -252,11 +345,8 @@ fn every_program() {
         put("H", &[]);
         fs::write(root.join("H/exefs/h.sites"), format!("@nsobid {ID}\ninline 0x7100002000\n")).unwrap();
         let (s, p) = look(&Picks::default());
-        write(&s, &root, &p).unwrap();
-        assert!(!far.join(format!("exefs/{ID}.ips")).exists());
-        let (s, p) = look(&Picks::default());
-        assert_eq!((state(&s, &root, &p), write(&s, &root, &p)), (Ok(State::Current), Ok(State::Current)));
-        assert_eq!(remove_all(&root), Ok(true));
+        assert!(write(&s, &root, &p).is_err());
+        assert_eq!(remove_all(&root), Ok(false));
         assert!(far.join(format!("exefs/{ID}.ips")).exists());
         fs::remove_dir_all(&root).unwrap();
     }

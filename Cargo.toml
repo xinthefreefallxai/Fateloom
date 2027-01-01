@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "app", "hooks"]
+members = ["core", "app", "hooks", "dllhost"]
 resolver = "2"
 
 [workspace.package]

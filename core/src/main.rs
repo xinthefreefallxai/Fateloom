@@ -177,6 +177,24 @@ fn sheets_cmd(p: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn options(c: &fateloom::merge::Conflict) -> String {
+    c.options.iter().enumerate().map(|(i, name)| {
+        let value = c.values.get(i).map(String::as_str).unwrap_or("one copy of each different version");
+        format!("{name} = {value}")
+    }).collect::<Vec<_>>().join(" / ")
+}
+
+fn show_choice(path: &str, c: &fateloom::merge::Conflict) {
+    let how = if c.picked { "picked" } else { "default by load order" };
+    println!("    {path}|{}|{}|{}: {} -> {} ({how})", c.sheet, c.row, c.what, options(c), c.chosen);
+}
+
+fn pick_key(place: &str) -> Option<(String, String, String)> {
+    let (sheet, rest) = place.split_once('|')?;
+    let (row, column) = rest.rsplit_once('|')?;
+    Some((sheet.into(), row.into(), column.into()))
+}
+
 /// `merge <dump> <out> <mod>... [--pick <sheet>|<row>|<column>=<mod file>]...`: the first mod wins every conflict no pick answers.
 fn merge_cmd(args: &[String]) -> ExitCode {
     let (base, out) = (&args[0], &args[1]);
@@ -187,8 +205,8 @@ fn merge_cmd(args: &[String]) -> ExitCode {
         if args[i] == "--pick" {
             let parsed = args.get(i + 1).and_then(|v| {
                 let (place, who) = v.rsplit_once('=')?;
-                let mut it = place.splitn(3, '|');
-                Some((it.next()?.to_string(), it.next()?.to_string(), it.next()?.to_string(), who.to_string()))
+                let (s, r, w) = pick_key(place)?;
+                Some((s, r, w, who.to_string()))
             });
             match parsed {
                 Some(p) => picks.push(p),
@@ -221,16 +239,23 @@ fn merge_cmd(args: &[String]) -> ExitCode {
         }
     }
     let choose = |sheet: &str, row: &str, what: &str| picks.iter().rev().find(|p| p.0 == sheet && p.1 == row && p.2 == what).map(|p| p.3.clone());
-    let (merged, conflicts) = match fateloom::merge::merge_tables(&t0, &named, &choose) {
+    let (merged, conflicts, notes) = match fateloom::folder::merge_one(Path::new(base), &t0, &named, &choose) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("not merged: {e}");
             return ExitCode::FAILURE;
         }
     };
-    for c in &conflicts {
-        println!("  {}{}|{}|{}: {} -> {}", if c.picked { "" } else { "CONFLICT " }, c.sheet, c.row, c.what, c.options.join(" / "), c.chosen);
+    for (s, r, w, who) in &picks {
+        if !conflicts.iter().any(|v| (&v.sheet, &v.row, &v.what, &v.chosen) == (s, r, w, who) && v.picked) {
+            eprintln!("No choice fits '{s}|{r}|{w}={who}'. Check the row and the mod name.");
+            return ExitCode::FAILURE;
+        }
     }
+    for c in &conflicts {
+        println!("  {}{}|{}|{}: {} -> {}", if c.picked { "" } else { "CONFLICT " }, c.sheet, c.row, c.what, options(c), c.chosen);
+    }
+    for note in notes { println!("  NOTE {note}") }
     let bytes = merged.write();
     if let Err(e) = std::fs::write(out, &bytes) {
         eprintln!("{out}: {e}");
@@ -270,88 +295,31 @@ fn relayout_one(inp: &str, out: &str) -> ExitCode {
 }
 
 /// The mods whose patches sit on another mod's hook, both changes at each spot, and Fateloom's copies; `write`: make them now.
-fn print_fixes(s: &fateloom::code::Scan, root: &Path, plan: &fateloom::codefix::Plan, game: Option<&fateloom::codefix::Original>, write: bool) -> Result<fateloom::codefix::State, String> {
-    use fateloom::codefix::{self, State, Winner, FOLDER, LAST};
-    for (m, why) in &plan.odd {
-        println!("  {m} can't be compared with other mods: {why}");
-    }
-    for f in &plan.fixes {
-        if let Some(m) = f.moved.as_ref().filter(|m| m.same) {
-            println!("  {} and {} both add the same code at 0x{:x}: {}'s copy leaves that to {}", m.with, f.mod_name, m.from, f.mod_name, m.with);
-        } else if let Some(m) = f.moved.as_ref().filter(|m| m.from == m.to) {
-            println!("  {} and {} both add code at the same place: {}'s stays at 0x{:x}", m.with, f.mod_name, f.mod_name, m.from);
-        } else if let Some(m) = &f.moved {
-            println!("  {} and {} both add code at the same place: {}'s moves from 0x{:x} to 0x{:x}", m.with, f.mod_name, f.mod_name, m.from, m.to);
-        }
-        for (a, x) in &f.spots {
-            let hooks = x.hooks.iter().cloned().collect::<Vec<_>>().join(", ");
-            println!("  0x{a:x}: {} patches what {hooks} hooks", f.mod_name);
-            let v = codefix::view(s, f, *a, game);
-            for (at, own, now) in &v.lines {
-                println!("    {}0x{at:x}  {:<34}{}", if at == a { "> " } else { "  " }, own.as_deref().unwrap_or("?"), now.as_ref().map(|n| format!("{}: {n}", f.mod_name)).unwrap_or_default());
-            }
-            for (at, t) in &v.added {
-                println!("      0x{at:x}  added by {}: {t}", f.mod_name);
-            }
-            for t in s.sites.iter().filter(|t| t.addr == *a && x.hooks.contains(&t.mod_name)) {
-                println!("    {} hooks it ({}): {}", t.mod_name, t.kind, if t.note.is_empty() { "the mod does not say what for" } else { &t.note });
-            }
-            for (name, w, why) in [(&hooks, Winner::Hook, &x.no_hook), (&f.mod_name, Winner::Patch, &x.no_patch)] {
-                println!("    {} {name}{}", if x.winner == Some(w) { "wins:" } else { "or:  " }, why.as_ref().map(|t| format!(" (not possible: {t})")).unwrap_or_default());
-            }
-        }
-        if f.joined {
-            println!("  {}: two of its patch files both add code, which stops Set up: the copy has them in one", f.mod_name);
-        }
-        if !f.lost.is_empty() {
-            println!("  {}: gives way to other mods at {} byte(s)", f.mod_name, f.lost.len());
-        }
-        if let Some(why) = &f.blocked {
-            println!("  {}: can't be fixed: {why}", f.mod_name);
-        } else if f.nothing_left {
-            println!("  {}: changes nothing else, so nothing needs a copy", f.mod_name);
-        }
-    }
-    if let Some(why) = &plan.unseen {
-        println!("  overlapping patches were not compared: {why}");
-    }
-    for c in &plan.clashes {
-        println!("  0x{:x}: {} change the same {}", c.at, c.mods.join(" and "), if c.code { "piece of code" } else { "data" });
-        for (a, own, by) in &c.lines {
-            println!("    0x{a:x}  game: {}", own.as_deref().unwrap_or("?"));
-            for (m, t) in c.mods.iter().zip(by).filter(|(_, t)| t.is_some() && *t != own) {
-                println!("      {m}: {}", t.as_deref().unwrap_or(""));
-            }
-        }
-        if c.more > 0 {
-            println!("    and {} more", c.more);
-        }
-        match &c.winner {
-            Some(w) => println!("    wins: {w}{}", if c.pick.is_none() { " (not picked)" } else { "" }),
-            None if !fateloom::host::last_patch_counts() => println!("    no pick: the game can't be built until one is picked"),
-            None => println!("    no pick: {} comes last and counts{}", c.mods.last().unwrap(), if c.mixed { ", with parts of the others left around it" } else { "" }),
-        }
-        for (m, why) in &c.no {
-            println!("    {m} can't win: {why}");
-        }
+fn print_fixes(s: &fateloom::code::Scan, root: &Path, plan: &fateloom::codefix::Plan, write: bool, _details: bool) -> Result<fateloom::codefix::State, String> {
+    use fateloom::codefix::{self, State, FOLDER, LAST};
+    for f in plan.fixes.iter().filter(|_|_details) {
+        if f.joined { println!("  {} has its changes in one patch for this program.", f.mod_name); }
+        if !f.lost.is_empty() { println!("  {} gives way at {} bytes.", f.mod_name, f.lost.len()); }
     }
     let was = codefix::state(s, root, plan)?;
     if write && matches!(was, State::Needed | State::Outdated) {
-        let now = codefix::write(s, root, plan)?;
-        println!("  {}", if now == State::Current { format!("wrote Fateloom's copies ({FOLDER}, {LAST}). {}", fateloom::host::after_code_change()) } else { format!("removed Fateloom's copies: nothing needs them any more. {}", fateloom::host::after_code_change()) });
+        let (now,notes) = codefix::write_with_notes(s, root, plan)?;
+        for note in notes {eprintln!("{note}");}
+        let made: Vec<_> = [FOLDER, LAST].into_iter().filter(|n| root.join(n).is_dir()).collect();
+        println!("  {}", if now == State::Current { format!("wrote Fateloom's copies ({}). {}", made.join(", "), fateloom::host::after_code_change()) } else { format!("removed Fateloom's copies: nothing needs them any more. {}", fateloom::host::after_code_change()) });
         return Ok(now);
     }
     match was {
         State::None => {}
         State::Current => println!("  Fateloom's copies are up to date"),
-        State::Needed => println!("  pass --resolve to write the copies that let both mods run"),
+        State::Needed => println!("  pass --resolve to write the checked code changes"),
         State::Outdated => println!("  Fateloom's copies no longer fit your mods or picks: pass --resolve to update them"),
     }
     Ok(was)
 }
 
 /// The hooks against the code the game will run.
-fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, dir: Option<&std::path::Path>, others: &[std::path::PathBuf], fixed: &[fateloom::codefix::Fix]) -> Result<(), String> {
+fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, dir: Option<&std::path::Path>, others: &[std::path::PathBuf], fixed: &[fateloom::codefix::Fix], details: bool) -> Result<(), String> {
     use fateloom::movehook::{check, game_code, kept_versions, uses_whole_files, Code, Verdict};
     let found = match (main, dir) {
         (Some(m), _) => Some((m.to_path_buf(), Code::read(m)?)),
@@ -371,23 +339,29 @@ fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, di
     }
     let (all, notes) = check(s, &game, &others, uses_whole_files(dir));
     let fine = all.iter().filter(|c| c.verdict == Verdict::Fine).count();
-    println!("hooks against the game's code ({}): {fine} of {} fine", path.display(), all.len());
+    if details { println!("hooks against the game's code ({}): {fine} of {} fine", path.display(), all.len()); }
     for n in notes {
         println!("  note: {n}");
     }
     for c in &all {
         let what = match &c.verdict {
             Verdict::Fine => continue,
+            Verdict::Changed(_) if !details => continue,
             Verdict::Changed(by) if by.iter().all(|m| fixed.iter().any(|f| f.mod_name == *m && f.blocked.is_none() && f.spots.contains_key(&c.addr))) => {
                 let patch = fixed.iter().any(|f| by.contains(&f.mod_name) && f.spots.get(&c.addr).is_some_and(|x| x.winner == Some(fateloom::codefix::Winner::Patch)));
                 if patch { format!("settled: {} wins here, so this hook never runs", by.join(" and ")) } else { format!("settled: this hook wins over {}", by.join(" and ")) }
             }
             Verdict::Changed(by) => format!("review: {0} changes the instruction it hooks; {1}", by.join(" and "), fateloom::host::on_patched_hook(&by.join(" and "))),
+            Verdict::Moved(_) if !details => "made for a different game version. Look for an updated mod.".into(),
             Verdict::Moved(to) => format!("for another game version; the same place here is 0x{to:x}"),
             Verdict::Gone => "review: no place in this code is clearly the same".into(),
             Verdict::OtherVersion => "for another game version (pass that version's main with --other-code to look for the place)".into(),
         };
-        println!("  {} 0x{:x} ({}): {what}", c.kind, c.addr, c.at);
+        if details {
+            println!("  {} 0x{:x} ({}): {what}", c.kind, c.addr, c.at);
+        } else {
+            println!("  {} — {what}", fateloom::explain::plain(&c.mod_name));
+        }
     }
     Ok(())
 }
@@ -395,8 +369,11 @@ fn print_hook_check(s: &fateloom::code::Scan, main: Option<&std::path::Path>, di
 /// `code <mods folder> [--main <build id>] [--functions <file>] [--game <folder>] [--our-sites <file>] [--game-code <main>]
 /// [--other-code <main of another version>]... [--win <mod>@0x<address>[=hook|patch]]... [--resolve]`: code conflicts between
 /// the installed mods. The game program's own hook places come from --our-sites, else from the install --game names.
-fn code_cmd(args: &[String]) -> ExitCode {
-    use fateloom::code::{build_of_mods, find_game_sites, read_game_sites, kind_words, norm_build, read_function_starts, report, scan};
+fn code_cmd(args: &[String], listing: bool) -> ExitCode {
+    use fateloom::version;
+    let (mut romfs, mut patch, mut older, mut out) = (None, None, None, None);
+    use fateloom::code::{build_of_mods, find_game_sites, read_game_sites, kind_words, norm_build, read_function_starts, report};
+    let (mut details, mut run) = (false, None);
     let mut main_build = None;
     let mut game: Option<std::path::PathBuf> = None;
     let mut our_file: Option<std::path::PathBuf> = None;
@@ -409,7 +386,16 @@ fn code_cmd(args: &[String]) -> ExitCode {
     let mut i = 1;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
-            ("--main", Some(b)) => main_build = norm_build(b),
+            ("--romfs", Some(p)) => romfs = Some(Path::new(p)),
+            ("--older", Some(p)) => older = Some(PathBuf::from(p)),
+            ("--patch", Some(p)) => patch = Some(Path::new(p)),
+            ("--out", Some(p)) => out = Some(p.as_str()),
+            ("--details", _) => { details = true; i += 1; continue; }
+            ("--dll-report", Some(f)) => match fateloom::explain::Observations::read(Path::new(f)) {
+                Ok(o) => run = Some(o),
+                Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; }
+            },
+            ("--main", Some(b)) if norm_build(b).is_some() => main_build = norm_build(b),
             ("--game", Some(g)) => game = Some(std::path::PathBuf::from(g)),
             ("--functions", Some(f)) => match std::fs::read_to_string(f) {
                 Ok(t) => funcs = read_function_starts(&t),
@@ -427,6 +413,9 @@ fn code_cmd(args: &[String]) -> ExitCode {
             },
             ("--game-code", Some(f)) => game_code = Some(std::path::PathBuf::from(f)),
             ("--other-code", Some(f)) => other_code.push(std::path::PathBuf::from(f)),
+            (option @ ("--leave-out-code" | "--include-code"), Some(m)) => {
+                new_picks.omit.insert(m.clone(), option == "--leave-out-code");
+            }
             ("--win", Some(p)) => {
                 use fateloom::codefix::Winner;
                 let read = |p: &str| {
@@ -435,9 +424,9 @@ fn code_cmd(args: &[String]) -> ExitCode {
                     let addr = u64::from_str_radix(addr.strip_prefix("0x")?, 16).ok()?;
                     let mut one = fateloom::codefix::Picks::default();
                     match who {
-                        "hook" => one.spots.insert((name.into(), addr), Winner::Hook).is_none(),
-                        "patch" => one.spots.insert((name.into(), addr), Winner::Patch).is_none(),
-                        "" => one.clashes.insert(addr, (addr + 4, name.into())).is_none(),
+                        "hook" if !name.is_empty() => one.spots.insert((name.into(), addr), Winner::Hook).is_none(),
+                        "patch" if !name.is_empty() => one.spots.insert((name.into(), addr), Winner::Patch).is_none(),
+                        "" => one.clashes.insert(addr, (addr.checked_add(1)?, name.into())).is_none(),
                         _ => return None,
                     };
                     Some(one)
@@ -455,13 +444,83 @@ fn code_cmd(args: &[String]) -> ExitCode {
             }
             ("--our-sites", Some(f)) => our_file = Some(std::path::PathBuf::from(f)),
             _ => {
-                eprintln!("usage: fateloom-cli code <mods folder> [--main <build id>] [--functions <file>] [--game <game folder>] [--our-sites <hook list>] [--dll-edits <capture folder>] [--game-code <main>] [--other-code <main of another game version>]... [--win <mod>@0x<address>=hook|patch]... [--resolve]");
+                eprintln!("usage: fateloom-cli code|versions <mods folder> [--details] [--dll-report <run log>] [--romfs <romfs> [--patch <update romfs>] [--older <older romfs>]] [--main <build id>] [--functions <file>] [--game <game folder>] [--our-sites <hook list>] [--dll-edits <capture folder>] [--game-code <main>] [--other-code <main of another game version>]... [--win <mod>@0x<address>=hook|patch]... [--leave-out-code <mod> | --include-code <mod>]... [--resolve]");
                 return ExitCode::from(2);
             }
         }
         i += 2;
     }
-    let s = scan(Path::new(&args[0]));
+    let root = Path::new(&args[0]);
+    if romfs.is_none() && (patch.is_some() || older.is_some()) {
+        eprintln!("Give --romfs with --patch or --older.");
+        return ExitCode::from(2);
+    }
+    let dump = romfs.map(|r| fateloom::folder::Dump { older, ..fateloom::folder::Dump::new(r, patch) });
+    let running = game.as_deref().and_then(fateloom::movehook::running_build);
+    let supplied = game_code.as_deref().and_then(fateloom::movehook::Code::build_of);
+    if game_code.is_some() && supplied.is_none() {
+        eprintln!("Can't read the game's build ID. Choose the game's main code file.");
+        return ExitCode::FAILURE;
+    }
+    let mut set_up = running.or(supplied.clone()).or(main_build.clone());
+    if let Some(id) = &set_up {
+        if supplied.iter().chain(&main_build).any(|b| !fateloom::code::same_build(b, id)) {
+            eprintln!("The selected game files have different build IDs. Choose files for the same version.");
+            return ExitCode::FAILURE;
+        }
+    }
+    let out = out.unwrap_or(if fateloom::host::last_wins() { "zz-Merged" } else { "00-Merged" });
+    let mut places: Vec<std::path::PathBuf> = game_code.iter().cloned().collect();
+    places.extend(fateloom::movehook::own_mains(dump.as_ref().map_or(&[], |d| d.roots.as_slice()), game.as_deref()));
+    let report_versions = match version::inspect_with_code(root, dump.as_ref(), set_up.as_deref(), out, &Default::default(), &places) {
+        Ok(v) => v,
+        Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE }
+    };
+    let v = &report_versions.game;
+    if listing {
+        println!("Game {}   Tables {}   Code {}   Build ID {}   Supported {}",
+            v.version.label(), v.tables.label(), v.code.label(), v.build_id.as_deref().unwrap_or("unknown"),
+            match v.supported { Some(true) => "yes", Some(false) => "no", None => "not known" });
+    }
+    if let Err(e) = report_versions.check() { eprintln!("{e}"); return ExitCode::FAILURE }
+    if let (Some(dump), Some(run)) = (&dump, &game) {
+        if let Err(e) = version::originals::check_runtime(dump, run) { println!("  warning: {e}") }
+    }
+    if listing {
+        for m in report_versions.mods.values() {
+            let action = if m.updating { "updating tables" } else if m.keeping { "marked for my version" }
+                else if m.can_keep && !m.skipped { "adapting texts or layouts, can use --for-my-version" }
+                else if m.can_keep && m.can_update { "left out, can update tables or use --for-my-version" }
+                else if m.can_keep { "left out, can use --for-my-version" }
+                else if m.can_update { "can update tables" }
+                else if m.skipped { "left out" } else { "" };
+            println!("{}\t{}\t{:?}\t{}\t{}", m.name, m.version.label(), m.confidence, action, m.evidence.join(", "));
+        }
+    }
+    if v.version == version::Version::Unknown {
+        println!("  note: Can't tell your game version. Give --game-code <main> or --romfs <game files> to check for mismatches.");
+    }
+    for warning in report_versions.warnings() { println!("  warning: {warning}") }
+    if listing {
+        if let Some(dump) = &dump {
+            match fateloom::folder::scan_looks(dump, root, &report_versions) {
+                Ok(warnings) => for note in warnings { println!("  warning: {note}"); },
+                Err(e) => println!("  warning: Couldn't check all appearance changes. {e}"),
+            }
+        }
+        return ExitCode::SUCCESS
+    }
+    set_up = v.build_id.clone();
+    main_build = set_up.clone();
+    let s = report_versions.code;
+    if resolve && !s.keep_copies.is_empty() {
+        eprintln!("Fateloom left the code copies and original patches as they were.");
+        return ExitCode::FAILURE;
+    }
+    if resolve && dump.is_none() && fateloom::own::find(root).is_ok_and(|all| all.iter().any(|f| f.kind.code())) {
+        eprintln!("Give --romfs and any update folders to check versions before replacing existing code copies.");
+        return ExitCode::FAILURE;
+    }
     println!("{} mods, {} patch files, {} hook sites{}", s.mods.len(), s.patches.len(), s.sites.len(),
              if funcs.is_empty() { String::new() } else { format!(", {} game functions", funcs.len()) });
     for p in &s.problems {
@@ -490,22 +549,39 @@ fn code_cmd(args: &[String]) -> ExitCode {
     if file.is_some() && ours.is_empty() {
         println!("  note: the hook list has no sites for this game version");
     }
-    let root = Path::new(&args[0]);
-    let mut places: Vec<std::path::PathBuf> = game_code.iter().cloned().collect();
-    places.extend(fateloom::movehook::own_mains(&[], game.as_deref()));
-    // the version the recomp is set up with comes before the one of a file named here
-    let set_up = game.as_deref().and_then(fateloom::movehook::running_build).or_else(|| game_code.as_deref().and_then(fateloom::movehook::Code::build_of));
     let own_code = fateloom::codefix::Original::find(&places, set_up.as_deref(), &s, root);
     let mut picks = fateloom::codefix::saved_picks(root);
+    if let Some(m) = new_picks.omit.keys().find(|m| !s.patches.iter().any(|p| p.mod_name == **m) && !s.incompatible_names.iter().any(|(n, _, _)| n == *m && s.mods.contains(n))) {
+        eprintln!("No matching patch for {m}. Check the mod folder name and game version.");
+        return ExitCode::FAILURE;
+    }
     picks.extend(&new_picks);
     let plan = fateloom::codefix::plan(&s, root, &ours, main_build.as_deref(), own_code.as_ref(), &picks);
-    let lost = picks.clashes.iter().filter(|(a, (end, m))| !m.is_empty() && !plan.clashes.iter().any(|c| c.meets(**a, *end) && c.mods.contains(m))).map(|(a, (_, m))| (m, a));
-    if let Some((m, a)) = picks.spots.keys().map(|(m, a)| (m, a)).filter(|(m, a)| !plan.fixes.iter().any(|f| f.mod_name == **m && f.spots.contains_key(a))).chain(lost).next() {
-        println!("  note: the pick for {m} at 0x{a:x} fits no clash here");
+    // The checked alternatives can take a few seconds. Show the
+    // reason first, including when no alternative can be verified.
+    if let Some(why) = fateloom::explain::refusal(&plan) {
+        println!("  {why}");
+    } else if let Some(why) = plan.unresolved.first().or(plan.unseen.as_ref())
+        .or_else(|| plan.fixes.iter().find_map(|f| f.blocked.as_ref()))
+        .or_else(|| plan.odd.values().next()) {
+        println!("  {why}");
     }
+    for note in fateloom::codefix::unused_picks(root, &plan) { eprintln!("{note}"); }
+    let invalid = !fateloom::explain::followed(&plan, &new_picks);
     let r = report(&s, main_build.as_deref(), &funcs, &ours);
-    println!("mods with code: {}", r.code_mods.len());
-    for m in &r.code_mods {
+    let explanations = fateloom::explain::Context::new(root, &s, own_code.as_ref(), &r, &ours);
+    let summary = explanations.code_report(root, main_build.as_deref(), &plan, &picks, details);
+    summary.print(details);
+    if invalid || plan.refusal.is_some() {
+        if invalid && new_picks.clashes.values().any(|(_,m)|m.is_empty()) {
+            eprintln!("No choice to clear at this place. Check --details.");
+        }
+        eprintln!("Nothing was changed.");
+        return ExitCode::FAILURE;
+    }
+    if let Some(o) = run { o.print(details); }
+    if details { println!("mods with code: {}", r.code_mods.len()); }
+    for m in r.code_mods.iter().filter(|_| details) {
         let mut has = Vec::new();
         if !m.dlls.is_empty() {
             has.push(format!("DLL {}", m.dlls.join(", ")));
@@ -519,9 +595,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
             has.push(format!("{} hook(s) on other places", m.hooks.len() - own));
         }
         println!("  {}: {}", m.name, has.join("; "));
-        if !m.about.is_empty() {
-            println!("    about: {}", m.about);
-        }
+        explanations.print_clues(&m.name, details);
         if !m.dlls.is_empty() {
             // the capture run names a mod by its folder's own name
             // the capture run names a mod by its path below the mods folder (older lists: its folder's own name)
@@ -544,7 +618,7 @@ fn code_cmd(args: &[String]) -> ExitCode {
                 println!("    hooks: none of its own and no hooks.txt; a DLL may still hook the game program's places, which then only shows while the game runs");
             }
         }
-        for h in &m.hooks {
+        for h in m.hooks.iter().filter(|_| details) {
             let f = h.function.map(|f| format!(" in f_{f:x}")).unwrap_or_default();
             let place = match h.place.as_str() {
                 "built-in" => " (a place the game program provides)",
@@ -554,59 +628,53 @@ fn code_cmd(args: &[String]) -> ExitCode {
                 _ => "",
             };
             println!("    {} 0x{:x}{f}{place}: {}", h.kind, h.addr, if h.kind == "hook" { "kind not known" } else { kind_words(&h.kind) });
-            println!("      what it does: {}", if h.note.is_empty() { "the mod does not say (no hooks.txt line, no comment in its .sites file)" } else { &h.note });
+            if let Some(note) = explanations.hook_note(&m.name, &h.kind, h.addr) {
+                println!("      Mod author’s words — {note}");
+            }
             if let Some((a, what)) = &h.ours_in_function {
                 println!("      the game program hooks {} too (0x{a:x}): {}", if *a == h.addr { "this instruction" } else { "this function" }, if what.is_empty() { "no comment" } else { what });
             }
         }
     }
-    println!("same bytes patched by two mods: {}", r.byte_clashes.len());
-    for c in &r.byte_clashes {
-        let end = if fateloom::host::last_patch_counts() { format!("{} wins", c.later.0) } else { "the game can't be built while they differ".into() };
-        println!("  {} bytes from offset 0x{:x}: {} ({}) then {} ({}) - {end}", c.bytes, c.at, c.first.0, c.first.1, c.later.0, c.later.1);
+    for c in r.byte_clashes.iter().filter(|_| details) {
+        println!("  Patch file overlap (may match), {} bytes from offset 0x{:x}: {} ({}) then {} ({})", c.bytes, c.at, c.first.0, c.first.1, c.later.0, c.later.1);
     }
-    println!("places two or more mods hook: {}", r.shared_sites.len());
-    for x in &r.shared_sites {
-        let by: Vec<String> = x.by.iter().map(|(m, k, at)| format!("{m} {k} ({at})")).collect();
-        println!("  0x{:x}: {}", x.addr, by.join(", "));
-        println!("    {}", if x.by.iter().all(|(_, k, _)| k == "inline") { "every mod's hook runs, in the order the mods load" } else { "the hooks run in the order the mods load; the first that says it handled the call stops the ones after it" });
-    }
-    println!("patches over another mod's hook site: {}", r.patches_over_sites.len());
-    for x in &r.patches_over_sites {
-        println!("  0x{:x}: {} ({}) patches {}'s site ({})", x.addr, x.patch.0, x.patch.1, x.site.0, x.site.1);
-    }
-    let fixed = match print_fixes(&s, root, &plan, own_code.as_ref(), resolve) {
+    let fixed = match print_fixes(&s, root, &plan, resolve, details) {
         Ok(state) => state == fateloom::codefix::State::Current,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
+    if !fixed && !resolve && !details {
+        for f in plan.fixes.iter().filter(|f| !f.spots.is_empty() && f.blocked.is_none() && !f.nothing_left) {
+            println!("  Until then, {}.", fateloom::host::when_not_fixed(&f.mod_name));
+        }
+    }
     if fateloom::host::loads_code_mods() && !s.sites.is_empty() {
-        if let Err(e) = print_hook_check(&s, game_code.as_deref(), game.as_deref(), &other_code, if fixed { &plan.fixes } else { &[] }) {
+        if let Err(e) = print_hook_check(&s, game_code.as_deref(), game.as_deref(), &other_code, if fixed { &plan.fixes } else { &[] }, details) {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     }
-    if funcs.is_empty() {
-        println!("functions changed by several mods: not checked (pass --functions <funcs.h or list>)");
-    } else {
+    if details && !funcs.is_empty() {
         println!("functions changed or hooked by several mods: {}", r.shared_functions.len());
         for x in &r.shared_functions {
             let by: Vec<String> = x.by.iter().map(|(m, k, at)| format!("{m} {k} ({at})")).collect();
             println!("  f_{:x}: {}", x.start, by.join(", "));
         }
     }
-    ExitCode::SUCCESS
+    if plan.unresolved.is_empty() { ExitCode::SUCCESS } else { ExitCode::from(2) }
 }
 
-/// `hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL> | --all-run <kind>|<address> | --one-runs <kind>|<address>]`
+/// The older hook helper. It can still be removed and inspected, not added: use One DLL mod in the window.
+/// `hooks <mods folder> [--remove | --first <kind>|<address>=<mod>/<DLL> | --all-run <kind>|<address> | --one-runs <kind>|<address>]`
 fn hooks_cmd(args: &[String]) -> ExitCode {
-    use fateloom::hookmod::{before_it, choose, find, install, is_off, read_first, read_seen, remove, run_both, stable, shipped, Does, Together};
+    use fateloom::hookmod::{before_it, choose, find, is_off, read_first, read_seen, remove, run_both, stable, Does, Together};
     let mods = Path::new(&args[0]);
     let done = match args.get(1).map(String::as_str) {
         None => Ok(()),
-        Some("--add") if args.len() == 2 => shipped().and_then(|d| install(mods, &d)).map(|d| println!("added {}", d.display())),
+        Some("--add") => Err("The hook helper is no longer offered, because it could stop some mods' hooks. On a PC port, use One DLL mod in the Fateloom window.".into()),
         Some("--remove") if args.len() == 2 => {
             return match remove(mods) {
                 Ok(d) => {
@@ -620,7 +688,7 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
             }
         }
         Some("--first") if args.len() == 3 => (|| {
-            let dir = find(mods).ok_or("the hook helper is not in this mods folder (add it with --add)")?;
+            let dir = find(mods).ok_or("the hook helper is not in this mods folder")?;
             let (at, who) = args[2].split_once('=').ok_or("--first takes <kind>|<address>=<mod>/<DLL>")?;
             let seen = read_seen(&dir);
             let p = seen.iter().find(|p| format!("{}|0x{:x}", p.kind, p.addr) == at.to_ascii_lowercase()).ok_or("no such shared place (run without --first for the list)")?;
@@ -630,13 +698,13 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
             choose(&dir, p, who)
         })(),
         Some(how @ ("--all-run" | "--one-runs")) if args.len() == 3 => (|| {
-            let dir = find(mods).ok_or("the hook helper is not in this mods folder (add it with --add)")?;
+            let dir = find(mods).ok_or("the hook helper is not in this mods folder")?;
             let seen = read_seen(&dir);
             let p = seen.iter().find(|p| p.two_replace() && format!("{}|0x{:x}", p.kind, p.addr) == args[2].to_ascii_lowercase()).ok_or("no two mods replace anything there (run `hooks` alone for the list)")?;
             run_both(&dir, p, how == "--all-run")
         })(),
         _ => {
-            eprintln!("usage: fateloom-cli hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL> | --all-run <kind>|<address> | --one-runs <kind>|<address>]");
+            eprintln!("usage: fateloom-cli hooks <mods folder> [--remove | --first <kind>|<address>=<mod>/<DLL> | --all-run <kind>|<address> | --one-runs <kind>|<address>]");
             return ExitCode::from(2);
         }
     };
@@ -648,7 +716,7 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
         println!("note: {m} loads before the hook helper, which can't reach it: rename it so it sorts after \"{}\"", find(mods).and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned())).unwrap_or_else(|| fateloom::hookmod::FOLDER.into()));
     }
     let Some(dir) = find(mods) else {
-        println!("The hook helper is not in this mods folder (add it with --add).");
+        println!("The old hook helper is not in this mods folder. There is nothing to do.");
         return ExitCode::SUCCESS;
     };
     if is_off(&dir) {
@@ -684,12 +752,18 @@ fn hooks_cmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--older <romfs before the update>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...`
+/// `merge-folder <dump romfs> <mods folder> [--out <name>] [--game <install folder>] [--last-wins] [--dry-run] [--show-changes] [--patch <update romfs>] [--older <romfs before the update>] [--update-mod <name> | --for-my-version <name> | --auto-version <name> | --no-update-mod <name>]... [--dll-edits <capture folder>] [--all <mod>] [--group <number>=<mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...`
 fn merge_folder_cmd(args: &[String]) -> ExitCode {
-    use fateloom::folder::{merge_folder, Dump, Outcome};
+    use fateloom::folder::{merge_folder_with_choices, Dump, Outcome};
+    use fateloom::version::Choice;
+    let mut updates = std::collections::BTreeMap::new();
     let (dump, mods) = (&args[0], &args[1]);
     let (mut out, mut first_wins, mut write, mut all) = (None::<String>, true, true, None);
+    let (mut details, mut language) = (false, "USen");
+    let mut show_changes = false;
+    let mut groups = Vec::new();
     let mut dll_dir: Option<String> = None;
+    let mut game_dir: Option<PathBuf> = None;
     let mut patch: Option<String> = None;
     let mut older: Option<PathBuf> = None;
     let mut picks: Vec<(String, String, String, String, String)> = Vec::new();
@@ -699,22 +773,38 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
         let step = match (k, v) {
             ("--last-wins", _) => { first_wins = false; 1 }
             ("--dry-run", _) => { write = false; 1 }
+            ("--details", _) => { details = true; 1 }
+            ("--language", Some(v)) => { language = v; 2 }
+            ("--show-changes", _) => { show_changes = true; 1 }
             ("--out", Some(v)) => { out = Some(v.clone()); 2 }
+            ("--update-mod", Some(v)) => { updates.insert(v.clone(), Choice::Update); 2 }
+            ("--for-my-version", Some(v)) => { updates.insert(v.clone(), Choice::Keep); 2 }
+            ("--no-update-mod" | "--auto-version", Some(v)) => { updates.insert(v.clone(), Choice::Automatic); 2 }
+            ("--game", Some(v)) => { game_dir = Some(PathBuf::from(v)); 2 }
             ("--dll-edits", Some(v)) => { dll_dir = Some(v.clone()); 2 }
             ("--older", Some(v)) => { older = Some(PathBuf::from(v)); 2 }
             ("--patch", Some(v)) => { patch = Some(v.clone()); 2 }
             ("--all", Some(v)) => { all = Some(v.clone()); 2 }
+            ("--group", Some(v)) => {
+                let Some((i, name)) = v.split_once('=').and_then(|(i, n)| Some((i.parse::<usize>().ok()?.checked_sub(1)?, n))) else {
+                    eprintln!("Use --group \"number=mod name\" from the preview.");
+                    return ExitCode::FAILURE;
+                };
+                groups.push((i,name));
+                2
+            }
             ("--pick", Some(v)) => {
                 let parsed = v.rsplit_once('=').and_then(|(place, who)| {
-                    let mut it = place.splitn(4, '|');
-                    Some((it.next()?.to_string(), it.next()?.to_string(), it.next()?.to_string(), it.next()?.to_string(), who.to_string()))
+                    let (file, rest) = place.split_once('|')?;
+                    let (s, r, w) = pick_key(rest)?;
+                    Some((file.into(), s, r, w, who.to_string()))
                 });
                 match parsed { Some(p) => { picks.push(p); 2 } None => 0 }
             }
             _ => 0,
         };
         if step == 0 {
-            eprintln!("usage: fateloom-cli merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--older <romfs before the update>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...");
+            eprintln!("usage: fateloom-cli merge-folder <dump romfs> <mods folder> [--details] [--language <message folder>] [--out <name>] [--game <install folder>] [--last-wins] [--dry-run] [--show-changes] [--patch <update romfs>] [--older <romfs before the update>] [--update-mod <name> | --for-my-version <name> | --auto-version <name> | --no-update-mod <name>]... [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]...");
             return ExitCode::from(2);
         }
         i += step;
@@ -725,37 +815,151 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     }
     // the merged mod must win every file it holds: first by name bytes, or last ignoring case with [fs] mod_priority = last
     let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
-    // a merged mod left under the other name (00-/zz-Merged) would still load beside the new one: take it over
-    if write {
-        if let Err(e) = fateloom::folder::adopt_other_name(Path::new(mods), &out) {
-            eprintln!("{e}");
+    let dump = Dump { older, ..Dump::new(Path::new(dump), patch.as_deref().map(Path::new)) };
+    use fateloom::version::originals;
+    let mut shown = Vec::new();
+    for root in dump.roots.iter().chain(&dump.older) {
+        if root.join("Old/GameData").is_dir() {
+            match originals::check_romfs(root) {
+                Ok(notes) => for n in notes {
+                    eprintln!("  warning: {n}");
+                    shown.push(n);
+                },
+                Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE }
+            }
+        }
+    }
+    if let Some(run) = game_dir.as_deref().or_else(|| originals::beside(Path::new(mods))) {
+        if let Err(e) = originals::check_runtime(&dump, run) {
+            eprintln!("  warning: {e}");
+            if dll_dir.is_some() {
+                if write { return ExitCode::FAILURE; }
+                eprintln!("Preview left out recorded DLL edits. Record them again with the same game files.");
+                dll_dir = None;
+            }
+            shown.push(e);
+        }
+    }
+    if let Some(name) = &all {
+        if !fateloom::code::find_mods(Path::new(mods)).iter().any(|(n, _)| n == name)
+            && !name.ends_with(" (DLL)") {
+            eprintln!("No mod named {name}. Check the folder name after --all.");
             return ExitCode::FAILURE;
         }
     }
-    // --pick and --all answer first; a conflict they leave open gets the pick the last merge used for it (picks.tsv)
-    let saved = fateloom::folder::read_picks(&Path::new(mods).join(&out));
-    let choose = |path: &str, sheet: &str, row: &str, what: &str| {
-        picks
-            .iter()
-            .rev()
-            .find(|p| p.0.eq_ignore_ascii_case(path) && p.1 == sheet && p.2 == row && p.3 == what)
-            .map(|p| p.4.clone())
-            .or_else(|| all.clone())
-            .or_else(|| saved.iter().rev().find(|p| p.fits(path, sheet, row, what)).map(|p| p.choice.clone()))
+    let saved = fateloom::own::picks(Path::new(mods), &fateloom::folder::previous_output(Path::new(mods), &out));
+    let explicit = |path: &str, sheet: &str, row: &str, what: &str| {
+        picks.iter().rev().find(|p| fateloom::assets::same_place(&p.0, path, sheet) && p.1 == sheet && p.2 == row && p.3 == what).map(|p| p.4.clone())
     };
-    let rep = match merge_folder(&Dump { older, ..Dump::new(Path::new(dump), patch.as_deref().map(Path::new)) }, Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose) {
+    let previous = fateloom::folder::pick_lookup(&saved);
+    // The pick callback does not receive its alternatives. Limit --all
+    // to places in the preview that actually offer this mod.
+    let mut bulk = std::collections::BTreeSet::new();
+    if all.is_some() || !picks.is_empty() {
+        let prior = |p: &str, s: &str, r: &str, w: &str| explicit(p,s,r,w).or_else(|| previous(p,s,r,w));
+        let preview = match merge_folder_with_choices(&dump, Path::new(mods), &out, first_wins, false, dll_dir.as_deref().map(Path::new), &prior, &updates) {
+            Ok(r) => r,
+            Err(e) => { for line in e.lines().filter(|l| !shown.iter().any(|n| n == l)) { eprintln!("{line}"); } return ExitCode::FAILURE; }
+        };
+        for (path, sheet, row, what, who) in &picks {
+            let matches = preview.files.iter().any(|f| fateloom::assets::same_place(&f.path, path, sheet) &&
+                matches!(&f.outcome, Outcome::Merged { conflicts } if conflicts.iter().any(|c|
+                    (&c.sheet, &c.row, &c.what, &c.chosen) == (sheet, row, what, who) && c.picked)));
+            // Picking the sole donor retires an earlier Game value reset.
+            let donor = preview.changes.iter().any(|(p, changes)| p.eq_ignore_ascii_case(path)
+                && changes.iter().any(|c| (&c.sheet, &c.row, &c.what, &c.by) == (sheet, row, what, who)));
+            if !matches && !donor {
+                eprintln!("No choice fits '{path}|{sheet}|{row}|{what}={who}'. Copy the line from --details.");
+                return ExitCode::FAILURE;
+            }
+        }
+        if let Some(name) = &all {
+        for f in &preview.files {
+            if let Outcome::Merged { conflicts } = &f.outcome {
+                for c in conflicts.iter().filter(|c| c.options.contains(name)) {
+                    bulk.insert((f.path.clone(), c.sheet.clone(), c.row.clone(), c.what.clone()));
+                }
+            }
+        }
+        if bulk.is_empty() {
+            if !preview.mods.contains(name) {
+                eprintln!("No active table mod named {name}. Check the folder name after --all.");
+                return ExitCode::FAILURE;
+            }
+            eprintln!("{name} has no choices to settle. Kept your other picks.");
+        }
+        }
+    }
+    let prior = |path: &str, sheet: &str, row: &str, what: &str| {
+        explicit(path, sheet, row, what)
+            .or_else(|| all.as_ref().filter(|_| bulk.contains(&(path.into(), sheet.into(), row.into(), what.into()))).cloned())
+            .or_else(|| previous(path, sheet, row, what))
+    };
+    let preview = |extra: &[fateloom::folder::SavedPick]| {
+        let extra = fateloom::folder::pick_lookup(extra);
+        let choose = |path: &str, sheet: &str, row: &str, what: &str| {
+            extra(path, sheet, row, what).or_else(|| prior(path, sheet, row, what))
+        };
+        merge_folder_with_choices(&dump, Path::new(mods), &out, first_wins, false, dll_dir.as_deref().map(Path::new), &choose, &updates)
+    };
+    let mut grouped = Vec::new();
+    if !groups.is_empty() {
+        let base = match preview(&[]) { Ok(r) => r, Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; } };
+        let options = fateloom::explain::table_questions(&dump, &base, language, &preview);
+        for (i, name) in groups {
+            let Some(pick) = options.get(i).and_then(|q| q.question.options.iter().chain(&q.extra).find(|o| o.name == name)) else {
+                eprintln!("No group choice fits '{}={name}'. Check the current preview.", i + 1);
+                return ExitCode::FAILURE;
+            };
+            if pick.apply.iter().any(|p| explicit(&p.path, &p.sheet, &p.row, &p.what).is_some_and(|v| v != p.choice)) {
+                eprintln!("Group {} disagrees with an individual --pick. Nothing was changed.", i + 1);
+                return ExitCode::FAILURE;
+            }
+            grouped.extend_from_slice(&pick.apply);
+        }
+        if !preview(&grouped).is_ok_and(|r| fateloom::explain::table_winners(&r, &grouped)) {
+            eprintln!("These choices can't all be used together. Nothing was changed.");
+            return ExitCode::FAILURE;
+        }
+    }
+    let selected = fateloom::folder::pick_lookup(&grouped);
+    let choose = |path: &str, sheet: &str, row: &str, what: &str| {
+        selected(path, sheet, row, what)
+            .or_else(|| prior(path, sheet, row, what))
+    };
+    let rep = match fateloom::version::output::with_priority(Path::new(mods), &out, write, &dump, Some(&updates), |d| {
+        merge_folder_with_choices(d, Path::new(mods), &out, first_wins, write, dll_dir.as_deref().map(Path::new), &choose, &updates)
+    }) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("{e}");
+            for line in e.lines().filter(|l| !shown.iter().any(|n| n == l)) { eprintln!("{line}"); }
             return ExitCode::FAILURE;
         }
     };
-    println!("{} mods with RomFS files; {} files in two or more mods", rep.mods.len(), rep.files.len());
-    for n in &rep.notes {
-        println!("  note: {n}");
+    println!("{} mods with RomFS files; {} changed files or clashes", rep.mods.len(), rep.files.len());
+    let again = |p: &[fateloom::folder::SavedPick]| {
+        let mut delta = grouped.clone();
+        delta.extend_from_slice(p);
+        preview(&delta)
+    };
+    let summary = fateloom::explain::table_report(&dump, &rep, language, &again);
+    for w in &summary.look_warnings { println!("  note: {w}"); }
+    for n in &summary.notes {
+        if !shown.contains(n) { println!("  note: {n}") }
+    }
+    if summary.look_details.len() > fateloom::order::looks::FEW {
+        if details {
+            println!("  looks, for every pair of mods:");
+            for n in &summary.look_details { println!("    {n}"); }
+        } else {
+            println!("  note: use --details to see which characters and classes that is about");
+        }
     }
     for (m, f) in &rep.older {
-        println!("  {m}'s {f} was made for the game version before the update: only its own changes are used");
+        // texts and layouts can be hundreds of files, and a note counts them
+        if details || fateloom::assets::kind(f).is_none() {
+            println!("  {m}'s {f} was made from the other game version: only its own changes are used");
+        }
     }
     for (m, f, why) in &rep.kept_live {
         println!("  {m}'s edit of {f} is left to the game: {why}");
@@ -763,14 +967,27 @@ fn merge_folder_cmd(args: &[String]) -> ExitCode {
     for f in &rep.files {
         match &f.outcome {
             Outcome::Merged { conflicts } => {
-                println!("  merged {} ({}): {} conflict(s)", f.path, f.mods.join(" + "), conflicts.len());
-                for c in conflicts {
-                    let how = if c.picked { "picked" } else { "the winning mod's" };
-                    println!("    {}|{}|{}|{}: {} -> {} ({how})", f.path, c.sheet, c.row, c.what, c.options.join(" / "), c.chosen);
-                }
+                if details { println!("  merged {} ({}), {} individual choices", f.path, f.mods.join(" + "), conflicts.len()); }
             }
             Outcome::Removed { by } => println!("  removed {}: {} takes it out of the game, so the other mods' copies don't count ({})", f.path, by.join(", "), f.mods.join(", ")),
             Outcome::WholeFile { why, used } => println!("  not merged {} ({}): {why}; the game uses {used}'s", f.path, f.mods.join(", ")),
+        }
+    }
+    let questions = summary.questions;
+    for (i, q) in questions.iter().enumerate() {
+        for (j,line) in q.question.lines(details).iter().enumerate() {
+            if j == 0 { println!("  {}. {line}", i + 1); } else { println!("    {line}"); }
+        }
+        if details {
+            for opt in &q.extra { println!("    {} — {} (--group \"{}={}\")",opt.name,opt.effect,i+1,opt.name); }
+        }
+    }
+    if !questions.is_empty() { println!("  Choose with --group \"number=mod name\". Use --details for individual changes."); }
+    if show_changes {
+        for (path, changes) in &rep.changes {
+            for c in changes {
+                println!("  {}|{}|{}|{}={}", path, c.sheet, c.row, c.what, c.by);
+            }
         }
     }
     for w in &rep.written {
@@ -813,34 +1030,48 @@ fn refresh_cmd(args: &[String]) -> ExitCode {
         first_wins = !fateloom::host::last_wins();
         said = true;
     }
-    if !said && out.is_none() && !mods.join("00-Merged").exists() && mods.join("zz-Merged").join(fateloom::folder::MARKER).is_file() {
-        first_wins = false;
+    if !said && out.is_none() {
+        let previous = fateloom::folder::previous_output(mods, "00-Merged");
+        first_wins = !previous.ends_with("zz-Merged") && !std::fs::read_to_string(previous.join(fateloom::folder::INPUTS))
+            .is_ok_and(|t| t.lines().any(|l| l == "order\tlast"));
+        said = true;
     }
     let out = out.unwrap_or_else(|| if first_wins { "00-Merged".into() } else { "zz-Merged".into() });
-    if said {
-        // the priority was changed since the merge: the merged mod made under the other name is taken over
-        if let Err(e) = fateloom::folder::adopt_other_name(mods, &out) {
+    let dump = Dump { older, ..Dump::new(dump, patch.as_deref()) };
+    if let Err(e) = fateloom::version::Game::read(Some(&dump), None).check() {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    let run_in = run_in.or_else(|| exe.as_ref().and_then(|e| e.parent().map(Path::to_path_buf)));
+    if let Some(run) = run_in.as_deref().or_else(|| fateloom::version::originals::beside(mods)) {
+        if let Err(e) = fateloom::version::originals::check_runtime(&dump, run) {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     }
     let cap = cap.unwrap_or_else(|| mods.parent().unwrap_or(Path::new(".")).join("mod_edits_capture"));
     // the capture runs in the game's folder (its ini names the mods and RomFS): the exe's own folder unless --run-in says otherwise
-    let run_in = run_in.or_else(|| exe.as_ref().and_then(|e| e.parent().map(Path::to_path_buf))).unwrap_or_else(|| PathBuf::from("."));
-    match refresh(&Dump { older, ..Dump::new(dump, patch.as_deref()) }, mods, &out, first_wins, exe.as_deref().map(|e| (e, run_in.as_path())), &cap) {
+    let run_in = run_in.unwrap_or_else(|| PathBuf::from("."));
+    match fateloom::version::output::with_priority(mods, &out, said, &dump, None, |d| {
+        refresh(d, mods, &out, first_wins, exe.as_deref().map(|e| (e, run_in.as_path())), &cap)
+    }) {
         Ok(Refresh::NoMerge) => println!("no merged mod ({out}): nothing to do"),
         Ok(Refresh::UpToDate) => println!("{out} is up to date"),
-        Ok(Refresh::Recorded) => println!("{out} was made before merges kept a record: recorded the mods as they are now, not made again"),
         Ok(Refresh::Remade { why, captured, capture_failed, report }) => {
             println!("{out} made again: {why}{}", if captured { " (code mods' edits captured)" } else { "" });
             if let Some(e) = capture_failed {
                 println!("  code mods' edits not captured ({e}): merged from the data mods; the game runs the code mods' edits itself");
             }
+            for n in &report.notes { println!("  note: {n}") }
+            for (m, f) in report.older.iter().filter(|(_, f)| fateloom::assets::kind(f).is_none()) { println!("  Updated {m}'s {f} for 1.2.0.") }
             for (m, f, why) in &report.kept_live {
                 println!("  {m}'s edit of {f} is left to the game: {why}");
             }
             for f in &report.files {
                 println!("  {} ({})", f.path, f.mods.join(" + "));
+                if let fateloom::folder::Outcome::Merged { conflicts } = &f.outcome {
+                    for c in conflicts { show_choice(&f.path, c); }
+                }
             }
         }
         Err(e) => {
@@ -859,14 +1090,20 @@ fn help_and_wait() -> ExitCode {
     println!("For the window version, open Fateloom.exe. This one runs from a terminal: open one in this folder");
     println!("(in Explorer: type cmd in the address bar and press Enter) and run one of:");
     println!();
-    println!("  fateloom-cli code <mods folder>");
+    println!("  fateloom-cli versions <mods folder> --romfs <game romfs folder> [--patch <update romfs>]");
+    println!("      check game and mod versions before merging");
+    println!("  fateloom-cli code <mods folder> [--game-code <main>] [--dll-report <run log>] [--details]");
     println!("      what every code mod hooks or patches, and where mods clash");
-    println!("  fateloom-cli hooks <mods folder> --add");
-    println!("      adds the hook helper, so code mods that hook the same place all get their turn (recomps only)");
-    println!("  fateloom-cli merge-folder <game romfs folder> <mods folder> --dry-run");
-    println!("      which data tables two or more mods change, and how they would merge");
-    println!("  fateloom-cli merge-folder <game romfs folder> <mods folder>");
-    println!("      writes the merged mod, 00-Merged, into the mods folder (your mods are not changed)");
+    println!("  fateloom-cli hooks <mods folder> --remove");
+    println!("      removes the hook helper of older versions. One DLL mod in the window takes its place");
+    println!("  fateloom-cli merge-folder <game romfs folder> <mods folder> --dry-run [--language USen] [--details]");
+    println!("      preview every changed table, even from one mod. A refused table stops the entire write.");
+    println!("  fateloom-cli merge-folder <game romfs folder> <mods folder> [--patch <update romfs> --update-mod <name>]");
+    println!("      write every changed table to one winning folder. Your original mods stay installed.");
+    println!("      --show-changes lists edits. Use --pick \"file|sheet|row|column=mod\" or choose Game value.");
+    println!("      --all \"mod folder\" picks that mod where offered. Other choices stay saved.");
+    println!("      For an unclear list the winning mod supplies the whole list unless you pick another copy.");
+    println!("      --for-my-version <name> overrides a version guess from rows, texts or layouts. --auto-version <name> clears that choice or an update.");
     println!("  fateloom-cli refresh <game romfs folder> <mods folder> [--exe <ObeliskChamber.exe>]");
     println!("      makes 00-Merged again after you change your mods");
     println!();
@@ -907,7 +1144,7 @@ fn main() -> ExitCode {
         // an emulator's own list of switched-off mods, read for the mods folder the command works on
         let mods = match args.first().map(String::as_str) {
             Some("merge-folder" | "refresh") => args.get(2),
-            Some("code" | "hooks") => args.get(1),
+            Some("code" | "versions" | "hooks" | "folders") => args.get(1),
             _ => None,
         };
         match mods {
@@ -920,7 +1157,35 @@ fn main() -> ExitCode {
             None => fateloom::host::set(fateloom::host::Host { kind, ..Default::default() }),
         }
     }
-    match args.first().map(String::as_str) {
+    let root_index = match args.first().map(String::as_str) {
+        Some("merge-folder" | "refresh") => Some(2),
+        Some("code" | "versions" | "hooks" | "folders") => Some(1),
+        _ => None,
+    };
+    // Follow a player-selected junction once, before recovery or scanning.
+    // A link inside that folder never grants permission to change its target.
+    if let Some(name) = root_index.and_then(|i| args.get_mut(i)) {
+        let path = Path::new(name);
+        if std::fs::symlink_metadata(path).is_ok_and(|m| fateloom::record::linked(&m)) {
+            match path.canonicalize() {
+                Ok(p) => *name = p.to_string_lossy().into_owned(),
+                Err(e) => { eprintln!("Check the linked mods folder {}. {e}",path.display()); return ExitCode::FAILURE; }
+            }
+        }
+    }
+    let root = root_index.and_then(|i|args.get(i));
+    if let Some(root) = root {
+        if !Path::new(root).is_dir() {
+            eprintln!("Can't find the mods folder at {root}. Check the path.");
+            return ExitCode::FAILURE;
+        }
+        match fateloom::own::recover(Path::new(root)) {
+            Ok(notes) => for note in notes { eprintln!("{note}"); },
+            Err(e) => { eprintln!("{e}"); return ExitCode::FAILURE; }
+        }
+    }
+    let result = match args.first().map(String::as_str) {
+        Some("folders") if args.len() >= 2 => folders(&args[1..]),
         Some("info") if args.len() > 1 => info(&args[1..]),
         Some("roundtrip") if args.len() == 2 => roundtrip(&args[1]),
         Some("relayout") if args.len() == 2 => relayout(&args[1]),
@@ -929,12 +1194,199 @@ fn main() -> ExitCode {
         Some("relayout-one") if args.len() == 3 => relayout_one(&args[1], &args[2]),
         Some("refresh") if args.len() >= 3 => refresh_cmd(&args[1..]),
         Some("merge-folder") if args.len() >= 3 => merge_folder_cmd(&args[1..]),
-        Some("code") if args.len() >= 2 => code_cmd(&args[1..]),
+        Some("code" | "versions") if args.len() >= 2 => code_cmd(&args[1..], args[0] == "versions"),
         Some("hooks") if args.len() >= 2 => hooks_cmd(&args[1..]),
         Some("compare") if args.len() > 2 => compare_cmd(&args[1], &args[2..]),
         _ => {
-            eprintln!("usage: fateloom-cli info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | sheets <table.bin> | merge <dump.bin> <out.bin> <mod.bin>... [--pick <sheet>|<row>|<column>=<mod.bin>]... | relayout-one <in.bin> <out.bin> | code <mods folder> [--main <build id>] [--functions <file>] | hooks <mods folder> [--add | --remove | --first <kind>|<address>=<mod>/<DLL>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--last-wins] [--dry-run] [--patch <update romfs>] [--older <romfs before the update>] [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
+            eprintln!("usage: fateloom-cli info <table.bin>... | roundtrip <folder> | relayout <folder> | compare <dump.bin> <mod.bin>... | sheets <table.bin> | merge <dump.bin> <out.bin> <mod.bin>... [--pick <sheet>|<row>|<column>=<mod.bin>]... | relayout-one <in.bin> <out.bin> | versions <mods folder> [--romfs <romfs>] [--patch <update romfs>] [--game-code <main>] | code <mods folder> [--main <build id>] [--functions <file>] | hooks <mods folder> [--remove | --first <kind>|<address>=<mod>/<DLL>] | merge-folder <dump romfs> <mods folder> [--out <name>] [--game <install folder>] [--last-wins] [--dry-run] [--show-changes] [--patch <update romfs>] [--older <romfs before the update>] [--update-mod <name> | --for-my-version <name> | --auto-version <name> | --no-update-mod <name>]... [--dll-edits <capture folder>] [--all <mod>] [--pick <file>|<sheet>|<row>|<column>=<mod>]... | refresh <dump romfs> <mods folder> [--exe <exe>] [--capture-to <folder>]");
             ExitCode::from(2)
         }
+    };
+    if result == ExitCode::FAILURE && (matches!(args[0].as_str(), "merge-folder" | "refresh") || args.iter().any(|a| a == "--resolve")) {
+        if let Some(root) = root {
+            for msg in fateloom::own::after_refusal(Path::new(root)) { eprintln!("{msg}"); }
+        }
+    }
+    if let Some(root) = root.filter(|r| !fateloom::own::busy(Path::new(r))) {
+        for msg in fateloom::own::saved_files(Path::new(root)) {
+            eprintln!("{msg}");
+        }
+    }
+    result
+}
+
+fn folders(args: &[String]) -> ExitCode {
+    let root = Path::new(&args[0]);
+    let mut first = !fateloom::host::last_wins();
+    let mut dump = None;
+    let mut opts = args[1..].iter();
+    while let Some(opt) = opts.next() {
+        match opt.as_str() {
+            "--last-wins" => first = false,
+            "--romfs" => if let Some(dir) = opts.next() {
+                dump = Some(fateloom::folder::Dump::one(Path::new(dir)));
+            } else { return ExitCode::from(2) },
+            "--undo-code" | "--undo-tables" if args.len() == 3 && args[1..].contains(&"--undo-code".to_string()) && args[1..].contains(&"--undo-tables".to_string()) => {
+                let code=folders(&[args[0].clone(),"--undo-code".into()]);
+                if code != ExitCode::SUCCESS {return code;}
+                return folders(&[args[0].clone(),"--undo-tables".into()]);
+            }
+            "--undo-code" if args.len() == 2 => return match fateloom::codefix::remove_with_notes(root) {
+                Ok((done,notes)) => {
+                    println!("{}", if done { format!("Removed the code copies. {}", fateloom::host::after_code_change()) } else { "No recorded code copies found.".into() });
+                    for note in notes {println!("{note}");}
+                    ExitCode::SUCCESS
+                },
+                Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
+            },
+            "--undo-tables" if args.len() == 2 => return match fateloom::own::remove_tables(root) {
+                Ok(done) => { println!("{}", if done { "Removed the table merge." } else { "No merged tables found." }); ExitCode::SUCCESS },
+                Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
+            },
+            _ => { eprintln!("usage: fateloom-cli folders <mods folder> [--romfs <game files>] [--last-wins] | --undo-tables | --undo-code"); return ExitCode::from(2); }
+        }
+    }
+    let name = if first { "00-Merged" } else { "zz-Merged" };
+    match fateloom::own::inspect(root, name, first, dump.as_ref()) {
+        Ok(rows) => {
+            match fateloom::own::switched_off(root) {
+                Ok(notes) => {
+                    if rows.is_empty() && notes.is_empty() { println!("No Fateloom folders found."); }
+                    for note in notes { println!("{note}"); }
+                }
+                Err(e) => eprintln!("{e}"),
+            }
+            for row in rows {
+                println!("{}   {}   {}", row.folder.dir.display(), if row.folder.off { "off" } else { "on" }, row.issues.join(" "));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use fateloom::host::{self, Host, Kind};
+    use std::fs;
+
+    static HOST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn combined_undo_checks_code_before_removing_tables() {
+        let base=std::env::temp_dir().join(format!("combined-undo-{}", std::process::id()));
+        let root=base.join("mods");
+        let code=root.join("00-Fateloom code");
+        let tables=root.join("00-Merged");
+        std::fs::create_dir_all(&tables).unwrap();
+        std::fs::create_dir_all(&code).unwrap();
+        std::fs::write(tables.join("merged_by_obelisk_modmerge.txt"),"tables").unwrap();
+        std::fs::write(code.join("fateloom_code.txt"),"Made by Fateloom: copies\n").unwrap();
+        std::fs::write(code.join("mine"),"keep").unwrap();
+        let args=[root.to_string_lossy().into_owned(),"--undo-tables".into(),"--undo-code".into()];
+        assert_eq!(super::folders(&args),std::process::ExitCode::FAILURE);
+        assert!(tables.is_dir());
+        std::fs::remove_file(code.join("mine")).unwrap();
+        assert_eq!(super::folders(&args),std::process::ExitCode::SUCCESS);
+        assert!(!tables.exists() && !code.exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn row_keys_can_end_in_pipes() {
+        for row in ["K|", "K||", "K|||"] {
+            assert_eq!(pick_key(&format!("sheet|{row}|cost")).unwrap().1, row);
+        }
+    }
+
+    #[test]
+    fn shows_each_choice_and_keeps_picks_outside_bulk_mod() {
+        let _host = HOST.lock().unwrap();
+        use fateloom::folder::{read_picks, MARKER};
+        use fateloom::sheet::{Body, Col, Row, Sheet, Sheets, Val};
+        let root = std::env::temp_dir().join(format!("table_cli_{}", std::process::id()));
+        let (mods, game) = (root.join("mods"), root.join("game"));
+        let table = |v| Sheets { extra: [0; 16], sheets: vec![Sheet {
+            name: "cost".into(), date: 0x20251201, kind: 1, row_size: 40, d30: 0, d34: 0, d38: 0,
+            cols: vec![Col { name: Some("price".into()), type_name: Some("u8".into()), flags: 0, size: 1, off: 32 }],
+            body: Body::Rows(vec![Row { key: Some("K".into()), labelled: true, f12: 0, f14: 1, line: 8,
+                gaps: vec![0; 7], cells: vec![Val::Bytes(vec![v])] }]),
+        }] }.write().unwrap().write();
+        for (name, path, value) in [("", "X", 1), ("", "Y", 1), ("A", "X", 2), ("B", "X", 3), ("A", "Y", 4), ("C", "Y", 5)] {
+            let dir = if name.is_empty() { game.clone() } else { mods.join(name).join("romfs") }.join("GameData");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(format!("{path}.bin")), table(value)).unwrap();
+        }
+        let run = |name: &str| merge_folder_cmd(&[game.display().to_string(), mods.display().to_string(),
+            "--out".into(), "00-Merged".into(), "--all".into(), name.into()]);
+        let out = mods.join("00-Merged");
+        let unmapped = [game.display().to_string(), mods.display().to_string(), "--pick".into(),
+            "GameData/X.bin|cost|missing|price=B".into()];
+        assert_eq!(merge_folder_cmd(&unmapped), ExitCode::FAILURE);
+        assert_eq!(run("Missing"), ExitCode::FAILURE);
+        assert!(!out.join(MARKER).exists());
+        assert_eq!(run("B"), ExitCode::SUCCESS);
+        assert_eq!(run("C"), ExitCode::SUCCESS);
+        let picks = read_picks(&out);
+        assert_eq!(picks.iter().map(|p| p.choice.as_str()).collect::<Vec<_>>(), ["B", "C"]);
+        let preview = fateloom::folder::merge_folder(&fateloom::folder::Dump::one(&game), &mods,
+            "00-Merged", true, false, None, &|_,_,_,_| None).unwrap();
+        let fateloom::folder::Outcome::Merged { conflicts } = &preview.files[0].outcome else { panic!() };
+        assert_eq!(options(&conflicts[0]), "A = 2 / B = 3 / Game value = 1");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsupported_game_stops_before_adopting_or_writing() {
+        let _host = HOST.lock().unwrap();
+        let root = std::env::temp_dir().join(format!("fateloom_cli_version_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mods = root.join("mods");
+        let before = mods.join("00-Merged");
+        let dump = root.join("romfs");
+        for p in [&dump, &before, &root.join("exefs")] { fs::create_dir_all(p).unwrap() }
+        fs::write(before.join(fateloom::folder::MARKER), b"keep this").unwrap();
+        let mut main = vec![0; 0x100];
+        main[..4].copy_from_slice(b"NSO0");
+        // Version 1.2.0 from ObeliskChamber recomp/games/fefw/config.py:21.
+        let id = "bde67cf40e0fe77113188f3aa9d01dd545c6b536";
+        for i in (0..id.len()).step_by(2) {
+            main[0x40 + i / 2] = u8::from_str_radix(&id[i..i+2], 16).unwrap();
+        }
+        fs::write(root.join("exefs/main"), &main).unwrap();
+        let tables = [dump.display().to_string(), mods.display().to_string()];
+        let code = [mods.display().to_string(), "--main".into(), id.into(), "--resolve".into()];
+        for kind in [Kind::FefwRecomp, Kind::EmblemWeave] {
+            host::set(Host { kind, ..Default::default() });
+            assert_eq!(merge_folder_cmd(&tables), ExitCode::FAILURE);
+            assert_eq!(refresh_cmd(&tables), ExitCode::FAILURE);
+            assert_eq!(code_cmd(&code, false), ExitCode::FAILURE);
+            assert_eq!(fs::read_dir(&mods).unwrap().count(), 1);
+            assert_eq!(fs::read(before.join(fateloom::folder::MARKER)).unwrap(), b"keep this");
+        }
+        host::set(Host::default());
+        let mut args = tables.to_vec();
+        args.extend(["--last-wins".into(), "--update-mod".into(), "Typo".into()]);
+        assert_eq!(merge_folder_cmd(&args), ExitCode::FAILURE);
+        assert!(!before.join(fateloom::folder::INPUTS).exists());
+        let marker = mods.join(fateloom::codefix::FOLDER).join(fateloom::codefix::MARKER);
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, "picked").unwrap();
+        assert_eq!(code_cmd(&code, false), ExitCode::FAILURE);
+        assert_eq!(fs::read(&marker).unwrap(), b"picked");
+        host::set(Host { kind: Kind::YuzuFamily, ..Default::default() });
+        let patch = mods.join("Mixed/exefs");
+        fs::create_dir_all(&patch).unwrap();
+        fs::write(patch.join("main"), &main).unwrap();
+        fs::write(patch.join("subsdk9"), b"example").unwrap();
+        let base = "DB93B0125F4850601D61C3EDDE012F8EB2ECFE77";
+        fs::write(patch.join(format!("{base}.ips")), b"PATCHEOF").unwrap();
+        let scan = fateloom::version::inspect(&mods, None, Some(base), "00-Merged", &Default::default()).unwrap();
+        let warning = scan.mods["Mixed"].warning.as_ref().unwrap();
+        assert!(warning.contains("whole code file") && warning.contains("subsdk9") && warning.contains("matching code patch"));
+        host::set(Host::default());
+        assert_eq!(fs::read(before.join(fateloom::folder::MARKER)).unwrap(), b"keep this");
+        fs::remove_dir_all(root).unwrap();
     }
 }

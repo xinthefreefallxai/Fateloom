@@ -101,7 +101,7 @@ impl Col {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Row {
     pub key: Option<String>,
-    /// The table has a label with the key at this row (rows whose key is '>' have none).
+    /// The table has a label with the key at this row (only the first occurrence is labelled).
     pub labelled: bool,
     pub f12: u16,
     pub f14: u16,
@@ -113,9 +113,9 @@ pub struct Row {
 }
 
 impl Row {
-    /// Same content: everything but the line number and the label flag (which follows the key).
+    /// Same content: everything but the source line number.
     pub fn same(&self, o: &Row) -> bool {
-        self.key == o.key && self.f12 == o.f12 && self.f14 == o.f14 && self.cells == o.cells && self.gaps == o.gaps
+        self.key == o.key && self.labelled == o.labelled && self.f12 == o.f12 && self.f14 == o.f14 && self.cells == o.cells && self.gaps == o.gaps
     }
     /// Fields a merge compares one by one: 0 = the key (with its label), 1 = the header numbers, 2 = the bytes no column covers,
     /// then each column.
@@ -124,7 +124,7 @@ impl Row {
     }
     pub fn field_eq(&self, o: &Row, f: usize) -> bool {
         match f {
-            0 => self.key == o.key,
+            0 => self.key == o.key && self.labelled == o.labelled,
             1 => (self.f12, self.f14) == (o.f12, o.f14),
             2 => self.gaps == o.gaps,
             _ => self.cells[f - 3] == o.cells[f - 3],
@@ -181,6 +181,31 @@ pub struct Sheet {
 }
 
 impl Sheet {
+    /// Pick addresses must distinguish columns even when their displayed names coincide.
+    pub fn field_names(&self) -> Vec<String> {
+        let labels: Vec<_> = self.cols.iter().enumerate().map(|(i, c)| c.label(i)).collect();
+        let mut seen = HashSet::from(["key", "row numbers", "unnamed bytes", "whole row", "added row", "group numbers"]);
+        let mut repeated = HashSet::new();
+        for label in &labels {
+            if !seen.insert(label.as_str()) {
+                repeated.insert(label.as_str());
+            }
+        }
+        labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| {
+                if !repeated.contains(label.as_str()) {
+                    return label.clone();
+                }
+                let mut name = format!("{label} (column {})", i + 1);
+                while seen.contains(name.as_str()) {
+                    name.push('*')
+                }
+                name
+            })
+            .collect()
+    }
     /// Same columns and layout (a merge needs every copy's sheet to be laid out alike).
     pub fn same_layout(&self, o: &Sheet) -> bool {
         self.date == o.date && self.kind == o.kind && self.name == o.name && self.row_size == o.row_size && self.cols == o.cols && self.d30 == o.d30 && self.d34 == o.d34 && self.d38 == o.d38
@@ -801,12 +826,12 @@ impl Sheets {
                                 w.labels.push((o, k.clone()));
                             }
                         }
-                        if !g.rows.is_empty() {
-                            let ra = w.reserve(g.rows.len() * rs as usize);
-                            w.p(o + 0x20, ra);
-                            for (j, row) in g.rows.iter().enumerate() {
-                                w.row(ra + j as u64 * rs, row, j, row.line, s, &mut pending);
-                            }
+                        // The dumps retain a relocated pointer even for a
+                        // zero-length list. Its start is the next aligned slot.
+                        let ra = w.reserve(g.rows.len() * rs as usize);
+                        w.p(o + 0x20, ra);
+                        for (j, row) in g.rows.iter().enumerate() {
+                            w.row(ra + j as u64 * rs, row, j, row.line, s, &mut pending);
                         }
                     }
                     (groups.len(), at)
@@ -954,6 +979,20 @@ pub(crate) mod tests {
 
     pub fn row_keys(t: &Table) -> Vec<String> {
         rows_of(t).iter().map(|r| r.key.clone().unwrap_or_default()).collect()
+    }
+
+    #[test]
+    fn empty_groups_still_have_a_relocated_rows_pointer() {
+        let mut g = sheet("groups", vec![]);
+        g.kind = 2;
+        g.body = Body::Groups(vec![Group { key: Some("G".into()), labelled: true, f14: 1, line: 2, w28: 0, rows: vec![] }]);
+        let input = Sheets { extra: [0; 16], sheets: vec![g] };
+        let t = table_of(&input);
+        let slot = t.labels.iter().find(|l| l.name == "G").unwrap().at as u64 + 0x20;
+        assert!(t.pointers.contains(&slot));
+        let at = u64_at(&t.data, slot);
+        assert!(at > slot && at < t.data.len() as u64 && at % 8 == 0);
+        assert_eq!(Sheets::read(&t).unwrap(), input);
     }
 
     #[test]

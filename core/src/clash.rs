@@ -1,8 +1,8 @@
-//! Two code patches against each other: which pieces of the game's code both change, what each makes of them, and how added code is
-//! moved when two mods want the same free space. `codefix` decides which mods' patches count and writes the result.
+//! Which pieces of the game two patches both change, and what each makes of them.
+//! Code added in padding is placed separately in codefix/gaps.rs.
 //!
 //! In code, a piece is a row of changed instructions with no unchanged one between: half of one is no use, so where another mod wins,
-//! the loser's whole piece goes and the game's own instructions come back. In data, only the bytes both write are at stake.
+//! the loser's whole piece goes and the game's own instructions come back. In data, keep the entire picked value, including bytes left alone.
 
 use crate::arm;
 use crate::code::MAIN_BASE;
@@ -61,7 +61,7 @@ impl Clash {
 const SHOWN: usize = 16;
 
 /// The instruction a mod leaves at `a`: None when it writes nothing there, Some(None) when that depends on unknown game code.
-fn word(b: &Bytes, own: Option<u32>, a: u64) -> Option<Option<u32>> {
+pub(crate) fn word(b: &Bytes, own: Option<u32>, a: u64) -> Option<Option<u32>> {
     let mut now = own.map_or([None; 4], |w| w.to_le_bytes().map(Some));
     let mut any = false;
     for (x, v) in b.range(a..a + 4) {
@@ -113,7 +113,7 @@ fn in_code(layers: &[Layer], game: &Original) -> Vec<Clash> {
     let words: Vec<BTreeMap<u64, Option<u32>>> = layers
         .iter()
         .map(|l| {
-            let at: BTreeSet<u64> = l.bytes.range(MAIN_BASE..end).map(|(a, _)| a & !3).collect();
+            let at: BTreeSet<u64> = l.bytes.range(MAIN_BASE..end).map(|(a, _)| a & !3).filter(|a| !game.addition(*a)).collect();
             at.into_iter().filter_map(|a| Some((a, word(&l.bytes, game.word(a), a)?))).collect()
         })
         .collect();
@@ -192,122 +192,63 @@ fn in_code(layers: &[Layer], game: &Original) -> Vec<Clash> {
     out
 }
 
+// IPS records have no field types. Even disjoint writes up to seven
+// bytes apart can be parts of the same (possibly packed) pointer or
+// double. Cover whole aligned values without following a long write
+// through the rest of a table. A loader relocation proves the boundary
+// on both sides of its eight-byte pointer, even for a partial write.
 fn in_data(layers: &[Layer], game: &Original) -> Vec<Clash> {
-    let mut at: BTreeSet<u64> = BTreeSet::new();
+    let separate = |x: u64, y: u64| {
+        let (x, y) = (x & !7, y & !7);
+        x != y && [x, y].iter().any(|a| game.pointer_slots().contains(&(a - MAIN_BASE)))
+    };
+    let mut out = Vec::new();
     for (from, to) in game.data() {
-        let mut seen: BTreeMap<u64, u8> = BTreeMap::new();
-        for (a, b) in layers.iter().flat_map(|l| l.bytes.range(from..to)) {
-            if *seen.entry(*a).or_insert(*b) != *b {
-                at.insert(a & !3);
+        let mut writes: Vec<_> = layers.iter().enumerate().flat_map(|(i, layer)| {
+            layer.bytes.range(from..to).map(move |(&a, _)| (a, i))
+        }).collect();
+        writes.sort_unstable();
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        let mut first = 0;
+        for (k, &(a, i)) in writes.iter().enumerate() {
+            while writes[first].0 + 8 <= a { first += 1; }
+            let Some(&(start, _)) = writes[first..k].iter().find(|(b, j)| *j != i && !separate(*b, a)) else { continue };
+            let lo = (start & !7).max(from);
+            let hi = ((a & !7) + 8).min(to);
+            if let Some(prev) = spans.last_mut().filter(|p| lo < p.1) {
+                prev.0 = prev.0.min(lo);
+                prev.1 = hi;
+            } else {
+                spans.push((lo, hi));
             }
         }
-    }
-    let who = |a: u64| -> Vec<usize> { (0..layers.len()).filter(|i| layers[*i].bytes.range(a..a + 4).next().is_some()).collect() };
-    let mut out: Vec<Clash> = Vec::new();
-    for a in at {
-        let mods: Vec<String> = who(a).into_iter().map(|i| layers[i].name.clone()).collect();
-        let fresh = out.last().is_none_or(|c| c.end != a || c.mods != mods);
-        if fresh {
-            out.push(Clash { at: a, end: a, writes: vec![Bytes::new(); mods.len()], mods, code: false, pick: None, winner: None, no: BTreeMap::new(), mixed: false, lines: Vec::new(), more: 0 });
-        }
-        let c = out.last_mut().unwrap();
-        c.end += 4;
-        let mut line = Vec::new();
-        for (k, i) in who(a).into_iter().enumerate() {
-            let b = &layers[i].bytes;
-            c.writes[k].extend(b.range(a..a + 4).map(|(a, b)| (*a, *b)));
-            line.push(Some((a..a + 4).map(|x| b.get(&x).map_or("--".into(), |b| format!("{b:02x}"))).collect::<Vec<_>>().join(" ")));
-        }
-        if c.lines.len() < SHOWN {
-            c.lines.push((a, None, line));
-        } else {
-            c.more += 1;
+        for (at, end) in spans {
+            let writers = || layers.iter().filter(|l| l.bytes.range(at..end).next().is_some());
+            let own: Bytes = (at..end).map(|a| (a, game.data_byte(a))).collect();
+            let mut loaded = Bytes::new();
+            let mut conflict = false;
+            let writes: Vec<_> = writers().map(|l| {
+                let mut value = own.clone();
+                for (&a, &v) in l.bytes.range(at..end) {
+                    conflict |= loaded.insert(a, v).is_some_and(|old| old != v);
+                    value.insert(a, v);
+                }
+                value
+            }).collect();
+            let mixed = !writes.iter().any(|b| loaded.iter().all(|(a, v)| b.get(a) == Some(v)));
+            if !conflict && !mixed {
+                continue;
+            }
+            let lines = (at..end).step_by(4).take(SHOWN).map(|a| {
+                let show = |b: &Bytes| b.range(a..a + 4).map(|(_, v)| format!("{v:02x}")).collect::<Vec<_>>().join(" ");
+                (a, Some(show(&own)), writes.iter().map(|b| Some(show(b))).collect())
+            }).collect();
+            out.push(Clash {
+                at, end, mods: writers().map(|l| l.name.clone()).collect(), code: false,
+                pick: None, winner: None, no: BTreeMap::new(), mixed, lines,
+                more: (end - at).div_ceil(4).saturating_sub(SHOWN as u64), writes,
+            });
         }
     }
     out
-}
-
-/// A mod's patches with the code they add behind the game's own moved to `free` space, and where from and to. `taken`: added code of
-/// others. Every way into the added code that the patches show is followed; where one can't be, nothing is moved.
-pub(crate) fn relocate(b: &Bytes, game: &Original, taken: &[(u64, u64)]) -> Result<(Bytes, u64, u64), String> {
-    let (end, limit) = (game.text_end(), game.text_limit());
-    let odd = || String::from("its patches change less than a whole instruction where Fateloom can't see the game's own code");
-    let code = |from: u64, to: u64| -> Result<BTreeMap<u64, u32>, String> {
-        let at: BTreeSet<u64> = b.range(from..to).map(|(a, _)| a & !3).collect();
-        // nothing stands behind the game's code
-        at.into_iter().map(|a| word(b, if a >= end { Some(0) } else { game.word(a) }, a).flatten().map(|w| (a, w)).ok_or_else(odd)).collect()
-    };
-    let (text, cave) = (code(MAIN_BASE, end)?, code(end, limit)?);
-    let (Some((&first, _)), Some((&last, _))) = (cave.first_key_value(), cave.last_key_value()) else { return Err("it adds no code".into()) };
-    let inside = |a: u64| (first..last + 4).contains(&a);
-    let lost = |a: u64| format!("Fateloom can't follow how the mod reaches its added code (at 0x{a:x})");
-    // data that holds a place in it: the low half is enough, since the game's code starts at a round address
-    let mut rest = b.range(limit..).peekable();
-    while let Some((a, _)) = rest.next() {
-        let v = word(b, Some(0), a & !3).flatten().unwrap_or(0) as u64;
-        if inside(MAIN_BASE + v) {
-            return Err(lost(*a));
-        }
-    }
-    let by_page = |w: u32, a: u64| arm::page(w, a).is_some_and(|p| p == end & !0xfff || p == first & !0xfff);
-    let mut open = Vec::new();
-    for (a, w) in &text {
-        if by_page(*w, *a) {
-            return Err(lost(*a));
-        }
-        if let Some(t) = arm::reach(*w, *a).filter(|t| (end..limit).contains(t)) {
-            if !cave.contains_key(&(t & !3)) {
-                return Err(lost(*a));
-            }
-            if arm::target(*w, *a).is_some() {
-                open.push(t);
-            }
-        }
-    }
-    let mut runs = BTreeSet::new();
-    while let Some(a) = open.pop() {
-        let Some(w) = cave.get(&a).filter(|_| runs.insert(a)) else { continue };
-        if by_page(*w, a) {
-            return Err(lost(a));
-        }
-        open.extend(arm::target(*w, a));
-        if arm::goes_on(*w) {
-            open.push(a + 4);
-        }
-    }
-    // the rest is data, or code reached in a way not seen here: that would need its jumps out changed too
-    for (a, w) in cave.iter().filter(|(a, _)| !runs.contains(a)) {
-        let out = arm::reach(*w, *a).is_some_and(|t| (MAIN_BASE..limit).contains(&t) && !inside(t));
-        if out || inside(MAIN_BASE + *w as u64) {
-            return Err(lost(*a));
-        }
-    }
-    let taken: Vec<&(u64, u64)> = taken.iter().filter(|(f, t)| *f < limit && *t > end).collect();
-    // spaces of 16 keep whatever the mod lined up in place
-    let on = (16..limit - first).step_by(16).map(|d| d as i64);
-    let back = (16..first - end + 1).step_by(16).map(|d| -(d as i64));
-    let by = on.chain(back).find(|d| {
-        cave.keys().all(|a| {
-            let a = a.wrapping_add_signed(*d);
-            (end..limit).contains(&a) && !taken.iter().any(|(f, t)| *f < a + 4 && *t > a)
-        })
-    });
-    let by = by.ok_or("there is no free space left behind the game's code")?;
-    let shift = |a: u64| if inside(a) { a.wrapping_add_signed(by) } else { a };
-    let mut out: Bytes = b.iter().filter(|(a, _)| !(end..limit).contains(*a)).map(|(a, v)| (*a, *v)).collect();
-    for (a, w) in text.iter().chain(&cave) {
-        let mut now = *w;
-        if *a < end || runs.contains(a) {
-            if let Some(t) = arm::reach(*w, *a) {
-                now = arm::aim(*w, shift(*a), shift(t)).ok_or("one of its jumps would be too long")?;
-            }
-        }
-        // only what the mod writes, and what it now has to
-        for (k, v) in now.to_le_bytes().into_iter().enumerate() {
-            if b.contains_key(&(a + k as u64)) || now != *w {
-                out.insert(shift(*a) + k as u64, v);
-            }
-        }
-    }
-    Ok((out, first, first.wrapping_add_signed(by)))
 }

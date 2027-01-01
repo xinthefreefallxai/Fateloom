@@ -86,7 +86,11 @@ pub fn parse_sites(text: &str) -> (Option<String>, Vec<(usize, String, u64, Stri
                 }
                 fresh = true;
             }
-            [k, id] if k.eq_ignore_ascii_case("@nsobid") => build = norm_build(id),
+            [k, id] if k.eq_ignore_ascii_case("@nsobid") => {
+                build = norm_build(id);
+                above.clear();
+                fresh = true;
+            }
             [kind @ ("inline" | "midhook" | "entryhook"), a] => {
                 if let Ok(addr) = u64::from_str_radix(a.trim_start_matches("0x").trim_start_matches("0X"), 16) {
                     recs.push((ln + 1, kind.to_string(), addr, if comment.is_empty() { above.clone() } else { comment.to_string() }));
@@ -145,6 +149,28 @@ pub fn same_build(a: &str, b: &str) -> bool {
     n >= 8 && a[..n] == b[..n]
 }
 
+/// The version report can use a prefix as a clue. Applying a file needs the
+/// host's actual match (ObeliskChamber fefw_build.py:876-882, fefw-recomp
+/// :386-392, Eglantine patch_manager.cpp:429-455, EmblemWeave patches.rs:220-224).
+pub(crate) fn patch_matches(a: &str, b: &str) -> bool {
+    if crate::host::recomp_patch_rules() && (a.len() == 32 || b.len() == 32) {
+        return a.get(..32).zip(b.get(..32)).is_some_and(|(x,y)| x.eq_ignore_ascii_case(y));
+    }
+    norm_build(a).is_some_and(|id| Some(id) == norm_build(b))
+}
+
+pub(crate) fn padded_id(stem: &str) -> bool {
+    stem.len() == 64 && stem.ends_with("000000000000000000000000") && norm_build(stem).is_some()
+}
+
+fn file_id(id: &str) -> Option<String> {
+    if crate::host::recomp_patch_rules() && id.len() == 32 {
+        norm_build(id).map(|_| id.to_ascii_lowercase())
+    } else {
+        norm_build(id)
+    }
+}
+
 /// Where each PC port keeps the hook list it was built with, in the folder of its exe (first match wins):
 /// - ObeliskChamber: `ObeliskChamber.sites` beside the exe (Set up writes it with an @nsobid line: ObeliskChamber
 ///   game-build/release/fefw_build.py write_lifted_sites), else `tools/build/recomp/games/fefw/builds/<build>/main.sites` of the
@@ -179,7 +205,22 @@ pub fn read_game_sites(file: &Path, build: Option<&str>) -> Result<Vec<(u64, Str
     let raw = fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let raw = String::from_utf8_lossy(&raw);
     let text: String = raw.lines().take_while(|l| !l.trim_start().starts_with("# ---- added by mods")).map(|l| format!("{l}\n")).collect();
-    let (named, recs) = parse_sites(&text);
+    let (named, mut recs) = parse_sites(&text);
+    // Both fefw_build.py site_addresses implementations (O:1346-1369,
+    // F:580-591) reserve more than the three hook kinds users can supply.
+    for (i, l) in text.lines().enumerate() {
+        let (row, note) = l.split_once('#').unwrap_or((l, ""));
+        if crate::host::reads_mod_ini() && note.trim() == "tessera-only" {
+            recs.retain(|r| r.0 != i + 1);
+            continue;
+        }
+        let mut fields = row.split_whitespace();
+        if let (Some(k @ ("patch" | "dynimm" | "jtable")), Some(a)) = (fields.next(), fields.next()) {
+            if let Ok(a) = u64::from_str_radix(a.trim_start_matches("0x"), 16) {
+                recs.push((i+1, k.into(), a, note.trim().into()));
+            }
+        }
+    }
     let named = named.or_else(|| {
         text.lines().take(3).filter(|l| l.trim_start().starts_with('#')).flat_map(|l| l.split(|c: char| !c.is_ascii_hexdigit())).find(|w| w.len() >= 32).map(str::to_string)
     }).or_else(|| file.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string()).filter(|n| norm_build(n).is_some()));
@@ -197,6 +238,10 @@ pub fn read_game_sites(file: &Path, build: Option<&str>) -> Result<Vec<(u64, Str
 fn built_in_name(note: &str) -> String {
     let head = note.split("(runtime").next().unwrap_or(note);
     let head = head.trim_end();
+    // A clipped tail of a comment is not a label for the site.
+    if !note.contains("(runtime") && (head.contains(". ") || head.contains(": ") || head.split_whitespace().count() > 6) {
+        return "a built-in hook".into();
+    }
     let start = [") ", ". ", ": "].iter().filter_map(|sep| head.rfind(sep).map(|i| i + sep.len())).max().unwrap_or(0);
     let name = head[start..].trim();
     if name.is_empty() { "a built-in hook".to_string() } else { name.to_string() }
@@ -218,8 +263,11 @@ pub struct Described {
     pub text: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Scan {
+    /// Inputs before planning, including mods later filtered by version.
+    /// Only synthetic scans lack this check.
+    pub inputs: Option<Result<String, String>>,
     /// (mod, text) from each hooks.txt `about` line.
     pub about: Vec<(String, String)>,
     pub described: Vec<Described>,
@@ -230,7 +278,17 @@ pub struct Scan {
     pub dlls: Vec<(String, String)>,
     /// Mods whose mod.ini says `merge_tables = off` (their table edits stay out of the merged mod).
     pub tables_live: Vec<String>,
+    /// Hook list declarations also count for a list without a hook Fateloom understands.
+    pub hook_builds: Vec<(String, String)>,
+    /// Folders whose originals must stay untouched even if a patch was switched off before.
+    pub excluded: Vec<PathBuf>,
+    /// A skipped mod still has matching code in the host. Never rewrite
+    /// copies while it clashes or a saved table update cannot be checked.
+    pub keep_copies: Vec<String>,
     pub patches: Vec<PatchFile>,
+    /// An IPS file with a longer build ID than EmblemWeave accepts.
+    /// Keep its real path for an explicit opt-out, never apply its bytes.
+    pub incompatible_names: Vec<(String, PathBuf, String)>,
     pub sites: Vec<Site>,
     /// Mods whose hooks give way to another mod's patch at Set up instead of blocking it: switched off (`exefs = off`), or with a
     /// line in a .sites file that is no hook, for which Set up drops all the mod's hooks (fefw_build.py `sites_for_patches`,
@@ -256,13 +314,11 @@ pub fn norm_build(text: &str) -> Option<String> {
 pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
     fn walk(d: &Path, name: &str, depth: u32, out: &mut Vec<(String, PathBuf)>) {
         // the copies Fateloom made (codefix.rs) are not the player's mods
-        if depth == 1 && d.join(crate::codefix::MARKER).is_file() {
+        if depth > 0 && crate::own::generated_code(d) {
             return;
         }
-        if crate::hookmod::is_ours(d) {
-            return; // Fateloom's own hook helper is no mod of the player's
-        }
-        if depth > 0 && ["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| d.join(k).is_dir()) {
+        if depth > 0 && (["romfs", "romfslite", "romfs_ext", "exefs"].iter().any(|k| d.join(k).is_dir())
+            || crate::host::recomp_patch_rules() && !emblem_dirs(d).is_empty()) {
             out.push((name.to_string(), d.to_path_buf()));
             return;
         }
@@ -289,7 +345,7 @@ pub fn find_mods(root: &Path) -> Vec<(String, PathBuf)> {
 
 /// The order code patches are applied in. ObeliskChamber's Set up has one of its own (fefw_build.py `find_mod_dirs`, `mod_sort_key`):
 /// by the name inside a title's folder, ignoring case unless the game's settings say otherwise ([mods] exefs_order).
-fn patch_order(root: &Path, mods: &[String]) -> Vec<String> {
+pub(crate) fn patch_order(root: &Path, mods: &[String]) -> Vec<String> {
     let mut v = mods.to_vec();
     if crate::host::kind() == crate::host::Kind::ObeliskChamber {
         let how = root.parent().and_then(|g| crate::movehook::setting(g, "mods", "exefs_order")).unwrap_or_default().to_lowercase();
@@ -298,6 +354,9 @@ fn patch_order(root: &Path, mods: &[String]) -> Vec<String> {
             let m = if case { m.clone() } else { m.to_lowercase() };
             (in_title(&m).to_string(), m)
         });
+    }
+    if crate::host::fefw_patch_rules() {
+        v.sort_by_cached_key(|m| m.to_lowercase());
     }
     v
 }
@@ -315,7 +374,10 @@ pub(crate) fn in_title(mod_name: &str) -> &str {
 }
 
 pub(crate) fn mod_rules_recomp(d: &Path) -> bool {
-    crate::host::recomp_patch_rules() || crate::host::fefw_patch_rules() || (crate::host::reads_mod_ini() && mod_ini_rules(d) == Some(true))
+    crate::host::recomp_patch_rules() || crate::host::fefw_patch_rules() || (crate::host::reads_mod_ini() && mod_ini_rules(d).unwrap_or_else(|| {
+        d.ancestors().skip(2).take(4).find_map(|g| crate::movehook::setting(g, "mods", "patch_rules"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("recomp"))
+    }))
 }
 
 /// `patch_rules = emulator | recomp` in a mod's mod.ini (Some(true): recomp), as Set up reads it: the last one counts, quotes are
@@ -350,6 +412,9 @@ fn parse_pchtxt_fefw(text: &str) -> (Option<String>, Vec<(usize, u64, u64)>) {
         }
         let low = line.to_ascii_lowercase();
         if let Some(id) = low.strip_prefix("@nsobid-") {
+            if bid.as_deref().is_some_and(|b| !patch_matches(b, id.trim())) {
+                return (None, Vec::new());
+            }
             bid.get_or_insert_with(|| id.trim().to_string());
             continue;
         }
@@ -368,9 +433,8 @@ fn parse_pchtxt_fefw(text: &str) -> (Option<String>, Vec<(usize, u64, u64)>) {
         if low.starts_with("@flag") {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 3 && parts[1].eq_ignore_ascii_case("offset_shift") {
-                if let Some(v) = python_int0(parts[2]) {
-                    shift = v;
-                }
+                let Some(v) = python_int0(parts[2]) else { return (None, Vec::new()) };
+                shift = v;
             }
             continue;
         }
@@ -388,17 +452,17 @@ fn parse_pchtxt_fefw(text: &str) -> (Option<String>, Vec<(usize, u64, u64)>) {
         let len = if let Some(st) = val.strip_prefix('"') {
             match st.strip_suffix('"') {
                 Some(body) => unescape_len(body),
-                None => continue,
+                None => return (None, Vec::new()),
             }
         } else {
             let hx: String = val.chars().filter(|c| !c.is_whitespace()).collect();
             if hx.len() % 2 != 0 || !hx.bytes().all(|c| c.is_ascii_hexdigit()) {
-                continue;
+                return (None, Vec::new());
             }
             (hx.len() / 2) as u64
         };
         let Ok(a) = u64::from_str_radix(&line[..8], 16) else { continue };
-        out.push((at, (a as i64 + shift) as u64, len));
+        out.push((at, (a as i64).saturating_add(shift) as u64, len));
     }
     (bid, out)
 }
@@ -409,6 +473,7 @@ fn python_int0(v: &str) -> Option<i64> {
         Some(b) => (true, b),
         None => (false, v.strip_prefix('+').unwrap_or(v)),
     };
+    if body.starts_with('_') || body.ends_with('_') || body.contains("__") { return None }
     let body = body.replace('_', "");
     let low = body.to_ascii_lowercase();
     let n = if let Some(h) = low.strip_prefix("0x") {
@@ -462,7 +527,11 @@ pub fn parse_ips(b: &[u8]) -> Result<Vec<(u64, u64)>, String> {
     };
     let mut out = Vec::new();
     loop {
-        if b.get(p..p + end.len()) == Some(end) && p + end.len() + 3 >= b.len() {
+        // Eden ips_layer.cpp:53-59 and EmblemWeave patches.rs:323 stop
+        // at the first marker. Both fefw_build.py readers (O:905, F:405)
+        // allow the same value as an offset until the last three bytes.
+        if b.get(p..p + end.len()) == Some(end) && (p + end.len() + 3 >= b.len()
+            || matches!(crate::host::kind(), Kind::YuzuFamily | Kind::EmblemWeave)) {
             return Ok(out);
         }
         if p + osz + 2 > b.len() {
@@ -536,7 +605,7 @@ fn c_strtoll(text: &str) -> i64 {
 
 /// Byte length a pchtxt value writes, or None when it is neither "a string" nor hex bytes.
 fn value_len(val: &str, emulator: bool) -> Option<u64> {
-    let first = val.as_bytes()[0];
+    let first = *val.as_bytes().first()?;
     if first == b'"' || (emulator && first == b'\'') {
         if val.len() < 2 || !val.ends_with(first as char) {
             return None;
@@ -578,10 +647,40 @@ pub(crate) fn pchtxt_lines(text: &str, emulator: bool) -> (Option<String>, Vec<(
             continue;
         }
         let low = line.to_ascii_lowercase();
-        if let Some(id) = low.strip_prefix("@nsobid-") {
-            if emulator || bid.is_none() {
-                bid = Some(id.trim().to_string());
+        // Eden ips_layer.cpp:154-240 dispatches on the *first* letter.
+        // L and B both preserve byte order (common/hex_util.cpp:21-31).
+        let eden = emulator && crate::host::kind() == crate::host::Kind::YuzuFamily;
+        if eden && low.starts_with('@') && low.len() > 2 {
+            match low.as_bytes()[1] {
+                b'n' => {
+                    let Some(id) = low.get(8..).filter(|x| x.bytes().all(|c| c.is_ascii_hexdigit())) else {
+                        return (None, Vec::new());
+                    };
+                    bid = Some(id.to_owned());
+                }
+                b's' => break,
+                b'e' => enabled = Some(true),
+                b'd' => enabled = Some(false),
+                b'f' if line.starts_with("@flag offset_shift") => {
+                    let Some(value) = line.get(19..) else { return (None, Vec::new()) };
+                    shift = c_strtoll(value);
+                }
+                _ => {}
             }
+            continue;
+        }
+        if eden && enabled == Some(true) && line.split_whitespace().count() > 1 {
+            let address = low.strip_prefix("0x").unwrap_or(&low).split_whitespace().next().unwrap_or("");
+            if address.is_empty() || address.len()>8 || !address.bytes().all(|c|c.is_ascii_hexdigit())
+                || line.contains(['"', '\'']) || value_len(line, true).is_none() {
+                return (None, Vec::new());
+            }
+        }
+        if let Some(id) = low.strip_prefix("@nsobid-") {
+            if !emulator && bid.as_deref().is_some_and(|b| !patch_matches(b, id.trim())) {
+                return (None, Vec::new());
+            }
+            bid = Some(id.trim().to_string());
             continue;
         }
         match low.as_str() {
@@ -605,7 +704,9 @@ pub(crate) fn pchtxt_lines(text: &str, emulator: bool) -> (Option<String>, Vec<(
                     let v = parts[2];
                     let (neg, body) = v.strip_prefix('-').map(|b| (true, b)).unwrap_or((false, v));
                     let body = body.strip_prefix("0x").or(body.strip_prefix("0X")).unwrap_or(body);
-                    i64::from_str_radix(body, 16).map(|n| if neg { -n } else { n }).unwrap_or(shift)
+                    let Ok(n) = i64::from_str_radix(body, 16) else { return (None, Vec::new()) };
+                    let n = if neg { n.saturating_neg() } else { n };
+                    if crate::host::recomp_patch_rules() { shift.saturating_add(n) } else { n }
                 };
             }
             continue;
@@ -619,12 +720,17 @@ pub(crate) fn pchtxt_lines(text: &str, emulator: bool) -> (Option<String>, Vec<(
             continue;
         }
         let val = body[digits..].trim();
-        let Some(len) = value_len(val, emulator) else { continue };
+        let Some(len) = value_len(val, emulator) else {
+            if enabled == Some(true) && digits == 8 && !line.starts_with("0x") && !line.starts_with("0X") {
+                return (None, Vec::new());
+            }
+            continue;
+        };
         if enabled != Some(true) {
             continue;
         }
         let Ok(a) = u64::from_str_radix(&body[..digits], 16) else { continue };
-        let addr = if emulator { ((a.min(0xFFFF_FFFF) as i64).wrapping_add(shift) as u64) & 0xFFFF_FFFF } else { (a as i64 + shift) as u64 };
+        let addr = if emulator { ((a.min(0xFFFF_FFFF) as i64).wrapping_add(shift) as u64) & 0xFFFF_FFFF } else { (a as i64).saturating_add(shift) as u64 };
         out.push((at, addr, len));
     }
     (bid, out)
@@ -635,6 +741,7 @@ pub(crate) fn files_below(d: &Path, out: &mut Vec<PathBuf>) {
     let mut v: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
     v.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
     for p in v {
+        if p.is_symlink() { continue }
         if p.is_dir() {
             files_below(&p, out);
         } else {
@@ -643,8 +750,74 @@ pub(crate) fn files_below(d: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+// EmblemWeave mods.rs:353-360,576-595 and patches.rs:616-664,806-846.
+fn emblem_dirs(root: &Path) -> Vec<PathBuf> {
+    fn visit(d: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+            let p = e.path();
+            if crate::own::generated_code(&p) { continue }
+            if ["exefs","exefs_patches"].iter().any(|n| e.file_name().eq_ignore_ascii_case(n)) {
+                out.push(p);
+            } else if depth > 0 {
+                visit(&p, depth-1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(root, 3, &mut out);
+    out
+}
+
+// patches.rs:431-612 checks disabled records too. Never turn part of a
+// rejected file into an accepted IPS. String records are report-only.
+fn emblem_ranges(ranges: &[(u64,u64)]) -> bool {
+    // patches.rs:361-400 rejects overlaps even if the bytes agree.
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    sorted.iter().all(|&(o,n)| o >= NSO_HEADER && n != 0)
+        && sorted.windows(2).all(|pair| pair[0].0.saturating_add(pair[0].1) <= pair[1].0)
+}
+
+fn emblem_text(t: &str) -> bool {
+    let (mut header, mut record) = (false, false);
+    for l in t.lines().map(str::trim) {
+        if l.is_empty() || l.starts_with("//") || l.starts_with(['#',';']) { continue }
+        if l == "@stop" { break }
+        if let Some(id) = l.strip_prefix("@nsobid-") {
+            let id = id.trim();
+            if header || !(matches!(id.len(), 32 | 40) || id.len() == 64 && id.ends_with(&"0".repeat(24))) { return false }
+            header = true;
+            continue;
+        }
+        if !header { return false }
+        if matches!(l, "@enabled" | "@disabled") { continue }
+        let fields: Vec<_> = l.split_whitespace().collect();
+        if fields[0] == "@flag" {
+            if record || !matches!(&fields[..], ["@flag", "offset_shift", _] | ["@flag", "print_values"]) { return false }
+            continue;
+        }
+        let o = fields[0].trim_start_matches("0x").trim_start_matches("0X");
+        if u32::from_str_radix(o,16).is_err() || fields.len()<2
+            || fields[1..].iter().any(|v| v.len()%2 != 0 || !v.bytes().all(|b| b.is_ascii_hexdigit())) { return false }
+        record = true;
+    }
+    header && record
+}
+
 /// Reads every mod's exefs patches and sites.
 pub fn scan(mods_root: &Path) -> Scan {
+    let inputs = crate::own::code_inputs(mods_root);
+    let mut scan = read_scan(mods_root);
+    scan.inputs = Some(inputs);
+    // A report can finish without writing any copies. Still tell the
+    // player about unrecorded originals that the program will not load.
+    if let Ok(installed) = crate::own::patches::Installed::load(mods_root, true) {
+        scan.problems.extend(installed.warnings);
+    }
+    scan
+}
+
+pub(crate) fn read_scan(mods_root: &Path) -> Scan {
     let mut s = Scan::default();
     for (name, d) in find_mods(mods_root) {
         s.mods.push(name.clone());
@@ -657,7 +830,9 @@ pub fn scan(mods_root: &Path) -> Scan {
             s.described.extend(recs.into_iter().filter(|_| crate::host::loads_code_mods()).map(|(build, addr, text)| Described { mod_name: name.clone(), build, addr, text }));
         }
         let ex = d.join("exefs");
-        if !ex.is_dir() || crate::host::is_off(&d) {
+        let emblem = crate::host::recomp_patch_rules();
+        let dirs = if emblem { emblem_dirs(&d) } else { vec![ex.clone()] };
+        if (!ex.is_dir() && !emblem) || crate::host::is_off(&d) {
             continue;
         }
         if !crate::folder::merge_tables_on(&d) {
@@ -671,7 +846,8 @@ pub fn scan(mods_root: &Path) -> Scan {
             s.no_hooks.insert(name.clone());
         }
         let mut files = Vec::new();
-        files_below(&ex, &mut files);
+        for dir in dirs { files_below(&dir, &mut files); }
+        files.sort_by_cached_key(|f| f.to_string_lossy().replace('\\', "/").to_lowercase());
         for f in files {
             // a file Fateloom switched off (codefix.rs) is still what the mod brings, unless the mod has a new one by that name
             let on = crate::codefix::switched_on(&f);
@@ -685,7 +861,13 @@ pub fn scan(mods_root: &Path) -> Scan {
             if crate::host::plain_patch_files() && (lower.ends_with(".ips32") || (f.parent() != Some(ex.as_path()) && [".ips", ".pchtxt"].iter().any(|e| lower.ends_with(e)))) {
                 continue;
             }
-            let stem = if crate::host::fefw_family() { fname.rsplit_once('.').map_or("", |x| x.0) } else { fname.split('.').next().unwrap_or("") };
+            // Eglantine patch_manager.cpp:442-453 compares the extension literally.
+            if crate::host::kind() == Kind::YuzuFamily && [".ips", ".pchtxt"].iter().any(|e| lower.ends_with(e) && !fname.ends_with(e)) {
+                continue;
+            }
+            // ObeliskChamber fefw_build.py:1155-1168,1235-1245.
+            if crate::host::reads_mod_ini() && rel.split('/').rev().skip(1).any(|d| d.starts_with('.')) { continue }
+            let stem = if !emulator { fname.rsplit_once('.').map_or("", |x| x.0) } else { fname.split('.').next().unwrap_or("") };
             if (["main", "sdk", "rtld"].contains(&lower.as_str()) || lower.strip_prefix("subsdk").is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())) && f.parent() == Some(ex.as_path()) {
                 // a mod read by the recomp rules brings no whole files (fefw_build.py layered_picks)
                 if patches_on && emulator {
@@ -694,16 +876,36 @@ pub fn scan(mods_root: &Path) -> Scan {
             } else if !patches_on && [".ips", ".ips32", ".pchtxt"].iter().any(|e| lower.ends_with(e)) {
                 continue;
             } else if lower.ends_with(".ips") || lower.ends_with(".ips32") {
-                if crate::host::kind() == crate::host::Kind::YuzuFamily && stem != stem.to_uppercase() {
+                if crate::host::kind() == crate::host::Kind::YuzuFamily && (stem != stem.to_uppercase() || stem != stem.trim()) {
                     // yuzu patch_manager.cpp `CollectPatches`: compared with the ID in capital letters
                     s.problems.push(format!("{where_}: the name is not a build ID in capital letters, so the emulator doesn't read it"));
                     continue;
                 }
-                let Some(build) = norm_build(stem) else {
+                // EmblemWeave patches.rs:244-252,646-664 drops build
+                // padding only in text files. A binary patch with the
+                // same 40 digits needs a checked, correctly named copy.
+                if emblem && !matches!(stem.len(), 32 | 40) && !padded_id(stem) {
+                    let reason = format!("{where_}: EmblemWeave needs a 32 or 40 digit build ID for this patch");
+                    if stem.len() == 64 && file_id(stem).is_some() {
+                        s.incompatible_names.push((name.clone(), f.clone(), reason.clone()));
+                    }
+                    s.problems.push(reason);
+                    continue;
+                }
+                let Some(build) = file_id(stem) else {
                     s.problems.push(format!("{where_}: the name is not a build ID"));
                     continue;
                 };
-                match fs::read(&f).map_err(|e| e.to_string()).and_then(|b| parse_ips(&b)) {
+                match fs::read(&f).map_err(|e| e.to_string()).and_then(|b| {
+                    let ranges = parse_ips(&b)?;
+                    if emblem && (!b.ends_with(if b.starts_with(b"IPS32") { b"EEOF" } else { b"EOF" }) || !emblem_ranges(&ranges)) {
+                        return Err("EmblemWeave cannot use these patch records".into());
+                    }
+                    if ranges.iter().map(|r|r.1).sum::<u64>() > 16 << 20 {
+                        return Err("the expanded patch exceeds 16 MiB".into());
+                    }
+                    Ok(ranges)
+                }) {
                     Ok(ranges) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, path: f.clone(), build, ranges }),
                     Err(e) => s.problems.push(format!("{where_}: {e}")),
                 }
@@ -712,10 +914,25 @@ pub fn scan(mods_root: &Path) -> Scan {
                     s.problems.push(format!("{where_}: cannot be read"));
                     continue;
                 };
-                let (bid, ranges) = parse_pchtxt(String::from_utf8_lossy(&t).trim_start_matches('\u{feff}'), emulator);
-                match bid.as_deref().and_then(norm_build) {
+                let text = String::from_utf8_lossy(&t);
+                if crate::host::kind() == Kind::YuzuFamily
+                    && (text.starts_with('\u{feff}') || text.contains('\u{fffd}') || text.replace("\r\n", "").contains('\r'))
+                {
+                    s.problems.push(format!("{where_}: cannot verify the emulator's text patch encoding"));
+                    continue;
+                }
+                if emblem && !emblem_text(&text) {
+                    s.problems.push(format!("{where_}: cannot verify this text patch for EmblemWeave"));
+                    continue;
+                }
+                let (bid, ranges) = parse_pchtxt(text.trim_start_matches('\u{feff}'), emulator);
+                if emblem && (ranges.is_empty() || !emblem_ranges(&ranges)) {
+                    s.problems.push(format!("{where_}: EmblemWeave cannot use these text patch records"));
+                    continue;
+                }
+                match bid.as_deref().and_then(file_id).filter(|_| ranges.iter().all(|(o,n)| *o <= u32::MAX as u64 && *n <= u32::MAX as u64)) {
                     Some(build) => s.patches.push(PatchFile { mod_name: name.clone(), file: where_, path: f.clone(), build, ranges }),
-                    None => s.problems.push(format!("{where_}: no usable @nsobid- line")),
+                    None => s.problems.push(format!("{where_}: invalid text patch or missing build ID")),
                 }
             } else if !crate::host::loads_code_mods() {
                 // .sites hooks and DLL code mods are the recomps'; an emulator loads neither
@@ -724,6 +941,11 @@ pub fn scan(mods_root: &Path) -> Scan {
                 let Ok(t) = fs::read(&f) else { continue };
                 let t = String::from_utf8_lossy(&t);
                 let (build, recs) = parse_sites(&t);
+                // ObeliskChamber common.cpp:684-694 and fefw_build.py:2029-2038.
+                // Set up may retain disabled sites. They cannot disqualify the tables.
+                if let Some(b) = build.as_ref().filter(|_| patches_on) {
+                    s.hook_builds.push((name.clone(), b.clone()));
+                }
                 if let Some((ln, line)) = bad_site_line(&t).filter(|_| build.is_some() && crate::host::kind() == crate::host::Kind::ObeliskChamber) {
                     s.problems.push(format!("{where_}:{ln}: \"{line}\" is no hook, so Set up leaves out all hooks of {name}"));
                     s.no_hooks.insert(name.clone());
@@ -732,7 +954,7 @@ pub fn scan(mods_root: &Path) -> Scan {
                     Some(b) => s.sites.extend(recs.into_iter().map(|(ln, kind, addr, note)| Site { mod_name: name.clone(), at: format!("{where_}:{ln}"), kind, build: b.clone(), addr, note })),
                     None => s.problems.push(format!("{where_}: no @nsobid line")),
                 }
-            } else if lower.ends_with(".dll") && f.parent() == Some(ex.as_path()) {
+            } else if patches_on && lower.ends_with(".dll") && f.parent() == Some(ex.as_path()) {
                 s.dlls.push((name.clone(), fname.clone()));
             }
         }
@@ -869,7 +1091,7 @@ pub fn report(s: &Scan, main_build: Option<&str>, functions: &BTreeSet<u64>, our
         r.byte_clashes.push(ByteClash { build, first: (pf.mod_name.clone(), pf.file.clone()), later: (pl.mod_name.clone(), pl.file.clone()), at, bytes });
     }
     // sites: only those for main's build when it is known
-    let main_ok = |b: &str| main_build.map_or(true, |m| m == b);
+    let main_ok = |b: &str| main_build.is_none_or(|m| m == b || patch_matches(m, b));
     let mut sites_at: BTreeMap<u64, Vec<&Site>> = BTreeMap::new();
     for st in s.sites.iter().filter(|st| main_ok(&st.build)) {
         sites_at.entry(st.addr).or_default().push(st);
@@ -1131,6 +1353,8 @@ mod tests {
         let (about, recs) = parse_hooks_txt("\u{feff}# note\nabout = Fixes #12 = done\nadd = not an address\n@nsobid-DB93B0125F4850601D61C3EDDE012F8EB2ECFE77\n0X7100000010 = swaps slot #2\n7100000014 = no prefix\n");
         assert_eq!(about, "Fixes #12 = done");
         assert_eq!(recs, vec![(norm_build(BID), 0x7100000010, "swaps slot #2".to_string())]);
+        let (_, sites) = parse_sites("# File title\n@nsobid abc\ninline 10\n# First group\ninline 14\n");
+        assert_eq!((&sites[0].3[..], &sites[1].3[..]), ("", "First group"));
         let (_, recs) = parse_sites("# one\ninline 0x7100000010\ninline 0x7100000014\n# two\ninline 0x7100000018\n\ninline 0x710000001c\n");
         assert_eq!(recs.iter().map(|r| r.3.as_str()).collect::<Vec<_>>(), vec!["one", "one", "two", ""]);
         let _ = fs::remove_dir_all(&dir);

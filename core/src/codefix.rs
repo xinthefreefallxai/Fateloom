@@ -23,9 +23,22 @@
 //! their names, which is taken off again when the fix goes. On EmblemWeave no two mods may write different bytes at all, so where one
 //! mod wins, the others' patches are corrected to leave the place alone, and there is no `LAST` folder.
 
+// Read-only access to the same original, function boundaries and patch decoders as the planner.
+#[path = "explain.rs"]
+pub mod explain;
+mod padding;
+mod gaps;
+mod flags;
+mod verify;
+pub(crate) use verify::{comparison_lost, lost_comparison};
+mod audit;
+mod emblem;
+mod data;
+mod partial;
+pub use partial::{omission_choices, smallest_omission, Omissions};
 use crate::arm;
 use crate::clash::{self, Bytes, Clash, Layer};
-use crate::code::{same_build, PatchFile, Scan, MAIN_BASE};
+use crate::code::{patch_matches as same_build, PatchFile, Scan, MAIN_BASE};
 use crate::movehook::{covers, Code};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -50,6 +63,7 @@ pub(crate) fn switched_on(p: &Path) -> PathBuf {
     }
 }
 
+#[cfg(test)]
 fn switched_off(p: &Path) -> PathBuf {
     let mut t = switched_on(p).into_os_string();
     t.push(OFF);
@@ -70,6 +84,10 @@ pub enum Winner {
 /// The player's choices.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Picks {
+    /// Leave out all patch files of this mod. False clears a saved choice.
+    pub omit: BTreeMap<String, bool>,
+    /// New leave-out choices take priority over saved alternatives.
+    pub prefer: BTreeSet<String>,
     /// A patch on a hook: (patching mod, hooked address).
     pub spots: BTreeMap<(String, u64), Winner>,
     /// Two patches on one piece of code: where it starts and ends, and the mod; "" for as Set up does it.
@@ -79,6 +97,10 @@ pub struct Picks {
 impl Picks {
     /// `newer` over these.
     pub fn extend(&mut self, newer: &Picks) {
+        self.omit.extend(newer.omit.clone());
+        if !newer.omit.is_empty() {
+            self.prefer = newer.omit.iter().filter(|(_, v)| **v).map(|(m, _)| m.clone()).collect();
+        }
         self.spots.extend(newer.spots.iter().map(|(k, v)| (k.clone(), *v)));
         self.clashes.extend(newer.clashes.iter().map(|(k, v)| (*k, v.clone())));
     }
@@ -107,6 +129,13 @@ impl Spot {
     pub fn can(&self, w: Winner) -> bool {
         if w == Winner::Hook { self.no_hook.is_none() } else { self.no_patch.is_none() }
     }
+    /// What to do when the patch turns out not to work here.
+    fn instead(&self) -> String {
+        match &self.no_hook {
+            None => "Keep the hook instead".into(),
+            Some(why) => format!("The hook can't win there because {why}"),
+        }
+    }
 }
 
 /// The way around a hooked instruction: `at` (the one before it) branches to `to`, where `code` does both and goes on behind it.
@@ -123,6 +152,8 @@ struct Detour {
 /// Code a mod adds, moved out of another mod's way, or left out where the other mod adds the very same bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moved {
+    /// A losing edit's private helpers were removed, even if other pieces moved.
+    pub dropped: bool,
     /// The mod that has the space.
     pub with: String,
     pub from: u64,
@@ -138,18 +169,43 @@ pub struct Moved {
 /// What Fateloom does about the mods' code patches.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Plan {
+    /// Empty on a complete solution. An unresolved group never has its files rewritten.
+    pub unresolved: Vec<String>,
+    pub unresolved_mods: BTreeSet<String>,
+    pub omitted: BTreeSet<String>,
+    guard: Bytes,
     pub fixes: Vec<Fix>,
     pub clashes: Vec<Clash>,
     /// Why patches that overlap were not compared.
     pub unseen: Option<String>,
     /// Mods that Fateloom can't compare with others, and why.
     pub odd: BTreeMap<String, String>,
+    /// Mods that Set up itself leaves out. No patch of theirs is copied.
+    pub skipped: BTreeMap<String, String>,
+    /// No files may change if we cannot prove that the final image works.
+    pub refusal: Option<String>,
+    blocks: BTreeMap<String,data::Block>,
+    segments: Vec<(u64,u64)>,
+    corrections: Bytes,
+    checked: Bytes,
     /// The game version looked at, and the mods whose patches count in it.
     build: String,
     looked: BTreeSet<String>,
 }
 
 impl Plan {
+    /// Compare an independent host re-read with the image whose instructions,
+    /// references, and fallthroughs passed verification during planning.
+    pub fn verify_result(&self, actual: &BTreeMap<u64, u8>) -> Result<(), String> {
+        if let Some(e) = &self.refusal {
+            return Err(e.clone());
+        }
+        if let Some(a) = self.checked.keys().chain(actual.keys()).find(|a| self.checked.get(a) != actual.get(a)) {
+            return Err(format!("The installed patches differ from the checked instructions at 0x{a:x}"));
+        }
+        Ok(())
+    }
+
     /// Whether `clashes` has all there is to say about these two mods in this game version.
     pub fn compared(&self, build: &str, a: &str, b: &str) -> bool {
         !self.build.is_empty() && same_build(&self.build, build) && self.looked.contains(a) && self.looked.contains(b)
@@ -183,6 +239,10 @@ impl Fix {
 /// The game's own `main`, as it is without any mod.
 pub struct Original {
     code: Code,
+    padding: std::sync::OnceLock<padding::Padding>,
+    ground: std::sync::OnceLock<audit::Ground>,
+    entries: std::sync::OnceLock<Vec<u64>>,
+    relr: std::sync::OnceLock<BTreeSet<u64>>,
     /// Instructions a copy of ours has replaced in `code` (None: not known what was there), and where its added code stands.
     replaced: BTreeMap<u64, Option<u32>>,
     added: Vec<(u64, u64)>,
@@ -192,7 +252,35 @@ pub struct Original {
 
 impl Original {
     pub fn new(code: Code) -> Original {
-        Original { code, replaced: BTreeMap::new(), added: Vec::new(), written: Vec::new() }
+        Original { code, padding: Default::default(), ground: Default::default(), entries: Default::default(), relr: Default::default(), replaced: BTreeMap::new(), added: Vec::new(), written: Vec::new() }
+    }
+
+    fn padding(&self) -> &padding::Padding {
+        self.padding.get_or_init(|| padding::Padding::read(&self.code))
+    }
+
+    /// Where the game's functions jump into the middle of one another.
+    fn entries(&self) -> &[u64] {
+        self.entries.get_or_init(|| {
+            let jumps = self.code.words.iter().enumerate().filter(|(_, w)| !arm::calls(**w));
+            let mut all: Vec<u64> = jumps
+                .filter_map(|(i, w)| {
+                    let a = MAIN_BASE + 4 * i as u64;
+                    let t = arm::target(*w, a)?;
+                    self.padding().function(t).filter(|f| f.0 != t && !(f.0..f.1).contains(&a)).map(|_| t)
+                })
+                .collect();
+            all.sort_unstable();
+            all.dedup();
+            all
+        })
+    }
+
+    pub(crate) fn addition(&self, a: u64) -> bool {
+        if a >= self.text_end() {
+            return a < self.text_limit();
+        }
+        self.word(a) == Some(0) && self.padding().function(a).is_none()
     }
 
     /// Whether no mod's patches are in it.
@@ -217,6 +305,20 @@ impl Original {
         self.code.parts.get(1).map_or(end, |p| end.min(MAIN_BASE + p.0))
     }
 
+    /// EmblemWeave nso_unpack.py:149-159 packs segments back to back.
+    /// patches.rs:1045-1084,1464-1515 writes at the file offset.
+    pub fn file_offset(&self, addr: u64) -> Option<u64> {
+        let v = addr.checked_sub(MAIN_BASE)?;
+        let mut file = 0x100;
+        for &(start, size) in &self.code.parts {
+            if (start..start + size).contains(&v) {
+                return Some(file + v - start);
+            }
+            file += size;
+        }
+        None
+    }
+
     /// The free space behind the fixed data.
     fn data_gap(&self) -> (u64, u64) {
         let [_, ro, rw] = self.code.parts[..] else { return (0, 0) };
@@ -227,6 +329,13 @@ impl Original {
     /// The fixed data, and the data with the empty memory behind it, which a patch can give a first value. Not known in a `main` that mods' patches are in: they may have made them longer.
     pub(crate) fn data(&self) -> Vec<(u64, u64)> {
         self.code.parts.iter().skip(1).filter(|_| self.clean()).enumerate().map(|(i, (o, n))| (MAIN_BASE + o, MAIN_BASE + if i == 1 { self.code.image_end.max(o + n) } else { o + n })).collect()
+    }
+
+    /// Stored data is followed by zero-filled memory.
+    pub(crate) fn data_byte(&self, addr: u64) -> u8 {
+        self.code.parts.iter().skip(1).zip(&self.code.data_parts).find_map(|(&(start, _), data)| {
+            data.get(addr.checked_sub(MAIN_BASE + start)? as usize).copied()
+        }).unwrap_or(0)
     }
 
     pub(crate) fn word(&self, addr: u64) -> Option<u32> {
@@ -244,7 +353,7 @@ impl Original {
     pub fn find(places: &[PathBuf], build: Option<&str>, s: &Scan, mods_root: &Path) -> Option<Original> {
         let mut patched = None;
         for p in places.iter().filter(|p| p.is_file() && build.is_none_or(|b| Code::build_of(p).is_some_and(|x| same_build(&x, b)))) {
-            match Original::read(p, s, mods_root) {
+            match Original::read(p, s, mods_root, build) {
                 Some(o) if o.clean() => return Some(o),
                 o => patched = patched.or(o),
             }
@@ -252,13 +361,15 @@ impl Original {
         patched
     }
 
-    fn read(p: &Path, s: &Scan, mods_root: &Path) -> Option<Original> {
+    fn read(p: &Path, s: &Scan, mods_root: &Path, build: Option<&str>) -> Option<Original> {
         let list = fs::read(p.with_file_name("exefs_mods.txt")).unwrap_or_default();
         let list = String::from_utf8_lossy(&list).into_owned();
         let applied: Vec<&str> = list.lines().filter_map(|l| l.strip_prefix("applied\t")).map(|l| l.split('\t').next().unwrap_or("")).collect();
         let mut o = Original::new(Code::read(p).ok()?);
-        // the base game's file beside an update is for another version
-        if !s.sites.iter().map(|t| &t.build).chain(s.patches.iter().map(|p| &p.build)).any(|b| same_build(b, &o.code.build)) {
+        // A selected build can be known even if every patch is for a
+        // different version. Without it, require a matching patch or hook.
+        let matches = |b: &str| same_build(b, &o.code.build);
+        if !build.is_some_and(matches) && !s.sites.iter().any(|t| matches(&t.build)) && !s.patches.iter().any(|p| matches(&p.build)) {
             return None;
         }
         if applied.is_empty() {
@@ -327,6 +438,7 @@ fn flat<'a>(recs: impl Iterator<Item = &'a (u64, Vec<u8>)>) -> Bytes {
 /// What the marker files say about the copies on disk.
 #[derive(Default)]
 struct Record {
+    sources: BTreeSet<String>,
     picks: Picks,
     /// (branch, what it replaced, start and end of the added code)
     detours: BTreeSet<(u64, Option<u32>, u64, u64)>,
@@ -337,17 +449,25 @@ struct Record {
 }
 
 fn record(mods_root: &Path) -> Option<Record> {
-    let t = fs::read_to_string(mods_root.join(FOLDER).join(MARKER));
-    if t.is_err() && !mods_root.join(LAST).join(MARKER).is_file() {
-        return None;
-    }
-    let t = t.unwrap_or_default();
+    use crate::own::{unique, Kind};
+    let read = |kind| unique(mods_root, kind, false).ok().flatten().and_then(|d| fs::read_to_string(d.join(MARKER)).ok());
+    let (t, last) = (read(Kind::First), read(Kind::Last));
+    if t.is_none() && last.is_none() { return None; }
+    let (t, last) = (t.unwrap_or_default(), last.unwrap_or_default());
     let hex = |t: &str| u64::from_str_radix(t.strip_prefix("0x")?, 16).ok();
     let mut r = Record::default();
-    let last = fs::read_to_string(mods_root.join(LAST).join(MARKER)).unwrap_or_default();
+    let mods = crate::code::find_mods(mods_root);
     r.needs_clean = !last.is_empty();
     // (EmblemWeave's are in the first folder)
     for l in last.lines().chain(t.lines()) {
+        match l.split('\t').collect::<Vec<_>>()[..] {
+            ["source" | "joined" | "omit", m] | ["moved", m, _] | [m, _, _, "patch" | "hook"] => { r.sources.insert(m.into()); }
+            ["off", path] => {
+                r.sources.insert(crate::own::source(mods_root,&mods,path));
+            }
+            ["clash" | "unpicked", _, _, _, m] => { r.sources.insert(m.into()); }
+            _ => {}
+        }
         r.needs_clean |= l.starts_with("clash\t") || l.starts_with("unpicked\t");
         if let ["clash", at, end, _, who] = l.split('\t').collect::<Vec<_>>()[..] {
             hex(at).zip(hex(end)).map(|(a, e)| r.picks.clashes.insert(a, (e, who.into())));
@@ -359,6 +479,7 @@ fn record(mods_root: &Path) -> Option<Record> {
             [m, a, _, w @ ("hook" | "patch")] => {
                 hex(a).map(|a| r.picks.spots.insert((m.into(), a), if w == "hook" { Winner::Hook } else { Winner::Patch }));
             }
+            ["omit", m] => { r.picks.omit.insert(m.into(), true); r.needs_clean = true; }
             ["moved", _, _] => r.needs_clean = true,
             ["joined", m] => {
                 r.joined.insert(m.into());
@@ -371,12 +492,39 @@ fn record(mods_root: &Path) -> Option<Record> {
             _ => {}
         }
     }
+    let names = crate::own::Names::new(mods_root);
+    for (_, who) in r.picks.clashes.values_mut() { names.remap(who); }
+    r.picks.spots = r.picks.spots.into_iter().map(|((mut name, a), w)| {
+        names.remap(&mut name);
+        ((name, a), w)
+    }).collect();
+    r.picks.omit = r.picks.omit.into_iter().map(|(mut m, v)| { names.remap(&mut m); (m, v) }).collect();
+    r.sources = r.sources.into_iter().map(|mut m| { names.remap(&mut m); m }).collect();
+    r.joined = r.joined.into_iter().map(|mut m| { names.remap(&mut m); m }).collect();
     Some(r)
 }
 
 /// The choices the copies on disk were made with.
 pub fn saved_picks(mods_root: &Path) -> Picks {
     record(mods_root).unwrap_or_default().picks
+}
+
+/// A missing source must not silently turn a choice into a load-order win.
+/// Leave-out choices are told by `explain`, which knows if one was replaced, isn't needed or isn't enough.
+pub fn unused_picks(root: &Path, plan: &Plan) -> Vec<String> {
+    let saved = saved_picks(root);
+    let mut notes = BTreeSet::new();
+    for (at, (end, name)) in saved.clashes {
+        if !plan.clashes.iter().any(|c| c.meets(at,end) && (c.mods.contains(&name) || c.pick.is_some())) {
+            notes.insert(format!("The saved choice of {name} at {at:#x} no longer applies. Check the mod name and switches."));
+        }
+    }
+    for ((name, at),_) in saved.spots {
+        if !plan.fixes.iter().any(|f| f.mod_name == name && f.spots.contains_key(&at)) {
+            notes.insert(format!("The saved hook choice for {name} at {at:#x} no longer applies. Check the mod and its hooks."));
+        }
+    }
+    notes.into_iter().collect()
 }
 
 type Records = Vec<(u64, Vec<u8>)>;
@@ -456,11 +604,25 @@ fn cut_pchtxt(t: &str, emulator: bool, words: &[u64]) -> Result<String, String> 
 /// build `main_build`. `game`: needed for a patch to win and to compare patches. Which
 /// mods need a corrected copy depends on the program (host.rs `switches_files_off`).
 pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_build: Option<&str>, game: Option<&Original>, picks: &Picks) -> Plan {
+    let original = complete(s, mods_root, ours, main_build, game, picks);
+    let Some(game) = game.filter(|g| g.clean()) else { return original };
+    partial::Request { scan: s, root: mods_root, ours, build: main_build, game, picks }.resolve(original)
+}
+
+pub(crate) fn complete(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_build: Option<&str>, game: Option<&Original>, picks: &Picks) -> Plan {
     if crate::host::kind() == crate::host::Kind::Ryujinx {
         return Plan::default();
     }
+    if crate::host::kind() == crate::host::Kind::YuzuFamily {
+        if let Some(problem) = s.problems.iter().find(|e| e.to_ascii_lowercase().contains(".pchtxt:")) {
+            return Plan { refusal: Some(format!("{problem}. The emulator may still use this patch. Check it or switch off that mod before merging.")), ..Plan::default() };
+        }
+    }
     let mut fixes: BTreeMap<&str, Fix> = BTreeMap::new();
     for p in &s.patches {
+        if game.is_some_and(|g| crate::code::same_build(&p.build, &g.code.build) && !same_build(&p.build, &g.code.build)) {
+            continue;
+        }
         for t in hooks(s).filter(|t| same_build(&t.build, &p.build)) {
             if !covers(&p.ranges, t.addr - MAIN_BASE + 0x100) {
                 continue;
@@ -484,7 +646,16 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         })
     };
     let far: BTreeMap<&String, u64> = s.patch_order.iter().filter_map(|m| Some((m, far(m)?))).collect();
-    let on_ours = |m: &str| s.patches.iter().filter(|p| p.mod_name == m && main_build.is_some_and(|b| same_build(b, &p.build))).any(|p| ours.iter().any(|(a, _, _)| *a >= MAIN_BASE && covers(&p.ranges, a - MAIN_BASE + 0x100)));
+    let on_ours = |m: &str| s.patches.iter().filter(|p| p.mod_name == m && main_build.or_else(|| game.map(|g|g.code.build.as_str())).is_some_and(|b| same_build(b, &p.build))).any(|p| ours.iter().any(|(a, _, _)| *a >= MAIN_BASE && covers(&p.ranges, a - MAIN_BASE + 0x100)));
+    // ObeliskChamber fefw_build.py:1633-1668 discards every patch
+    // of that mod before applying any of them. Its hooks still count.
+    let mut skipped = BTreeMap::new();
+    if crate::host::kind() == crate::host::Kind::ObeliskChamber {
+        for m in s.patch_order.iter().filter(|m|on_ours(m)) {
+            skipped.insert(m.clone(), "ObeliskChamber leaves this mod's patches out because they change a place the program itself hooks. Get a compatible version.".into());
+        }
+        out.retain(|f| !skipped.contains_key(&f.mod_name));
+    }
     let (mut names, mut used) = (BTreeSet::new(), Vec::new());
     for f in &mut out {
         f.leave = leave(s, &f.mod_name, game);
@@ -533,17 +704,38 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
             settle(s, mods_root, &mut out[k]);
         }
     }
-    let mut plan = Plan { fixes: out, ..Plan::default() };
+    let mut plan = Plan { fixes: out, skipped, ..Plan::default() };
     // (`kept` asks: could two files of one mod be looked at?)
     plan.build = game.filter(|g| g.clean() && crate::host::kind() == crate::host::Kind::FefwRecomp).map(|g| g.code.build.clone()).unwrap_or_default();
-    // whole instructions: two mods can each change other bytes of one
-    let whole: Vec<Vec<(u64, u64)>> = s.patches.iter().map(|p| spans(&p.ranges, 4)).collect();
-    if !s.patches.iter().enumerate().any(|(i, p)| (i + 1..s.patches.len()).any(|k| p.mod_name != s.patches[k].mod_name && same_build(&p.build, &s.patches[k].build) && !common(&whole[i], &whole[k]).is_empty())) {
+    let overlaps = s.patches.iter().enumerate().any(|(i, p)| {
+        s.patches[i + 1..].iter().any(|q| {
+            p.mod_name != q.mod_name && same_build(&p.build, &q.build) && !common(&spans(&p.ranges, 4), &spans(&q.ranges, 4)).is_empty()
+        })
+    });
+    let emblem = crate::host::recomp_patch_rules();
+    if emblem && !s.incompatible_names.is_empty() {
+        plan.refusal = Some(format!("{}. Use a compatible patch or leave out this mod's code.", s.incompatible_names[0].2));
+        return plan;
+    }
+    if emblem && !s.patches.is_empty() && game.is_none_or(|g| !g.clean()) {
+        plan.refusal = Some(format!("EmblemWeave needs the original code to check the patch locations. {NO_CLEAN}"));
+    }
+    if !overlaps && !emblem && plan.fixes.is_empty() && game.is_none_or(|g| !g.clean()) {
+        return plan;
+    }
+    if !overlaps && !emblem && game.is_some_and(|g| !g.clean()) {
+        let g = game.unwrap();
+        plan.build = g.code.build.clone();
+        plan.looked = s.patches.iter().filter(|p| same_build(&p.build, &plan.build)).map(|p| p.mod_name.clone()).collect();
+        match verify::apply(s, mods_root, &plan, g, ours) {
+            Ok(b) => plan.checked = b,
+            Err(e) => plan.refusal = Some(e),
+        }
         return plan;
     }
     let no = |t: &str| Some(t.to_string());
     let Some(game) = game.filter(|g| g.clean()) else {
-        plan.unseen = no(NO_CLEAN);
+        if overlaps { plan.unseen = no(NO_CLEAN); }
         return plan;
     };
     if s.whole.iter().any(|(m, p)| !s.no_hooks.contains(m) && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("main"))) {
@@ -552,6 +744,7 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
     }
     let build = game.code.build.clone();
     plan.build = build.clone();
+    if emblem { plan.segments = game.code.parts.clone(); }
     let mut layers: Vec<Layer> = Vec::new();
     let mut odd: Vec<&str> = Vec::new();
     let mut why: BTreeMap<&str, String> = BTreeMap::new();
@@ -561,16 +754,30 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         fits.push(game.data_gap());
     } else {
         // what a patch writes behind the code ends up elsewhere there: only patches of the game's own code can be judged
-        fits[0].1 = game.text_end();
+        // Only a verified relocation may leave the original text. The file
+        // offset is ambiguous for ordinary data, so check it separately.
+        fits.extend(game.data().into_iter().filter(|(a,_)| game.file_offset(*a)==Some(a-MAIN_BASE+0x100)));
     }
     for m in &s.patch_order {
         let files: Vec<&PatchFile> = s.patches.iter().filter(|p| p.mod_name == *m && same_build(&p.build, &build)).collect();
         // Set up leaves out a mod with a patch file for this version that is damaged
-        let damaged = s.problems.iter().any(|t| {
+        let problem = s.problems.iter().find(|t| {
             let file = t.split(": ").next().unwrap_or("").to_lowercase();
             t.starts_with(&format!("{m}/exefs/")) && [".ips", ".ips32", ".pchtxt"].iter().any(|e| file.ends_with(e)) && !t.contains("not a build ID") && !t.contains("no usable @nsobid")
         });
-        if files.is_empty() || on_ours(m) || damaged {
+        if plan.skipped.contains_key(m) { continue; }
+        if on_ours(m) && !files.is_empty() {
+            let reason = "it changes a place the game program itself hooks. Switch off this mod or get a compatible version";
+            plan.refusal = Some(format!("{m}: {reason}"));
+            odd.push(m);
+            why.insert(m, reason.into());
+            continue;
+        }
+        if let Some(problem) = problem {
+            plan.refusal = Some(format!("{problem}. Check the patch name and format or switch off {m}."));
+            continue;
+        }
+        if files.is_empty() {
             continue;
         }
         if let Some(a) = far.get(m) {
@@ -587,16 +794,38 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         // what Set up does with a patch outside the code and the data depends on the file and the settings
         // the recomps' own patch rules (`segment_limit`) stop at the end of the data
         let end = game.code.parts.last().filter(|_| crate::code::mod_rules_recomp(&mods_root.join(m))).map_or(u64::MAX, |(o, n)| MAIN_BASE + o + n);
-        let out = all.keys().find(|a| **a >= end || !fits.iter().any(|(f, t)| (*f..*t).contains(a)));
+        let translate = emblem && emblem::translated(game,&all);
+        let out = all.keys().find(|a| **a >= end || !fits.iter().any(|(f, t)| (*f..*t).contains(a))
+            && !(translate && game.file_offset(**a).is_some()));
         if recs.iter().flatten().any(|r| r.0 < 0x100) || out.is_some() {
             odd.push(m);
             why.insert(m, match out {
                 Some(a) if !crate::host::runs_added_code() && *a < game.text_limit() => "it adds code behind the game's own, which doesn't work on EmblemWeave".into(),
-                Some(a) if !crate::host::runs_added_code() => format!("it changes more than the game's own code (0x{a:x})"),
+                Some(a) if !crate::host::runs_added_code() => format!("EmblemWeave would put the change at 0x{a:x} in the wrong place"),
                 Some(a) => format!("it writes outside the game's code and data (0x{a:x})"),
                 None => "it changes the start of the game's file".into(),
             });
             continue;
+        }
+        let padded = emblem && s.patches.iter().any(|p| p.mod_name == *m && emblem::padded(p));
+        if padded {
+            // A renamed copy must not hide a conflict within this mod
+            // that patches.rs:848-885 would reject between its files.
+            let mut seen = Bytes::new();
+            if recs.iter().any(|r| flat(r.iter()).iter().any(|(&a, &v)| seen.insert(a, v).is_some_and(|x| x != v))) {
+                plan.refusal = Some(format!("{m} has patch files that disagree. Keep only one version of its patches."));
+                continue;
+            }
+        }
+        if translate || padded {
+            let k=plan.fixes.iter().position(|f| f.mod_name==*m).unwrap_or_else(||{
+                plan.fixes.push(Fix::new(m));
+                plan.fixes.len()-1
+            });
+            let f=&mut plan.fixes[k];
+            f.joined=true;
+            f.leave.extend(s.patches.iter().filter(|p|p.mod_name==*m && !same_build(&p.build,&build)).map(|p|p.path.clone()));
+            settle(s,mods_root,f);
         }
         let fix = plan.fixes.iter().find(|f| f.mod_name == *m);
         if fix.is_some_and(|f| f.blocked.is_some() || f.nothing_left) {
@@ -607,7 +836,7 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
                 all.retain(|x, _| !(a..a + 4).contains(x));
             }
         }
-        let beyond = (fix.is_none() && sorts_last(m)).then(|| format!("the folder name of {m} sorts after \"{LAST}\", so Set up would apply it over any pick; rename the mod's folder"));
+        let beyond = (crate::host::last_patch_counts() && fix.is_none() && sorts_last(m)).then(|| format!("the folder {m} loads after Fateloom's copies. Rename the folder {m}, for example to 10-{m}, and check again"));
         layers.push(Layer { name: m.clone(), bytes: all, copied: fix.is_some(), beyond });
     }
     // where they write, as addresses
@@ -631,115 +860,95 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         }
     }
     plan.odd = odd.iter().map(|m| (m.to_string(), why.remove(m).unwrap_or_else(|| "it adds code where such a mod does too".into()))).collect();
+    if let Some((m, e)) = plan.odd.iter().next() {
+        if emblem || overlaps || !plan.fixes.is_empty() {
+            plan.refusal = Some(format!("{m}: {e}. Check that the mod supports this program."));
+        }
+    }
+    if emblem {
+        if let Some(p) = s.patches.iter().find(|p| !s.patches.iter().any(|q| q.mod_name == p.mod_name && same_build(&q.build, &build))) {
+            plan.refusal = Some(format!("{} has no patch for this game version. EmblemWeave will stop. Leave out its patches or get a matching version.", p.mod_name));
+        }
+    }
     layers.retain(|l| !l.copied || plan.fixes.iter().any(|f| f.mod_name == l.name && f.blocked.is_none()));
-    // stable: the rest stays in Set up's order
-    layers.sort_by_cached_key(|l| if l.copied { (0, copy_name(&l.name).to_lowercase()) } else { (1, String::new()) });
-    // the space behind the code, and behind the fixed data: the first mod to write there has it, and Set up leaves the next one out
-    let (gap, data_gap) = ((game.text_end(), game.text_limit()), game.data_gap());
-    let mut owner: BTreeMap<u64, (String, u8)> = BTreeMap::new();
-    let mut stays: BTreeMap<String, String> = BTreeMap::new();
-    let mut twice: BTreeSet<String> = BTreeSet::new();
-    let mut k = 0;
-    while k < layers.len() {
-        let l = &layers[k];
-        let adds = |g: (u64, u64)| l.bytes.range(g.0..g.1).map(|(a, b)| (*a, *b));
-        let both: Vec<(u64, u8, &(String, u8))> = adds(gap).chain(adds(data_gap)).filter_map(|(a, b)| Some((a, b, owner.get(&a)?))).collect();
-        let Some((from, _, (with, _))) = both.first().cloned() else {
-            owner.extend(adds(gap).chain(adds(data_gap)).map(|(a, b)| (a, (l.name.clone(), b))));
-            if let Some(with) = stays.remove(&l.name).filter(|_| !l.copied) {
-                // ObeliskChamber still has the moved mod's own files: a copy of this one before them keeps them out
-                let from = adds(gap).next().map_or(gap.0, |(a, _)| a);
-                let mut f = Fix::new(&l.name);
-                f.leave = leave(s, &l.name, Some(game));
-                f.moved = Some(Moved { with, from, to: from, same: false, needs: BTreeSet::new(), build: build.clone(), bytes: l.bytes.clone() });
-                f.blocked = blocked(s, &f, Some(game)).or_else(|| (!names.insert(copy_name(&f.mod_name).to_lowercase())).then(|| "another mod's copy would have the same folder name".into()));
-                settle(s, mods_root, &mut f);
-                if f.blocked.is_none() {
-                    layers[k].copied = true;
-                    layers[k].beyond = None;
-                }
-                plan.fixes.push(f);
+    if plan.odd.is_empty() && plan.fixes.is_empty() {
+        plan.blocks = data::separate(game,&mut layers);
+    }
+    let initial = clash::find(&layers, game, &[], &picks.clashes);
+    used.extend(hooks(s).map(|t| (t.addr, t.addr.saturating_add(4))));
+    used.extend(ours.iter().map(|t| (t.0, t.0.saturating_add(4))));
+    for p in s.patches.iter().filter(|p| same_build(&p.build, &build)) {
+        used.extend(p.ranges.iter().map(|(a, n)| (MAIN_BASE + a - 0x100, MAIN_BASE + a - 0x100 + n)));
+    }
+    let placed = match gaps::arrange(game, &mut layers, &used, &plan.fixes, &initial, s) {
+        Ok(p) => p,
+        Err((m, reason)) => {
+            plan.refusal = Some(format!("{m}: {reason}. Check the mods or switch one off."));
+            plan.clashes = initial;
+            if let Some(f) = plan.fixes.iter_mut().find(|f| f.mod_name == m) {
+                f.blocked = Some(reason);
+            } else if emblem {
+                plan.odd.insert(m, reason);
+            } else {
+                plan.fixes.push(Fix { blocked: Some(reason), ..Fix::new(&m) });
             }
-            k += 1;
-            continue;
-        };
-        let (with, equal) = (with.clone(), both.iter().all(|(_, b, o)| *b == o.1));
-        if equal && crate::host::kind() == crate::host::Kind::YuzuFamily {
-            // the same bytes twice do no harm there; the first mod keeps them
-            for (a, b) in adds(gap).chain(adds(data_gap)) {
-                owner.entry(a).or_insert((l.name.clone(), b));
-            }
-            twice.insert(l.name.clone());
-            twice.insert(with);
-            k += 1;
-            continue;
+            return plan;
         }
-        let owners: BTreeSet<String> = both.iter().map(|x| x.2 .0.clone()).collect();
-        let shared: BTreeSet<u64> = both.iter().map(|x| x.0).collect();
-        // where all mods but this one write
-        let taken = |m: &str| -> Vec<(u64, u64)> {
-            let theirs = s.patches.iter().filter(|p| p.mod_name != m && same_build(&p.build, &build)).flat_map(|p| p.ranges.iter().filter(|r| r.0 >= 0x100).map(|(o, n)| (o - 0x100 + MAIN_BASE, o + n - 0x100 + MAIN_BASE)));
-            used.iter().copied().chain(theirs).collect()
-        };
-        let in_data = l.bytes.range(data_gap.0..data_gap.1).any(|(a, _)| owner.contains_key(a));
-        let (mut goes, mut with) = (k, with);
-        if !in_data && !equal && owners.len() == 1 && clash::relocate(&l.bytes, game, &taken(&l.name)).is_err() {
-            // the one that has the space may be able to go instead
-            let other = layers[..k].iter().position(|o| o.name == with && !o.copied && !twice.contains(&with) && !plan.fixes.iter().any(|f| f.moved.as_ref().is_some_and(|m| m.needs.contains(&o.name))));
-            if let Some(o) = other.filter(|o| clash::relocate(&layers[*o].bytes, game, &taken(&with)).is_ok()) {
-                with = l.name.clone();
-                if !crate::host::switches_files_off() {
-                    stays.insert(l.name.clone(), layers[o].name.clone());
+    };
+    // the ways around hooks were made before the code they lead to had its place
+    for f in plan.fixes.iter_mut().filter(|f| f.blocked.is_none()) {
+        let Some(part) = placed.get(&f.mod_name) else { continue };
+        for d in f.spots.values_mut().filter(|x| x.winner == Some(Winner::Patch)).filter_map(|x| x.detour.as_mut()) {
+            for (i, w) in d.code.iter_mut().enumerate() {
+                let pc = d.to + 4 * i as u64;
+                let moved = arm::target(*w, pc).and_then(|t| part.route.moved.get(&t));
+                // too far stays as it was, and the check below refuses it
+                if let Some(now) = moved.and_then(|to| arm::aim(*w, pc, *to)) {
+                    *w = now;
                 }
-                owner.retain(|_, w| w.0 != layers[o].name);
-                goes = o;
             }
         }
-        let taken = taken(&layers[goes].name);
-        let mut l = layers.remove(goes);
-        // it can be corrected at a hook already, or for its two files
-        let before = plan.fixes.iter().position(|f| f.mod_name == l.name).map(|i| plan.fixes.remove(i));
-        let known = before.is_some();
-        let mut f = before.unwrap_or_else(|| Fix::new(&l.name));
+    }
+    for l in &mut layers {
+        let part = &placed[&l.name];
+        let r = &part.route;
+        let block=plan.blocks.get(&l.name);
+        let Some(with) = r.with.as_ref().or_else(||block.map(|b|&b.owner)) else { continue };
+        let from = r
+            .moved
+            .keys()
+            .chain(&r.shared)
+            .chain(&r.drop)
+            .next()
+            .copied()
+            .or_else(|| part.graph.added.first().copied())
+            .unwrap_or(game.text_end());
+        let k = plan.fixes.iter().position(|f| f.mod_name == l.name).unwrap_or_else(|| {
+            plan.fixes.push(Fix::new(&l.name));
+            plan.fixes.len() - 1
+        });
+        let f = &mut plan.fixes[k];
         f.leave = leave(s, &l.name, Some(game));
-        let mut needs = BTreeSet::new();
-        let moved = if in_data {
-            Err("both add data in the same free space, and Fateloom can only move code".into())
-        } else {
-            // moved first: that copy works on its own
-            clash::relocate(&l.bytes, game, &taken).or_else(|e| {
-                if !equal {
-                    return Err(e);
-                }
-                // the same helper code, as mods of one author often carry
-                needs = owners;
-                let mut b = l.bytes.clone();
-                b.retain(|a, _| !shared.contains(a));
-                Ok((b, from, from))
-            })
-        };
-        match moved {
-            Ok((bytes, from, to)) => {
-                used.extend(bytes.range(gap.0..gap.1).map(|(a, _)| (*a, a + 1)));
-                l.bytes = bytes.clone();
-                f.moved = Some(Moved { with, from, to, same: !needs.is_empty(), needs, build: build.clone(), bytes });
-                f.blocked = blocked(s, &f, Some(game)).or_else(|| (!known && !names.insert(copy_name(&f.mod_name).to_lowercase()) && !crate::host::switches_files_off()).then(|| "another mod's copy would have the same folder name".into()));
-                settle(s, mods_root, &mut f);
-            }
-            Err(e) => f.blocked = Some(format!("{with} adds code in the same free space, and {e}")),
+        f.moved = Some(Moved {
+            dropped: !r.drop.is_empty(),
+            with: with.clone(),
+            from: block.map_or(from,|b|b.from),
+            to: block.map_or(r.at(from),|b|b.to),
+            same: !r.shared.is_empty() && r.moved.is_empty(),
+            needs: part.needs.clone(),
+            build: build.clone(),
+            bytes: l.bytes.clone(),
+        });
+        f.blocked = blocked(s, f, Some(game)).or_else(|| {
+            (!l.copied && !crate::host::switches_files_off() && !names.insert(copy_name(&l.name).to_lowercase()))
+                .then(|| "another mod's copy would have the same folder name".into())
+        });
+        settle(s, mods_root, f);
+        if let Some(why) = &f.blocked {
+            plan.refusal = Some(format!("{}: {why}", l.name));
         }
-        if f.blocked.is_none() {
-            // it now comes first; what it writes there is nobody else's
-            owner.extend(l.bytes.range(gap.0..gap.1).chain(l.bytes.range(data_gap.0..data_gap.1)).map(|(a, b)| (*a, (l.name.clone(), *b))));
-            let name = copy_name(&l.name).to_lowercase();
-            let at = layers.iter().take_while(|x| x.copied && copy_name(&x.name).to_lowercase() < name).count();
-            layers.insert(at, Layer { copied: true, beyond: None, ..l });
-            // the one it made way for is looked at again
-            k += (goes == k) as usize;
-        } else if goes < k {
-            k -= 1;
-        }
-        plan.fixes.push(f);
+        l.copied = true;
+        l.beyond = None;
     }
     // who counts where they overlap is settled by our last folder, so by the names the player knows
     layers.sort_by_key(|l| s.patch_order.iter().position(|m| *m == l.name));
@@ -776,6 +985,11 @@ pub fn plan(s: &Scan, mods_root: &Path, ours: &[(u64, String, String)], main_bui
         for f in plan.fixes.iter_mut().filter(|f| !f.lost.is_empty()) {
             f.blocked = f.blocked.take().or_else(|| unreadable(s, &f.mod_name));
             settle(s, mods_root, f);
+        }
+    }
+    if plan.refusal.is_none() {
+        if let Err(e) = verify::check(s, mods_root, &mut plan, game, &placed, &layers, ours) {
+            plan.refusal = Some(e);
         }
     }
     plan.looked = layers.into_iter().map(|l| l.name).collect();
@@ -860,7 +1074,7 @@ fn pchtxt_bytes(b: &[u8], emulator: bool) -> Option<Records> {
     let t = String::from_utf8_lossy(b);
     let t = t.trim_start_matches('\u{feff}');
     let lines: Vec<&str> = t.lines().collect();
-    if lines.iter().any(|l| l.trim_start().to_ascii_lowercase().starts_with("@little-endian")) {
+    if crate::host::kind() != crate::host::Kind::YuzuFamily && lines.iter().any(|l| l.trim_start().to_ascii_lowercase().starts_with("@little-endian")) {
         return None;
     }
     crate::code::pchtxt_lines(t, emulator).1.into_iter().map(|(i, o, n)| Some((o, pchtxt_value(crate::code::strip_comment(lines[i], emulator), n, emulator)?))).collect()
@@ -892,6 +1106,9 @@ fn detour(s: &Scan, mod_name: &str, addr: u64, ours: &[(u64, String, String)], g
     }
     if addr < MAIN_BASE + 4 {
         return Err("the game doesn't reach this spot in a straight line".into());
+    }
+    if game.addition(addr) {
+        return Err("the game has no code of its own at this spot".into());
     }
     // the way around cuts the game's function in two, and the lifter may then no longer call such a hook elsewhere in it. How far the
     // function goes is not known here.
@@ -946,7 +1163,8 @@ fn detour(s: &Scan, mod_name: &str, addr: u64, ours: &[(u64, String, String)], g
     let len = 4 * make(top - 64).ok_or("one of the instructions there can't be moved")?.len() as u64;
     let to = top - len;
     let code = make(to).ok_or("one of the instructions there can't be moved")?;
-    let free = (to..top).step_by(4).all(|a| own(a) || game.code.index(a).is_none_or(|i| game.code.words[i] == 0));
+    let free = (to..top).step_by(4).all(|a| own(a) || (a >= game.text_end() && a < game.text_limit()
+        && !game.padding().pinned.contains(&a) && game.code.index(a).is_none_or(|i| game.code.words[i] == 0)));
     let mine = s.patches.iter().any(|p| same_build(&p.build, build) && overlap(&p.ranges, &[(to - MAIN_BASE + 0x100, len)]));
     if !free || mine || others(to, top) {
         return Err(no_room.into());
@@ -1041,7 +1259,7 @@ fn sorts_last(mod_name: &str) -> bool {
 fn unreadable(s: &Scan, mod_name: &str) -> Option<String> {
     // (where the mod's other files stay in use, one that isn't named for any game version doesn't matter)
     let matters = |p: &str| !crate::host::switches_files_off() || !p.contains("not a build ID");
-    let p = s.problems.iter().find(|p| p.starts_with(&format!("{mod_name}/exefs/")) && matters(p))?;
+    let p = s.problems.iter().find(|p| p.starts_with(&format!("{mod_name}/")) && matters(p))?;
     Some(format!("Fateloom can't read one of its files ({p})"))
 }
 
@@ -1059,7 +1277,11 @@ fn blocked(s: &Scan, f: &Fix, game: Option<&Original>) -> Option<String> {
             let (Some(g), Some(a)) = (game.filter(|g| g.clean()), o.checked_sub(0x100).map(|a| a + MAIN_BASE)) else { return false };
             let (end, limit) = (g.text_end(), g.text_limit());
             let near = f.spots.keys().any(|x| x.abs_diff(a) < 0x40);
-            !near && (a < end || f.moved.is_some() && a < limit || g.data().iter().any(|(from, to)| (*from..*to).contains(&a)))
+            !near && (a < end || f.moved.is_some() && a < limit
+                || f.moved.as_ref().is_some_and(|m| {
+                    let (lo,hi)=g.data_gap();
+                    (lo..hi).contains(&m.from) && (lo..hi).contains(&a) && !m.bytes.contains_key(&a)
+                }) || g.data().iter().any(|(from, to)| (*from..*to).contains(&a)))
         };
         let own = spans(&p.ranges, 1);
         let meets = |q: &PatchFile| common(&own, &spans(&q.ranges, 1)).iter().any(|(o, n)| (*o..o + n).any(|x| !settled(x)));
@@ -1251,7 +1473,7 @@ fn clash_lines(plan: &Plan) -> String {
 
 /// What the folder that sorts last should hold: the picked mods' pieces.
 fn last(plan: &Plan) -> Folder {
-    let mut all = Bytes::new();
+    let mut all = plan.corrections.clone();
     let mut note = String::from("Made by Fateloom: code of the mods picked to win where two mods' patches change the same place.\nDon't edit. Fateloom replaces or removes this folder.\n");
     plan.clashes.iter().filter_map(|c| c.wins()).for_each(|b| all.extend(b));
     note += &clash_lines(plan);
@@ -1269,9 +1491,41 @@ struct Want {
     off: BTreeSet<PathBuf>,
 }
 
+fn earlier(s: &Scan, root: &Path, reason: String) -> String {
+    let Some(r) = record(root) else { return reason };
+    let missing = r.sources.into_iter().filter(|m| !s.mods.contains(m)).collect::<Vec<_>>();
+    let names = if missing.is_empty() { String::new() } else {
+        format!(" They may still include changes from missing mods ({}).", missing.join(", "))
+    };
+    format!("{reason} Earlier copies are still active.{names} Take the copies away or fix the problem and merge again.")
+}
+
 fn wanted(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<Want, String> {
+    if let Some(e) = &plan.refusal {
+        return Err(earlier(s, mods_root, e.clone()));
+    }
+    if crate::host::recomp_patch_rules() {
+        if let Some(e) = s.problems.iter().find(|e| [".ips:", ".ips32:", ".pchtxt:"].iter().any(|ext| e.to_lowercase().contains(ext))
+            && !s.incompatible_names.iter().any(|(m, _, why)| plan.omitted.contains(m) && why == *e)) {
+            return Err(earlier(s, mods_root, format!("{e}. Check the mod's patch files before merging.")));
+        }
+    }
     let (first, off) = copies(s, mods_root, plan)?;
-    Ok(Want { folders: [(FOLDER, first), (LAST, last(plan))], off })
+    let mut folders = [(FOLDER, first), (LAST, last(plan))];
+    let inputs = crate::own::code_inputs(mods_root)?;
+    if let Some(before) = &s.inputs {
+        if before.as_ref().map_err(Clone::clone)? != &inputs {
+            return Err("A mod changed during the merge. Nothing was written. Finish installing your mods and merge again.".into());
+        }
+    }
+    if folders.iter().any(|(_, files)| !files.is_empty()) {
+        for (_, files) in &mut folders {
+            if let Some(note) = files.get_mut(Path::new(MARKER)) {
+                note.extend_from_slice(format!("inputs\t{inputs}\n").as_bytes());
+            }
+        }
+    }
+    Ok(Want { folders, off })
 }
 
 /// The name of a patch file for this version. EmblemWeave wants 32 or 40 digits of the build ID (`build_matches`); the zeros behind them
@@ -1297,10 +1551,41 @@ fn copies(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<(Folder, BTreeSet<P
     // the game may still be set up with an older copy, so what that one replaced stays on record
     let mut detours = record(mods_root).unwrap_or_default().detours;
     let mut note = String::from("Made by Fateloom: copies of code patches, changed where they sit on another mod's hook or added code.\nDon't edit. Fateloom replaces or removes this folder.\n");
+    for f in order.iter() { note += &format!("source\t{}\n", f.mod_name); }
+    for m in &plan.omitted {
+        note += &format!("omit\t{m}\n");
+        if one_file {
+            let active = s.patches.iter().filter(|p| p.mod_name == *m).map(|p| &p.path);
+            let incompatible = s.incompatible_names.iter().filter(|(name, _, _)| name == m).map(|(_, path, _)| path);
+            for p in active.chain(incompatible) {
+                let path = switched_on(p);
+                note += &format!("off\t{}\n", path.strip_prefix(mods_root).unwrap_or(&path).display());
+                off.insert(path);
+            }
+        }
+    }
+    if !plan.guard.is_empty() {
+        all.insert(PathBuf::from("00-Reserved/exefs").join(format!("{}.ips", plan.build)), ips32(&plan.guard));
+    }
     for f in order {
         if one_file {
-            let (made, files) = pieces(s, f)?;
-            made.into_iter().for_each(|(build, b)| joined.entry(full(s, &build)).or_default().extend(b));
+            let (made, mut files) = pieces(s, f)?;
+            // EmblemWeave patches.rs:836-846 tolerates other builds only
+            // beside a valid patch in the *same* mod. Don't publish those
+            // alternatives in our folder, or leave them orphaned in theirs.
+            if crate::host::recomp_patch_rules() {
+                let mine = || s.patches.iter().filter(|p| p.mod_name == f.mod_name);
+                if mine().any(|p| same_build(&p.build, &plan.build))
+                    && mine().filter(|p| same_build(&p.build, &plan.build)).all(|p| files.contains(&switched_on(&p.path)))
+                {
+                    files.extend(mine().map(|p| switched_on(&p.path)));
+                }
+            }
+            for (build, b) in made {
+                if !crate::host::recomp_patch_rules() || same_build(&build, &plan.build) {
+                    joined.entry(full(s, &build)).or_default().extend(b);
+                }
+            }
             for p in files {
                 note += &format!("off\t{}\n", p.strip_prefix(mods_root).unwrap_or(&p).display());
                 off.insert(p);
@@ -1331,9 +1616,10 @@ fn copies(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<(Folder, BTreeSet<P
         note += &clash_lines(plan);
     }
     for (build, b) in joined.iter().filter(|(_, b)| !b.is_empty()) {
-        all.insert(PathBuf::from("exefs").join(ips_name(build)), ips32(b));
+        let data = if crate::host::recomp_patch_rules() { emblem::pack(&plan.segments,b)? } else {ips32(b)};
+        all.insert(PathBuf::from("exefs").join(ips_name(build)), data);
     }
-    if !all.is_empty() || !off.is_empty() {
+    if !all.is_empty() || !off.is_empty() || !plan.omitted.is_empty() {
         all.insert(MARKER.into(), note.into_bytes());
     }
     Ok((all, off))
@@ -1356,8 +1642,14 @@ pub enum State {
 /// Our folders hold something that Fateloom can't check or make again now, so they stay as they are.
 fn kept(s: &Scan, mods_root: &Path, plan: &Plan) -> Option<String> {
     let r = record(mods_root)?;
+    for (&at, (end, name)) in &r.picks.clashes {
+        if plan.clashes.iter().any(|c| c.meets(at,*end) && c.pick.is_none() && !c.mods.contains(name)) {
+            return Some(format!("The saved choice of {name} at {at:#x} no longer matches a mod. Choose a winner again or undo the old code merge first."));
+        }
+    }
     let is_off = |f: &Fix| s.patches.iter().any(|p| p.mod_name == f.mod_name && switched_on(&p.path) != p.path);
-    let copy = |f: &&Fix| f.blocked.is_some() && (is_off(f) || mods_root.join(FOLDER).join(copy_name(&f.mod_name)).is_dir());
+    let first = crate::own::unique(mods_root, crate::own::Kind::First, false).ok().flatten();
+    let copy = |f: &&Fix| f.blocked.is_some() && (is_off(f) || first.as_ref().is_some_and(|dir| dir.join(copy_name(&f.mod_name)).is_dir()));
     let why = match &plan.unseen {
         Some(why) if r.needs_clean || plan.fixes.iter().any(|f| copy(&f)) => why.clone(),
         Some(_) => return None,
@@ -1376,12 +1668,12 @@ fn kept(s: &Scan, mods_root: &Path, plan: &Plan) -> Option<String> {
 fn unmet(plan: &Plan) -> Option<String> {
     let clash = plan.clashes.iter().find_map(|c| {
         let p = c.pick.as_ref()?;
-        Some(format!("{p} was picked to win at 0x{:x}, but can't right now: {}. Nothing was changed; put that right or pick the other mod", c.at, c.no.get(p)?))
+        Some(format!("{p} was picked to win at 0x{:x}, but can't right now: {}. Nothing was changed. Clear this choice or fix the problem before merging again.", c.at, c.no.get(p)?))
     });
     clash.or_else(|| plan.fixes.iter().filter(|f| f.blocked.is_none()).find_map(|f| {
         let (a, x) = f.spots.iter().find(|(_, x)| x.pick.is_some_and(|p| !x.can(p)) && x.winner.is_some())?;
         let (who, why) = if x.pick == Some(Winner::Patch) { (f.mod_name.clone(), &x.no_patch) } else { (x.hooks.iter().cloned().collect::<Vec<_>>().join(", "), &x.no_hook) };
-        Some(format!("{who} was picked to win at 0x{a:x}, but can't right now: {}. Nothing was changed; put that right or pick the other mod", why.clone().unwrap_or_default()))
+        Some(format!("{who} was picked to win at 0x{a:x}, but can't right now: {}. Nothing was changed. Clear this choice or fix the problem before merging again.", why.clone().unwrap_or_default()))
     }))
 }
 
@@ -1389,22 +1681,21 @@ pub fn state(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<State, String> {
     if let Some(why) = kept(s, mods_root, plan) {
         return Err(why);
     }
-    if let Some(d) = [FOLDER, LAST].iter().map(|n| mods_root.join(n)).find(|d| crate::host::switches_files_off() && d.join(MARKER).is_file() && crate::host::is_off(d)) {
-        return Err(format!("The mod folder \"{}\" is switched off, but it stands in for code patches of your mods. Switch it on again, or take the copies away here", d.file_name().unwrap_or_default().to_string_lossy()));
-    }
+    let installed = crate::own::patches::Installed::load(mods_root, false)?;
     let want = wanted(s, mods_root, plan)?;
-    let off = off_files(mods_root);
-    let (mut on_disk, mut fits, mut any) = (!off.is_empty(), off == want.off, false);
-    for (name, want) in want.folders {
-        let dir = mods_root.join(name);
-        any |= !want.is_empty();
-        let mut have = Vec::new();
-        if dir.join(MARKER).is_file() {
-            on_disk = true;
-            crate::code::files_below(&dir, &mut have);
-        }
-        fits &= have.len() == want.len() && have.iter().all(|p| p.strip_prefix(&dir).ok().and_then(|r| want.get(r)).is_some_and(|w| fs::read(p).is_ok_and(|b| b == *w)));
+    let mut off = installed.active();
+    if installed.damaged.is_some() {
+        return Ok(State::Outdated);
     }
+    let on_disk = !off.is_empty() || !installed.dirs.is_empty()
+        || s.excluded.iter().any(|d| {
+            let mut paths = Vec::new();
+            crate::code::files_below(&d.join("exefs"), &mut paths);
+            paths.iter().any(|p| switched_on(p) != *p)
+        });
+    off.retain(|p| !s.excluded.iter().any(|d| p.starts_with(d)));
+    let any = want.folders.iter().any(|(_, files)| !files.is_empty());
+    let fits = off == want.off && want.folders.iter().all(|(name, files)| installed.fits(mods_root, name, files));
     Ok(match (on_disk, fits && unmet(plan).is_none()) {
         (true, true) => State::Current,
         (true, false) => State::Outdated,
@@ -1413,133 +1704,34 @@ pub fn state(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<State, String> {
     })
 }
 
-/// Every patch file that is switched off, by the path it has when on; also in mods that are off themselves. One whose mod has a new
-/// file by that name since is only a leftover.
-fn off_files(mods_root: &Path) -> BTreeSet<PathBuf> {
-    // links are followed, as the programs do, but not round in circles
-    fn walk(d: &Path, above: &mut Vec<PathBuf>, out: &mut BTreeSet<PathBuf>) {
-        let Ok(real) = fs::canonicalize(d) else { return };
-        if above.len() > 8 || above.contains(&real) {
-            return;
-        }
-        above.push(real);
-        for e in fs::read_dir(d).into_iter().flatten().flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                // spelled as `code::scan` does where both name the same folder
-                let p = Some(d.join("exefs")).filter(|x| e.file_name().eq_ignore_ascii_case("exefs") && x.is_dir()).unwrap_or(p);
-                if !["romfs", "romfslite", "romfs_ext"].iter().any(|n| e.file_name().eq_ignore_ascii_case(n)) {
-                    walk(&p, above, out);
-                }
-            } else {
-                let on = switched_on(&p);
-                if on != p && !on.exists() {
-                    out.insert(on);
-                }
-            }
-        }
-        above.pop();
-    }
-    let mut out = BTreeSet::new();
-    walk(mods_root, &mut Vec::new(), &mut out);
-    out
-}
-
-fn switch(from: &Path, to: &Path) -> Result<(), String> {
-    fs::rename(from, to).map_err(|x| format!("{}: {x}", from.display()))
-}
-
-/// Takes our folders away and switches the mods' own patch files on again. False when there was nothing to do.
+/// Undo only known patch renames. A deleted copy can still have a recovery record.
 pub fn remove_all(mods_root: &Path) -> Result<bool, String> {
-    let off = off_files(mods_root);
-    for p in &off {
-        switch(&switched_off(p), p)?;
-    }
-    let ours: Vec<PathBuf> = [FOLDER, LAST].iter().map(|n| mods_root.join(n)).filter(|d| d.join(MARKER).is_file()).collect();
-    for d in &ours {
-        remove(d)?;
-    }
-    Ok(!ours.is_empty() || !off.is_empty())
+    crate::own::patches::remove(mods_root)
 }
 
-/// Removes a folder of ours, its marker last: if a file can't be removed, what is left still counts as ours.
-fn remove(dir: &Path) -> Result<(), String> {
-    let e = |x: std::io::Error| format!("{}: {x}", dir.display());
-    for f in fs::read_dir(dir).map_err(e)? {
-        let p = f.map_err(e)?.path();
-        if p.is_dir() {
-            fs::remove_dir_all(&p).map_err(e)?;
-        } else if p.file_name().is_some_and(|n| n != MARKER) {
-            fs::remove_file(&p).map_err(e)?;
-        }
-    }
-    fs::remove_dir_all(dir).map_err(e)
+/// Undo with one notice for each newly absent source or unclaimed copy.
+pub fn remove_with_notes(mods_root:&Path)->Result<(bool,Vec<String>),String>{
+    crate::own::patches::remove_with_notes(mods_root)
 }
 
 /// Writes the folders, or removes ours when nothing needs them. Set up has to run afterwards.
 pub fn write(s: &Scan, mods_root: &Path, plan: &Plan) -> Result<State, String> {
+    write_with_notes(s,mods_root,plan).map(|(state,_)|state)
+}
+
+pub fn write_with_notes(s:&Scan, mods_root:&Path, plan:&Plan)->Result<(State,Vec<String>),String> {
+    let tx = crate::own::transaction::Transaction::new(mods_root,"patches").map_err(|e|e.to_string())?;
+    if !s.keep_copies.is_empty() {
+        return Err(s.keep_copies.join(" "));
+    }
     if let Some(why) = kept(s, mods_root, plan).or_else(|| unmet(plan)) {
         return Err(why);
     }
+    let mut installed = crate::own::patches::Installed::load(mods_root, false)?;
     let Want { folders: all, off } = wanted(s, mods_root, plan)?;
-    for dir in all.iter().map(|(name, _)| mods_root.join(name)) {
-        if dir.exists() && !dir.join(MARKER).is_file() {
-            return Err(format!("{} is not a folder Fateloom made; move it away first", dir.display()));
-        }
-    }
-    // a file is switched on before its copy goes, and off once the copy is there: at no time is the mod's patch in neither
-    let was = off_files(mods_root);
-    for p in was.difference(&off) {
-        switch(&switched_off(p), p)?;
-    }
-    for (name, want) in &all {
-        write_folder(mods_root, name, want)?;
-    }
-    for p in off.difference(&was) {
-        let to = switched_off(p);
-        // from before the mod was updated: kept under another name
-        if to.exists() {
-            let old = (1..).map(|n| PathBuf::from(format!("{}.old{n}", to.display()))).find(|o| !o.exists());
-            switch(&to, &old.unwrap())?;
-        }
-        switch(p, &to)?;
-    }
-    Ok(if all.iter().all(|(_, w)| w.is_empty()) { State::None } else { State::Current })
-}
-
-fn write_folder(mods_root: &Path, name: &str, want: &Folder) -> Result<(), String> {
-    let (dir, new, old) = (mods_root.join(name), mods_root.join(".fateloom-code.new"), mods_root.join(".fateloom-code.old"));
-    let e = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    for d in [&new, &old] {
-        // the marker is written first, so a folder left by a stopped run has it
-        if d.exists() {
-            if !d.join(MARKER).is_file() {
-                return Err(format!("{} is not a folder Fateloom made; move it away first", d.display()));
-            }
-            remove(d)?;
-        }
-    }
-    if !want.is_empty() {
-        fs::create_dir(&new).map_err(|x| e(&new, x))?;
-        fs::write(new.join(MARKER), &want[Path::new(MARKER)]).map_err(|x| e(&new, x))?;
-        for (p, b) in want {
-            let to = new.join(p);
-            fs::create_dir_all(to.parent().unwrap()).and_then(|_| fs::write(&to, b)).map_err(|x| e(&to, x))?;
-        }
-    }
-    if dir.exists() {
-        fs::rename(&dir, &old).map_err(|x| e(&dir, x))?;
-    }
-    if !want.is_empty() {
-        if let Err(x) = fs::rename(&new, &dir) {
-            let _ = fs::rename(&old, &dir);
-            return Err(e(&dir, x));
-        }
-    }
-    if old.exists() {
-        remove(&old)?;
-    }
-    Ok(())
+    installed.keep_damaged(mods_root)?;
+    installed.publish(mods_root, tx, &all, &off, &s.excluded)?;
+    Ok((if all.iter().all(|(_, w)| w.is_empty()) { State::None } else { State::Current },installed.notes))
 }
 
 #[cfg(test)]
@@ -1571,6 +1763,39 @@ mod tests {
         let s = crate::code::scan(root);
         let f = plan(&s, root, &[], None, None, &Picks::default());
         (s, f)
+    }
+
+    #[test]
+    fn code_merge_only_restores_patches() {
+        let root = mods("dll_off");
+        let dll = root.join("Patch/exefs/mod.dll.fateloom-off");
+        fs::write(&dll, b"untouched").unwrap();
+        let (s, f) = look(&root);
+        assert_eq!(state(&s, &root, &f), Ok(State::None));
+        assert_eq!(write(&s, &root, &f), Ok(State::None));
+        assert_eq!(remove_all(&root), Ok(false));
+        for ext in ["IPS", "ips32", "pchtxt"] {
+            let patch = root.join(format!("Patch/exefs/a.{ext}"));
+            fs::write(switched_off(&patch), b"patch").unwrap();
+            assert_eq!(remove_all(&root), Ok(false));
+            assert!(!patch.exists() && switched_off(&patch).is_file());
+        }
+        assert_eq!(fs::read(dll).unwrap(), b"untouched");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changed_patch_after_scan_cannot_publish_old_copies() {
+        let root = mods("stale");
+        let file = root.join(format!("Patch/exefs/{ID}.ips"));
+        fs::write(&file, ips(&[(0x200, &[1; 4]), (0x1100, &[2; 4])])).unwrap();
+        let (scan, plan) = look(&root);
+        let updated = ips(&[(0x200, &[9; 4]), (0x1100, &[2; 4])]);
+        fs::write(&file, &updated).unwrap();
+        assert!(write(&scan, &root, &plan).unwrap_err().contains("changed during"));
+        assert_eq!(fs::read(file).unwrap(), updated);
+        assert!(!root.join(FOLDER).exists() && !root.join(LAST).exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1629,7 +1854,8 @@ mod tests {
         // a place the port hooks itself, for this version only
         let s = crate::code::scan(&root);
         let ours = [(0x7100003f00u64, String::new(), String::new())];
-        assert!(plan(&s, &root, &ours, Some(&crate::code::norm_build(ID).unwrap()), None, &Picks::default()).fixes[0].blocked.as_ref().unwrap().contains("itself hooks"));
+        let skipped = plan(&s, &root, &ours, Some(&crate::code::norm_build(ID).unwrap()), None, &Picks::default());
+        assert!(skipped.fixes.is_empty() && skipped.skipped["Patch"].contains("itself hooks"));
         assert_eq!(plan(&s, &root, &ours, Some(&"cd".repeat(32)), None, &Picks::default()).fixes[0].blocked, None);
         // hooks that give way at Set up: the mod is switched off, or its hook list has a bad line
         fs::write(root.join("Hook/mod.ini"), "exefs = off\n").unwrap();
@@ -1886,6 +2112,81 @@ mod tests {
     }
 
     #[test]
+    fn complete_data_values_come_from_one_mod_and_the_game() {
+        let a = MAIN_BASE + 0x4000;
+        let mut g = nops(3072);
+        g.code.data_parts = vec![vec![0; 256], vec![0; 256]];
+        g.code.data_parts[0][..4].copy_from_slice(&1f32.to_le_bytes());
+        for (i, (off, first, other, second)) in [
+            (0, &1.5f32.to_le_bytes()[..3], 0, &2f32.to_le_bytes()[..]),
+            (0, &[7][..], 1, &[6][..]),
+            (0, &[5, 7, 3, 1][..], 4, &[9, 2, 1, 3][..]),
+            (0, &2.6f64.to_le_bytes()[..5], 4, &3.5f64.to_le_bytes()[4..]),
+            (5, &[8, 3, 2, 1][..], 9, &[0x71][..]),
+            (0, &[1; 4][..], 8, &123.456f64.to_le_bytes()[..]),
+            (12, &[1; 4][..], 0, &123.456f64.to_le_bytes()[..]),
+        ].into_iter().enumerate() {
+            let root = patches(&format!("values{i}"), &[("A", &[(0x4100 + off, first)]), ("B", &[(0x4100 + other, second)])]);
+            let scan = crate::code::scan(&root);
+            let mut picks = Picks::default();
+            let p = plan(&scan, &root, &[], Some(ID), Some(&g), &picks);
+            assert_eq!(p.clashes.len(), 1);
+            if i == 1 || i == 2 { assert!(p.refusal.is_some()); }
+            for (m, at, b) in [("A", off, first), ("B", other, second)] {
+                picks.clashes.insert(a, (a + 8, m.to_string()));
+                let p = plan(&scan, &root, &[], Some(ID), Some(&g), &picks);
+                let out = p.checked_image().unwrap_or_else(|| panic!("{i} {:?}", p.refusal));
+                let mut expected = g.code.data_parts[0][..16].to_vec();
+                expected[at as usize..at as usize + b.len()].copy_from_slice(b);
+                for (k, v) in expected.into_iter().enumerate() {
+                    let addr = a + k as u64;
+                    assert_eq!(out.get(&addr).copied().unwrap_or_else(|| g.data_byte(addr)), v);
+                }
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_pick_does_not_consume_the_rest_of_a_table_write() {
+        let g = nops(3072);
+        let root = patches("table-edge", &[("A", &[(0x4100, &[1; 4])]), ("B", &[(0x4108, &[2; 24])])]);
+        let s = crate::code::scan(&root);
+        let a = MAIN_BASE + 0x4000;
+        let mut picks = Picks::default();
+        picks.clashes.insert(a, (a + 8, "A".into()));
+        let p = plan(&s, &root, &[], Some(ID), Some(&g), &picks);
+        assert_eq!(p.clashes[0].end, a + 16);
+        let image = p.checked_image().unwrap();
+        assert!((a + 8..a + 16).all(|x| image[&x] == 0));
+        assert!((a + 16..a + 32).all(|x| image[&x] == 2));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn neighbouring_relocated_pointers_are_separate_values() {
+        let mut g = nops(3072);
+        g.code.data_parts = vec![vec![0; 256], vec![0; 256]];
+        // MOD0, dynamic table, then a RELR base and a bitmap marking its neighbour.
+        g.code.words[1] = 0x4000;
+        let ro = &mut g.code.data_parts[0];
+        ro[..4].copy_from_slice(b"MOD0");
+        ro[4..8].copy_from_slice(&16i32.to_le_bytes());
+        for (i, w) in [35u64, 16, 36, 0x4040, 0, 0, 0x5000, 3].into_iter().enumerate() {
+            ro[16 + i * 8..24 + i * 8].copy_from_slice(&w.to_le_bytes());
+        }
+        g.code.image_end = 0x5100;
+        let root = patches("slots", &[("A", &[(0x5100, &32u64.to_le_bytes())]), ("B", &[(0x5108, &64u64.to_le_bytes())])]);
+        let s = crate::code::scan(&root);
+        let p = plan(&s, &root, &[], Some(ID), Some(&g), &Picks::default());
+        assert!(p.clashes.is_empty());
+        let image = p.checked_image().unwrap();
+        assert_eq!(at(image, MAIN_BASE + 0x5000), 32);
+        assert_eq!(at(image, MAIN_BASE + 0x5008), 64);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn picks_between_two_patches() {
         let (one, two) = (0x5280_0020u32, 0x5280_0040u32);
         // A changes 0x1000..0x100c, B the middle one, and each something of its own
@@ -1922,7 +2223,24 @@ mod tests {
         let picks = Picks { clashes: [(0x7100001000, (0x7100001004, "A".to_string()))].into(), ..Picks::default() };
         let p = plan(&s, &root, &[], None, Some(&game), &picks);
         assert_eq!((p.clashes[0].winner.clone(), p.clashes[0].no.len()), (None, 2));
-        assert!(write(&s, &root, &p).unwrap_err().contains("sorts after"));
+        assert!(write(&s, &root, &p).unwrap_err().contains("loads after Fateloom's copies"));
+    }
+
+    #[test]
+    fn unmatched_saved_choice_does_not_fall_back_to_load_order() {
+        let root = patches("renamed-choice", &[("A", &[(0x1100, &code(&[0x52800020]))]), ("B", &[(0x1100, &code(&[0x52800040]))])]);
+        let game = nops(0xc00);
+        let picks = Picks { clashes: [(0x7100001000, (0x7100001004, "A".to_string()))].into(), ..Picks::default() };
+        let s = crate::code::scan(&root);
+        let p = plan(&s,&root,&[],None,Some(&game),&picks);
+        write(&s,&root,&p).unwrap();
+        fs::rename(root.join("A"),root.join("C")).unwrap();
+        let s = crate::code::scan(&root);
+        let p = plan(&s,&root,&[],None,Some(&game),&saved_picks(&root));
+        assert!(unused_picks(&root,&p).join(" ").contains("choice of A"));
+        assert!(write(&s,&root,&p).unwrap_err().contains("choice of A"));
+        assert_eq!(saved_picks(&root),picks);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1939,12 +2257,12 @@ mod tests {
         // but writing it over another mod's change does undo that
         let c = look("undo", &[one, nop, nop], &[nop, nop, nop]);
         assert_eq!((c.len(), c[0].end - c[0].at), (1, 4));
-        // data: only the bytes both write
+        // Data may be an eight-byte field. An older four-byte pick still applies.
         let root = patches("data", &[("A", &[(0x4100, &[1; 16])]), ("B", &[(0x4104, &[2; 4])])]);
         let s = crate::code::scan(&root);
         let picks = Picks { clashes: [(0x7100004004, (0x7100004008, "A".to_string()))].into(), ..Picks::default() };
         let p = plan(&s, &root, &[], None, Some(&game), &picks);
-        assert_eq!((p.clashes.len(), p.clashes[0].code, p.clashes[0].end - p.clashes[0].at), (1, false, 4));
+        assert_eq!((p.clashes.len(), p.clashes[0].code, p.clashes[0].end - p.clashes[0].at), (1, false, 16));
         write(&s, &root, &p).unwrap();
         assert!(applied(&root, &["A", "B", LAST]).values().all(|b| *b == 1));
     }
@@ -1975,8 +2293,11 @@ mod tests {
         let got = applied(&root, &[&format!("{FOLDER}/B")]);
         assert_eq!(arm::target(at(&got, base + 0x1100), base + 0x1100), Some(m.to));
         assert_eq!(arm::target(at(&got, m.to), m.to), Some(base + 0x500));
-        assert_eq!(arm::reach(at(&got, m.to + 4), m.to + 4), Some(m.to + 12));
-        assert_eq!((at(&got, m.to + 12), got.contains_key(&(base + 0x2f00))), (0x3f80_0000, false));
+        // The literal can occupy an independent aligned slot after a return.
+        let literal = arm::reach(at(&got, m.to + 4), m.to + 4).unwrap();
+        assert_eq!(literal % 16, 12);
+        assert!((base + 0x2f14..base + 0x3000).contains(&literal));
+        assert_eq!((at(&got, literal), got.contains_key(&(base + 0x2f00))), (0x3f80_0000, false));
         // no room, and a way into the added code that is not followed
         let p = look(&nops(0xbf8));
         assert!(p.fixes.is_empty() || p.fixes[0].blocked.is_some());
@@ -1987,13 +2308,358 @@ mod tests {
         let s = crate::code::scan(&root);
         let p = plan(&s, &root, &[], None, Some(&game), &Picks::default());
         let to: Vec<_> = p.fixes.iter().map(|f| (f.mod_name.as_str(), f.blocked.clone(), f.moved.as_ref().unwrap().to - base)).collect();
-        assert_eq!(to, [("A", None, 0x2f10), ("B", None, 0x2f00)]);
+        // The remaining four returns stay put. A's entry must clear them.
+        assert_eq!(to, [("A", None, 0x2f20), ("B", None, 0x2f00)]);
         let mut a = a.to_vec();
         a.push(lost[2].clone());
         let root = patches("lost2", &[("A", &refs(&a)), ("B", &refs(&lost))]);
         let s = crate::code::scan(&root);
         let p = plan(&s, &root, &[], None, Some(&game), &Picks::default());
         assert!(p.fixes[0].blocked.as_ref().unwrap().contains("can't follow"));
+    }
+
+    #[test]
+    fn callers_can_enter_the_first_word_but_not_the_middle_of_another_edit() {
+        let g=nops(0xc00);
+        let call=code(&[arm::b(MAIN_BASE+0x1000,MAIN_BASE+0x1100).unwrap()|0x80000000]);
+        for n in 1..=2 {
+            let change=code(&vec![0x91000400;n]);
+            let root=patches("caller",&[("A",&[(0x1100,&call)]),("B",&[(0x1204-n as u32*4,&change)])]);
+            let p=plan(&crate::code::scan(&root),&root,&[],None,Some(&g),&Picks::default());
+            assert_eq!(p.refusal.is_none(),n==1,"{:?}",p.refusal);
+        }
+    }
+
+    #[test]
+    fn interior_padding_is_not_a_pick_and_both_callers_survive() {
+        let base = MAIN_BASE;
+        let mut g = nops(0xc00);
+        let shared = base + 0x204;
+        for a in [0x204, 0x404, 0x604, 0x804, 0xa04] {
+            g.code.words[a / 4 - 1] = 0xd65f03c0;
+            g.code.words[a / 4..a / 4 + 3].fill(0);
+        }
+        let map = g.padding.get_or_init(Default::default);
+        assert!(map.free.is_empty());
+        let map = g.padding.get_mut().unwrap();
+        map.free = [0x204, 0x404, 0x604, 0x804, 0xa04].map(|x| (base + x, base + x + 12)).into();
+        // This made-up dump has no unwind section. Supply the fixture
+        // separately to the checker as well as the planner.
+        let fixture = audit::Ground { free: (1..=5).flat_map(|i| (1..=3).map(move |j| base + 512*i + 4*j)).collect(), ..Default::default() };
+        assert!(g.ground.set(fixture).is_ok());
+        let call = |a| code(&[arm::b(base + a, shared).unwrap()]);
+        let one = code(&[0x91000400, 0xd65f03c0]);
+        let two = code(&[0x91000800, 0x91000800, 0xd65f03c0]);
+        let root = patches(
+            "interior",
+            &[
+                ("A", &[(0x1100, &call(0x1000)), (0x304, &one)]),
+                ("B", &[(0x1200, &call(0x1100)), (0x304, &two)]),
+                ("C", &[(0x1300, &call(0x1200)), (0x304, &code(&[0x91000c00, 0xd65f03c0]))]),
+            ],
+        );
+        let s = crate::code::scan(&root);
+        let here = || plan(&s, &root, &[(base + 0x404, "inline".into(), String::new())], None, Some(&g), &Picks::default());
+        let p = here();
+        assert_eq!(p.refusal, None);
+        assert_eq!(p, here());
+        assert!(p.clashes.is_empty());
+        assert_eq!(p.fixes.len(), 2);
+        write(&s, &root, &p).unwrap();
+        let mut got = applied(&root, &[&format!("{FOLDER}/B"), &format!("{FOLDER}/C"), "A", "B", "C", LAST]);
+        p.verify_result(&got).unwrap();
+        for (a, expected) in [(0x1000, one), (0x1100, two), (0x1200, code(&[0x91000c00, 0xd65f03c0]))] {
+            let to = arm::target(at(&got, base + a), base + a).unwrap();
+            assert_ne!(to, base + 0x404);
+            for (k, b) in expected.iter().enumerate() {
+                assert_eq!(got[&(to + k as u64)], *b);
+            }
+        }
+        *got.get_mut(&(base + 0x1100)).unwrap() ^= 1;
+        assert!(p.verify_result(&got).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pick_withdraws_private_helper_and_refuses_another_jump_to_the_lost_word() {
+        let mut g = nops(0xc00);
+        g.code.words[0x800 / 4..0x800 / 4 + 2].fill(0);
+        let b = |x, y| code(&[arm::b(MAIN_BASE + x, MAIN_BASE + y).unwrap()]);
+        let helper = code(&[0x91000400, 0xd65f03c0]);
+        let alt = code(&[0x52800020]);
+        let call = b(0x1000, 0x800);
+        let root = patches("private", &[("A", &[(0x1100, &call), (0x900, &helper)]), ("B", &[(0x1100, &alt)])]);
+        let picks = Picks { clashes: BTreeMap::from([(MAIN_BASE + 0x1000, (MAIN_BASE + 0x1004, "B".into()))]), ..Default::default() };
+        let look = || plan(&crate::code::scan(&root), &root, &[], None, Some(&g), &picks);
+        let p = look();
+        assert_eq!(p.refusal, None);
+        assert!(p.fixes.iter().any(|f| f.mod_name == "A" && f.moved.as_ref().is_some_and(|m| m.dropped)));
+        assert!(!p.checked.range(MAIN_BASE + 0x800..MAIN_BASE + 0x808).any(|(_, v)| *v != 0));
+        fs::write(root.join(format!("A/exefs/{ID}.ips")), ips(&[(0x1100, &call), (0x900, &helper), (0x2100, &b(0x2000, 0x1000))])).unwrap();
+        let p = look();
+        let message = p.refusal.unwrap();
+        assert!(message.contains("still needs") && message.contains("replaced by B") && message.contains("Choose A"), "{message}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn refuse_when_another_mod_changes_a_jump_destination() {
+        let game = nops(0xc00);
+        let go = code(&[arm::b(MAIN_BASE + 0x100, MAIN_BASE + 0x800).unwrap()]);
+        let root = patches("destination", &[("A", &[(0x200, &go)]), ("B", &[(0x8fc, &code(&[0x91000400, 0xd65f03c0]))])]);
+        let s = crate::code::scan(&root);
+        let p = plan(&s, &root, &[], None, Some(&game), &Picks::default());
+        assert!(p.refusal.as_ref().is_some_and(|e| e.contains("destination") && e.contains("A and B")), "{:?}", p.refusal);
+        assert!(write(&s, &root, &p).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_hook_pick_removes_only_the_private_helper() {
+        let mut g = nops(0xc00);
+        g.code.words[0x800 / 4..0x800 / 4 + 2].fill(0);
+        let jump = code(&[arm::b(MAIN_BASE + 0x1000, MAIN_BASE + 0x800).unwrap()]);
+        let helper = code(&[0x91000400, 0xd65f03c0]);
+        let root = patches("hook_helper", &[("A", &[(0x1100, &jump), (0x900, &helper)])]);
+        fs::create_dir_all(root.join("B/exefs")).unwrap();
+        fs::write(root.join("B/exefs/b.sites"), format!("@nsobid {ID}\ninline 0x7100001000\n")).unwrap();
+        let s = crate::code::scan(&root);
+        let p = plan(&s, &root, &[], None, Some(&g), &Picks::default());
+        assert_eq!(p.refusal, None);
+        assert_eq!(p.fixes.len(), 1);
+        assert!(p.checked.values().all(|b| *b == 0));
+        write(&s, &root, &p).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Choreless 131072 beside a mod that hooks its patched instruction: after the
+    /// added routine's last instruction stands a jump back into it that nothing runs.
+    #[test]
+    fn a_leftover_jump_in_the_helper_does_not_stop_a_hook_pick() {
+        let mut g = nops(0xc00);
+        g.code.words[0x800 / 4..0x840 / 4].fill(0);
+        let b = |x, y| arm::b(MAIN_BASE + x, MAIN_BASE + y).unwrap();
+        let call = code(&[b(0x1000, 0x800) | 0x8000_0000]);
+        // 0x80c is the leftover. It keeps 0x820 in place, and nothing else of the routine.
+        let helper = code(&[0x9100_0400, b(0x804, 0x820), 0xd65f_03c0, b(0x80c, 0x820)]);
+        let tail = code(&[0x9100_0800, 0xd65f_03c0]);
+        let other = code(&[0x5280_0020]);
+        let root = patches("hook_leftover", &[("A", &[(0x1100, &call), (0x1300, &other), (0x900, &helper), (0x920, &tail)])]);
+        fs::create_dir_all(root.join("B/exefs")).unwrap();
+        fs::write(root.join("B/exefs/b.sites"), format!("@nsobid {ID}\ninline 0x7100001000\n")).unwrap();
+        let s = crate::code::scan(&root);
+        let p = plan(&s, &root, &[], None, Some(&g), &Picks::default());
+        assert_eq!(p.refusal, None);
+        assert!(p.omitted.is_empty());
+        let word = |a: u64| p.checked.contains_key(&(MAIN_BASE + a)).then(|| at(&p.checked, MAIN_BASE + a));
+        // the hooked instruction is the game's again, and A's other change stays
+        assert!(word(0x1000).is_none_or(|w| w == 0xd503_201f));
+        assert_eq!(word(0x1200), Some(0x5280_0020));
+        // the leftover still leads to a whole routine
+        assert_eq!((word(0x80c), word(0x820), word(0x824)), (Some(b(0x80c, 0x820)), Some(0x9100_0800), Some(0xd65f_03c0)));
+        write(&s, &root, &p).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Both mods add a routine at the same place, so the second one's moves. Its call on
+    /// the hook goes around it, and must come to the moved routine like its other call.
+    #[test]
+    fn the_way_around_a_hook_follows_added_code_that_moves() {
+        let bl = |x, y| (x, arm::b(MAIN_BASE + x, MAIN_BASE + y).unwrap() | 0x8000_0000);
+        for (one, two) in [("A", "B"), ("B", "A")] {
+            let p = beside_a_hook(&format!("around_{one}"), &[
+                (one, &[bl(0x1000, 0x804), (0x804, 0x9100_0400), (0x808, 0xd65f_03c0)]),
+                (two, &[bl(0x2000, 0x804), bl(0x2040, 0x804), (0x804, 0x9100_0800), (0x808, 0xd65f_03c0)]),
+            ], Some((two, Winner::Patch)), None);
+            assert_eq!(p.refusal, None);
+            assert!(p.omitted.is_empty());
+            let to = |a: u64| arm::target(at(&p.checked, a), a).unwrap();
+            let around = to(MAIN_BASE + 0x1ffc);
+            assert_eq!(at(&p.checked, around), 0xcb16_0348);
+            // what each call runs first
+            assert_eq!(at(&p.checked, to(MAIN_BASE + 0x1000)), 0x9100_0400);
+            assert_eq!(at(&p.checked, to(MAIN_BASE + 0x2040)), 0x9100_0800);
+            assert_eq!(at(&p.checked, to(around + 4)), 0x9100_0800);
+        }
+    }
+
+    /// A mod "C" hooks 0x2000, and 0x2200 where a mod patches it (the patch wins there). Zeros between two functions stand at 0x804 and 0x844.
+    fn beside_a_hook(name: &str, list: &[(&str, &[(u64, u32)])], spot: Option<(&str, Winner)>, clash: Option<(u64, &str)>) -> Plan {
+        let mut g = nops(0xc00);
+        g.code.words.truncate(0x2f00 / 4);
+        g.code.words[1] = 0x4000;
+        g.code.parts = vec![(0, 0x2f00), (0x4000, 0x200), (0x5000, 0x100)];
+        for e in [0x804usize, 0x844] {
+            g.code.words[e / 4 - 1] = 0xd65f_03c0;
+            g.code.words[e / 4..e / 4 + 3].fill(0);
+        }
+        g.code.words[0x1ffc / 4] = 0xcb16_0348;
+        g.code.words[0x21fc / 4] = 0xcb16_0349;
+        let mut ro = vec![0u8; 0x200];
+        ro[..4].copy_from_slice(b"MOD0");
+        let mut put = |at: usize, v: i32| ro[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(16, 32);
+        put(32, 0x3b031b01);
+        put(40, 3);
+        for (i, (lo, hi)) in [(0x10i32, 0x804i32), (0x810, 0x844), (0x850, 0x2f00)].into_iter().enumerate() {
+            let f = 0x80 + 16 * i;
+            put(44 + 8 * i, lo - 0x4020);
+            put(48 + 8 * i, f as i32 - 32);
+            put(f, 12);
+            put(f + 8, lo - 0x4000 - f as i32 - 8);
+            put(f + 12, hi - lo);
+        }
+        g.code.data_parts = vec![ro, vec![0; 0x100]];
+        let bytes: Vec<Vec<(u32, [u8; 4])>> = list.iter().map(|(_, v)| v.iter().map(|(a, w)| (*a as u32 + 0x100, w.to_le_bytes())).collect()).collect();
+        let recs: Vec<Vec<(u32, &[u8])>> = bytes.iter().map(|v| v.iter().map(|(o, b)| (*o, &b[..])).collect()).collect();
+        let root = patches(name, &list.iter().zip(&recs).map(|((m, _), v)| (*m, &v[..])).collect::<Vec<_>>());
+        let more: Vec<&str> = list.iter().filter(|(_, v)| v.iter().any(|(a, _)| *a == 0x2200)).map(|(m, _)| *m).collect();
+        fs::create_dir_all(root.join("C/exefs")).unwrap();
+        fs::write(root.join("C/exefs/c.sites"), format!("@nsobid {ID}\ninline 0x7100002000\n{}", if more.is_empty() { "" } else { "inline 0x7100002200\n" })).unwrap();
+        let s = crate::code::scan(&root);
+        let picks = Picks {
+            spots: spot.iter().map(|(m, w)| ((m.to_string(), MAIN_BASE + 0x2000), *w)).chain(more.iter().map(|m| ((m.to_string(), MAIN_BASE + 0x2200), Winner::Patch))).collect(),
+            clashes: clash.iter().map(|(a, m)| (MAIN_BASE + a, (MAIN_BASE + a + 4, m.to_string()))).collect(),
+            ..Picks::default()
+        };
+        let p = plan(&s, &root, &[], None, Some(&g), &picks);
+        if p.refusal.is_none() {
+            write(&s, &root, &p).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+        p
+    }
+
+    /// Choreless beside ArenaTrainingShare: one raises a limit with a routine of its own,
+    /// the other with a hook on the same comparison. Either can win.
+    #[test]
+    fn a_patch_that_calls_its_own_routine_can_win_over_a_hook() {
+        let bl = |x, y| (x, arm::b(MAIN_BASE + x, MAIN_BASE + y).unwrap() | 0x8000_0000);
+        let b = |x, y| (x, arm::b(MAIN_BASE + x, MAIN_BASE + y).unwrap());
+        // in two pieces, with a jump nothing runs behind the first
+        let a = [bl(0x2000, 0x804), (0x804, 0x9100_0400), b(0x808, 0x844), b(0x80c, 0x844), (0x844, 0xf100_0d1f), (0x848, 0xd65f_03c0), (0x1200, 0x5280_0020)];
+        let p = beside_a_hook("own_routine_hook", &[("A", &a)], Some(("A", Winner::Hook)), None);
+        assert_eq!(p.refusal, None);
+        assert!(p.fixes[0].spots[&(MAIN_BASE + 0x2000)].winner == Some(Winner::Hook) && !p.checked.contains_key(&(MAIN_BASE + 0x2000)));
+        let to = |p: &Plan, a: u64| arm::target(at(&p.checked, a), a).unwrap();
+        for (name, other) in [("own_routine", None), ("own_routine_moved", Some([bl(0x1000, 0x804), (0x804, 0x9100_0800), (0x808, 0xd65f_03c0)]))] {
+            // the second time another mod has the same free space
+            let mut list: Vec<(&str, &[(u64, u32)])> = vec![("A", &a)];
+            if let Some(v) = &other {
+                list.insert(0, ("0", v));
+            }
+            let p = beside_a_hook(name, &list, Some(("A", Winner::Patch)), None);
+            if other.is_some() {
+                // one of the two gives up its place, or neither is written
+                assert!(p.refusal.is_some() || at(&p.checked, to(&p, MAIN_BASE + 0x1000)) == 0x9100_0800);
+            } else {
+                assert_eq!(p.refusal, None);
+            }
+            if p.refusal.is_some() {
+                continue;
+            }
+            assert!(!p.checked.contains_key(&(MAIN_BASE + 0x2000)));
+            let way = to(&p, MAIN_BASE + 0x1ffc);
+            assert_eq!(at(&p.checked, way), 0xcb16_0348);
+            let routine = to(&p, way + 4);
+            assert_eq!(at(&p.checked, routine), 0x9100_0400);
+            assert_eq!(at(&p.checked, to(&p, routine + 4)), 0xf100_0d1f);
+            assert_eq!(to(&p, way + 8), MAIN_BASE + 0x2004);
+            assert_eq!(at(&p.checked, MAIN_BASE + 0x1200), 0x5280_0020);
+        }
+    }
+
+    /// A hook list can name a place that holds only code a mod adds.
+    #[test]
+    fn a_hook_in_free_space_has_no_way_around() {
+        let g = nops(0xc00);
+        let end = g.text_end();
+        let at = (end - MAIN_BASE) as u32 + 0x100;
+        let (mov, ret) = (0x5280_0020u32.to_le_bytes(), 0xd65f_03c0u32.to_le_bytes());
+        let root = patches("free_hook", &[("A", &[(at - 4, &mov[..]), (at, &mov[..]), (at + 4, &mov[..]), (at + 8, &ret[..])])]);
+        fs::create_dir_all(root.join("C/exefs")).unwrap();
+        fs::write(root.join("C/exefs/c.sites"), format!("@nsobid {ID}\ninline 0x{end:x}\n")).unwrap();
+        let s = crate::code::scan(&root);
+        for w in [Winner::Hook, Winner::Patch] {
+            let picks = Picks { spots: [(("A".to_string(), end), w)].into(), ..Picks::default() };
+            let p = plan(&s, &root, &[], None, Some(&g), &picks);
+            assert!(!p.fixes[0].spots[&end].can(Winner::Patch));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_way_around_a_hook_keeps_what_it_runs() {
+        let bl = |x, y| (x, arm::b(MAIN_BASE + x, MAIN_BASE + y).unwrap() | 0x8000_0000);
+        let routine = [(0x804, 0x9100_0400), (0x808, 0xd65f_03c0)];
+        // A's other call loses to B, which brings the same routine
+        let a = [&routine[..], &[bl(0x1100, 0x804), bl(0x2000, 0x804)]].concat();
+        let b = [&routine[..], &[(0x1100, 0x5280_0020), bl(0x1140, 0x804)]].concat();
+        let p = beside_a_hook("around_same", &[("A", &a), ("B", &b)], Some(("A", Winner::Patch)), Some((0x1100, "B")));
+        assert_eq!(p.refusal, None);
+        let to = |a: u64| arm::target(at(&p.checked, a), a).unwrap();
+        assert_eq!(at(&p.checked, to(to(MAIN_BASE + 0x1ffc) + 4)), 0x9100_0400);
+        // the address of B's routine is worked out by the two instructions that go around the hook: A's moves instead
+        let pair = [(0x1ffc, arm::moved(0x9000_0002, MAIN_BASE + 0x804, MAIN_BASE + 0x1ffc).unwrap()[0]), (0x2000, 0x9120_1042)];
+        let b = [&routine[..], &pair[..], &[bl(0x1100, 0x804)]].concat();
+        let a = [(0x804, 0x9100_0800), (0x808, 0xd65f_03c0), bl(0x1000, 0x804)];
+        let p = beside_a_hook("around_pair", &[("A", &a), ("B", &b)], Some(("B", Winner::Patch)), None);
+        assert_eq!(p.refusal, None);
+        assert_eq!(at(&p.checked, MAIN_BASE + 0x804), 0x9100_0400);
+        let a = arm::target(at(&p.checked, MAIN_BASE + 0x1000), MAIN_BASE + 0x1000).unwrap();
+        assert_eq!(at(&p.checked, a), 0x9100_0800);
+    }
+
+    #[test]
+    fn the_way_around_a_hook_does_not_enter_another_mods_change() {
+        let jump = (0x2000, arm::b(MAIN_BASE + 0x2000, MAIN_BASE + 0x1804).unwrap());
+        // the second instruction of B's change
+        let p = beside_a_hook("around_into", &[("A", &[jump]), ("B", &[(0x1800, 0x5280_0020), (0x1804, 0x5280_0021)])], Some(("A", Winner::Patch)), None);
+        assert!(p.refusal.is_some());
+        // a place A changes itself, and loses to B
+        let p = beside_a_hook("around_lost", &[("A", &[jump, (0x1804, 0x5280_0041)]), ("B", &[(0x1804, 0x5280_0021)])], Some(("A", Winner::Patch)), Some((0x1804, "B")));
+        assert!(p.refusal.is_some());
+        // the same pair before and at the hook still names a value whose load B takes
+        let value = MAIN_BASE + 0x804;
+        let load = 0x1800_0003 | ((value.wrapping_sub(MAIN_BASE + 0x1100) >> 2) as u32 & 0x7_ffff) << 5;
+        let a = [(0x1ffc, arm::moved(0x9000_0002, value, MAIN_BASE + 0x1ffc).unwrap()[0]), (0x2000, 0x9120_1042), (0x804, 0x3f80_0000), (0x1100, load)];
+        let p = beside_a_hook("around_value", &[("A", &a), ("B", &[(0x1100, 0x5280_0020)])], Some(("A", Winner::Patch)), Some((0x1100, "B")));
+        assert!(p.refusal.is_some() || at(&p.checked, value) == 0x3f80_0000, "{:?}", p.refusal);
+        // the start of another way around is one too: it runs the game's instruction and then the patched one
+        let back = (0x2000, arm::b(MAIN_BASE + 0x2000, MAIN_BASE + 0x21fc).unwrap());
+        for (name, list) in [
+            ("around_own", vec![("A", vec![back, (0x2200, 0x5280_0020)])]),
+            ("around_other", vec![("A", vec![back]), ("B", vec![(0x2200, 0x5280_0020)])]),
+        ] {
+            let list: Vec<(&str, &[(u64, u32)])> = list.iter().map(|(m, v)| (*m, &v[..])).collect();
+            let p = beside_a_hook(name, &list, Some(("A", Winner::Patch)), None);
+            assert_eq!(p.refusal, None, "{name}");
+            let to = arm::target(at(&p.checked, MAIN_BASE + 0x21fc), MAIN_BASE + 0x21fc).unwrap();
+            assert_eq!((at(&p.checked, to), at(&p.checked, to + 4)), (0xcb16_0349, 0x5280_0020), "{name}");
+        }
+        // the first instruction of a change is a fine place to go to
+        let p = beside_a_hook("around_start", &[("A", &[jump]), ("B", &[(0x1804, 0x5280_0021)])], Some(("A", Winner::Patch)), None);
+        assert_eq!(p.refusal, None);
+    }
+
+    #[test]
+    fn a_value_stays_while_its_address_is_still_worked_out() {
+        let at_value = MAIN_BASE + 0x804;
+        let load = 0x1800_0003 | ((at_value.wrapping_sub(MAIN_BASE + 0x2000) >> 2) as u32 & 0x7_ffff) << 5;
+        let a = [
+            (0x804, 0x3f80_0000),
+            (0x1100, arm::moved(0x9000_0002, at_value, MAIN_BASE + 0x1100).unwrap()[0]),
+            (0x1104, 0x9120_1042),
+            (0x2000, load),
+        ];
+        assert_eq!(arm::reach(load, MAIN_BASE + 0x2000), Some(at_value));
+        let p = beside_a_hook("value", &[("A", &a)], Some(("A", Winner::Hook)), None);
+        assert_eq!(p.refusal, None);
+        assert_eq!(at(&p.checked, at_value), 0x3f80_0000);
+        // nobody else reads it: it goes with the load
+        let p = beside_a_hook("value_alone", &[("A", &[a[0], a[3], (0x1200, 0x5280_0020)])], Some(("A", Winner::Hook)), None);
+        assert_eq!(p.refusal, None);
+        assert!(p.checked.range(at_value..at_value + 4).all(|(_, b)| *b == 0));
     }
 
     #[test]
@@ -2034,11 +2700,14 @@ mod tests {
         let (_, _, p) = look("shared2", &[("A", &a), ("B", &other)], &game);
         assert!(p.fixes[0].blocked.is_some());
         // C leaves code to A and B. B can't be used (a mod after our last folder changes its place): C can't either
+        // B supplies only the first instruction of C's second piece.
+        // It must be terminal, otherwise B and C have different return paths.
+        let more = code(&[arm::b(free + 8, free).unwrap(), 0xd65f_03c0]);
         let b = [call(0x1200, free), (0x30f0, [help.clone(), more[..4].to_vec()].concat())];
         let c = [call(0x1300, free + 8), (0x30f0, [help, more].concat())];
         let z = [(0x1200, code(&[0x5280_0020]))];
         let (_, _, p) = look("shared3", &[("A", &a), ("B", &b), ("C", &c)], &game);
-        assert!(p.fixes.len() == 2 && p.fixes.iter().all(|f| f.blocked.is_none()));
+        assert!(p.fixes.len() == 2 && p.fixes.iter().all(|f| f.blocked.is_none()), "{:?} {:?}", p.refusal, p.fixes);
         let (_, _, p) = look("shared4", &[("A", &a), ("B", &b), ("C", &c), ("zz_Z", &z)], &game);
         assert_eq!(p.fixes.iter().map(|f| (f.mod_name.as_str(), f.blocked.is_some())).collect::<Vec<_>>(), [("B", true), ("C", true)]);
     }

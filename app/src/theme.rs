@@ -46,6 +46,25 @@ pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
+// Read the platform's Japanese font once before starting the event loop.
+// Keep the bundled fonts first so Latin text and symbols stay unchanged.
+static JAPANESE: std::sync::OnceLock<Arc<FontData>> = std::sync::OnceLock::new();
+
+pub fn load_japanese() {
+    let mut paths = Vec::new();
+    if let Some(dir) = std::env::var_os("WINDIR") {
+        let fonts = std::path::Path::new(&dir).join("Fonts");
+        paths.extend(["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc"].map(|name| fonts.join(name)));
+    }
+    paths.extend([
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+    ].map(std::path::PathBuf::from));
+    if let Some(font) = paths.iter().find_map(|p| std::fs::read(p).ok()) {
+        let _ = JAPANESE.set(Arc::new(FontData::from_owned(font)));
+    }
+}
+
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert("alegreya".into(), Arc::new(FontData::from_static(include_bytes!("../assets/AlegreyaSans-Regular.ttf"))));
@@ -53,6 +72,10 @@ pub fn apply(ctx: &egui::Context) {
     fonts.font_data.insert("cinzel".into(), Arc::new(FontData::from_static(include_bytes!("../assets/Cinzel-SemiBold.ttf"))));
     // our fonts first; egui's own stay behind them for symbols they lack
     fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "alegreya".into());
+    if let Some(font) = JAPANESE.get() {
+        fonts.font_data.insert("japanese".into(), font.clone());
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().push("japanese".into());
+    }
     let fallback = fonts.families[&FontFamily::Proportional].clone();
     let mut h = vec!["cinzel".to_string()];
     h.extend(fallback.iter().cloned());

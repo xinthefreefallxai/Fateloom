@@ -18,9 +18,7 @@ pub fn is_ours(dir: &Path) -> bool {
 
 /// The helper's folder in this mods folder, also when a launcher gave it another number (`03-Fateloom hooks`).
 pub fn find(mods: &Path) -> Option<PathBuf> {
-    let mut all: Vec<_> = fs::read_dir(mods).ok()?.flatten().map(|e| e.path()).filter(|p| is_ours(p)).collect();
-    all.sort();
-    all.into_iter().next()
+    crate::own::unique(mods, crate::own::Kind::Hooks, false).ok().flatten()
 }
 
 /// The player switched the helper itself off (a `-`/`_` name, or `exefs = off` in its mod.ini).
@@ -30,8 +28,8 @@ pub fn is_off(dir: &Path) -> bool {
 
 /// A mod's name without the number a launcher put before its folder to order it; hooks/src/chain.rs has the same.
 pub fn stable(name: &str) -> &str {
-    match name.as_bytes() {
-        [a, b, b'-', _, ..] if a.is_ascii_digit() && b.is_ascii_digit() => &name[3..],
+    match name.split_once(['-', '_']) {
+        Some((n, rest)) if n.len() >= 2 && n.bytes().all(|d| d.is_ascii_digit()) && !rest.is_empty() => rest,
         _ => name,
     }
 }
@@ -60,30 +58,42 @@ pub fn shipped() -> Result<PathBuf, String> {
 
 /// Adds the helper, or puts this version's DLL into the folder that is there. What it learned and the choices stay.
 pub fn install(mods: &Path, dll: &Path) -> Result<PathBuf, String> {
-    let dir = find(mods).unwrap_or_else(|| mods.join(FOLDER));
-    if dir.exists() && !is_ours(&dir) {
-        return Err(format!("{} is not a folder Fateloom made; nothing changed", dir.display()));
-    }
-    let e = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    let ex = dir.join("exefs");
-    fs::create_dir_all(&dir).map_err(|x| e(&dir, x))?;
-    let mark = dir.join(MARK);
-    fs::write(&mark, "Made by Fateloom. This mod lets several code mods hook the same place in the game.\nRemove it in Fateloom (Code and hooks), or delete this folder.\n").map_err(|x| e(&mark, x))?;
-    fs::create_dir_all(&ex).map_err(|x| e(&ex, x))?;
-    let to = ex.join(DLL);
-    fs::copy(dll, &to).map_err(|x| format!("{} (is the game running?)", e(&to, x)))?;
-    Ok(dir)
+    replace(mods, Some(dll))
 }
 
 pub fn remove(mods: &Path) -> Result<PathBuf, String> {
-    let dir = find(mods).ok_or("The hook helper is not in this mods folder")?;
-    // the DLL first: Windows refuses it while the game runs, and then the folder stays whole
-    let dll = dir.join("exefs").join(DLL);
-    if dll.is_file() {
-        fs::remove_file(&dll).map_err(|e| format!("{}: {e} (is the game running?)", dll.display()))?;
+    replace(mods, None)
+}
+
+fn replace(mods: &Path, dll: Option<&Path>) -> Result<PathBuf, String> {
+    use crate::own::{self, transaction::Transaction, Kind};
+    let mut tx = Transaction::new(mods, "hooks").map_err(|e|e.to_string())?;
+    let old = own::unique(mods, Kind::Hooks, dll.is_some())?;
+    let dir = mods.join(FOLDER);
+    if dll.is_none() && old.is_none() {
+        return Err("The hook helper is not in this mods folder".into());
     }
-    fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(dir)
+    let run = || -> std::io::Result<()> {
+        use crate::own::staging::put;
+        if let Some(d) = &old {
+            tx.retire(d)?;
+        }
+        if let Some(dll) = dll {
+            let stage = tx.stage(FOLDER)?;
+            put(&stage, &stage.join(MARK), "Made by Fateloom. This mod lets several code mods hook the same place in the game.\nRemove it in Fateloom (Code and hooks), or delete this folder.\n")?;
+            put(&stage, &stage.join("exefs").join(DLL),fs::read(dll)?)?;
+            if let Some(d) = &old {
+                for name in [SEEN, FIRST, "mod.ini"] {
+                    if d.join(name).is_file() {
+                        put(&stage, &stage.join(name), fs::read(d.join(name))?)?;
+                    }
+                }
+            }
+        }
+        tx.commit(Default::default())
+    };
+    run().map_err(|e| format!("Close the game and check {}. {e}", dir.display()))?;
+    Ok(if dll.is_some() { dir } else { old.unwrap() })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,6 +216,11 @@ pub fn run_both(dir: &Path, place: &Place, both: bool) -> Result<(), String> {
 }
 
 fn change(dir: &Path, place: &Place, f: impl FnOnce(&mut Choice)) -> Result<(), String> {
+    crate::record::plain(dir).map_err(|e| e.to_string())?;
+    let to = dir.join(FIRST);
+    if fs::symlink_metadata(&to).is_ok() {
+        crate::record::plain(&to).map_err(|e| e.to_string())?;
+    }
     let mut all = read_first(dir);
     f(all.entry((place.kind.clone(), place.addr)).or_default());
     let text: String = all
@@ -213,14 +228,48 @@ fn change(dir: &Path, place: &Place, f: impl FnOnce(&mut Choice)) -> Result<(), 
         .filter(|(_, c)| **c != Choice::default())
         .map(|((k, a), c)| format!("{}{k}\t{a:#x}\t{}\n", if c.both { "both\t" } else { "" }, c.first.as_deref().unwrap_or("")))
         .collect();
-    let to = dir.join(FIRST);
-    let tmp = to.with_extension("tmp");
-    fs::write(&tmp, text).and_then(|_| fs::rename(&tmp, &to)).map_err(|e| format!("{}: {e}", to.display()))
+    // A stopped helper or earlier Fateloom may have left either .tmp.
+    // Never overwrite one: its contents may belong to the player.
+    let tmp = (0..).map(|i| to.with_extension(format!("{i}.tmp")))
+        .find(|p| fs::symlink_metadata(p).is_err()).unwrap();
+    use std::io::Write;
+    fs::File::create_new(&tmp).and_then(|mut f| f.write_all(text.as_bytes()))
+        .and_then(|_| fs::rename(&tmp, &to)).map_err(|e| format!("{}: {e}", to.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_observations_are_disposable_but_choices_are_kept() {
+        let base = std::env::temp_dir().join(format!("hook-seen-{}", std::process::id()));
+        let mods = base.join("game/mods");
+        fs::create_dir_all(&mods).unwrap();
+        let dll = base.join(DLL);
+        fs::write(&dll, b"helper").unwrap();
+        let dir = install(&mods, &dll).unwrap();
+        for n in 0..2 {
+            fs::write(dir.join(SEEN), n.to_string()).unwrap();
+            fs::write(dir.join("hooks_seen.tmp"), b"temporary").unwrap();
+            install(&mods, &dll).unwrap();
+            assert_eq!(fs::read_to_string(dir.join(SEEN)).unwrap(), n.to_string());
+            assert!(crate::own::saved_files(&mods).is_empty());
+        }
+        fs::write(dir.join(SEEN), "entryhook\t0x10\ttakes over\tA/a.dll\n").unwrap();
+        let link = base.join("linked");
+        #[cfg(windows)]
+        assert!(std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", "New-Item -ItemType Junction -Path $env:TEST_LINK -Target $env:TEST_GAME -ErrorAction Stop | Out-Null"])
+            .env("TEST_LINK", &link).env("TEST_GAME", base.join("game")).status().unwrap().success());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(base.join("game"), &link).unwrap();
+        choose(&link.join("mods").join(FOLDER), &read_seen(&dir)[0], "A/a.dll").unwrap();
+        assert_eq!(read_first(&dir).len(), 1);
+        remove(&mods).unwrap();
+        assert_eq!(crate::own::saved_files(&mods).len(), 1);
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn adds_reads_chooses_and_removes_only_its_own_folder() {
@@ -244,6 +293,8 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert!(seen[0].needs_choice() && !seen[1].needs_choice());
         assert_eq!(seen[0].who[1], ("A mod/x.dll".to_string(), Does::TakesOver));
+        fs::write(dir.join("hooks_first.tmp"), "unfinished").unwrap();
+        fs::write(dir.join("hooks_seen.tmp"), "unfinished").unwrap();
         choose(&dir, &seen[0], "A mod/x.dll").unwrap();
         choose(&dir, &seen[0], "04-B/b.dll").unwrap();
         assert_eq!(fs::read_to_string(dir.join(FIRST)).unwrap(), "entryhook\t0x7100001000\tB/b.dll\n");
@@ -261,7 +312,10 @@ mod tests {
         fs::rename(&dir, mods.join("03-Fateloom hooks")).unwrap();
         fs::write(&dll, "two").unwrap();
         let dir = install(&mods, &dll).unwrap();
-        assert!(dir.ends_with("03-Fateloom hooks") && fs::read(dir.join("exefs").join(DLL)).unwrap() == b"two" && read_first(&dir).len() == 1);
+        let kept = crate::own::saved_files(&mods).join(" ");
+        assert!(kept.contains("03-Fateloom hooks") && kept.contains("old-0"));
+        fs::write(dir.join("hooks_seen.tmp"), "unfinished").unwrap();
+        assert!(dir.ends_with(FOLDER) && fs::read(dir.join("exefs").join(DLL)).unwrap() == b"two" && read_first(&dir).len() == 1);
         assert!(!is_off(&dir) && is_off(Path::new("m/_00-Fateloom hooks")));
         remove(&mods).unwrap();
         // someone else's folder of that name stays

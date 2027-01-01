@@ -16,6 +16,8 @@ pub struct Code {
     pub image_end: u64,
     /// `words` with what a rebuild moves blanked out (`plain`).
     plain: Vec<u32>,
+    /// Original rodata and data, for unwind boundaries and references into padding.
+    pub(crate) data_parts: Vec<Vec<u8>>,
     /// Where each four instructions in a row stand, made when first looked for.
     fours: OnceLock<Vec<(u32, u32)>>,
 }
@@ -78,7 +80,7 @@ fn plain(i: u32) -> u32 {
 impl Code {
     pub fn new(build: String, words: Vec<u32>) -> Code {
         let plain = words.iter().map(|i| plain(*i)).collect();
-        Code { build, words, parts: Vec::new(), image_end: 0, plain, fours: OnceLock::new() }
+        Code { build, words, parts: Vec::new(), image_end: 0, plain, data_parts: Vec::new(), fours: OnceLock::new() }
     }
 
     /// Reads `main`, stored plainly, with LZ4, or with ZBIC as in the player's own dump.
@@ -89,20 +91,24 @@ impl Code {
             return Err(e("not a game code file"));
         }
         let at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap()) as usize;
-        let (flags, from, size, stored) = (at(0xc), at(0x10), at(0x18), at(0x60));
-        let part = |n: usize| from.checked_add(n).and_then(|to| b.get(from..to)).ok_or_else(|| e("cut short"));
-        let text = if flags & 1 != 0 {
-            // more than LZ4 can pack; ZBIC can do more, but not for code
-            if size > stored.saturating_mul(256) {
-                return Err(e("not a game code file"));
+        let flags = at(0xc);
+        let segment = |i: usize| -> Result<Vec<u8>, String> {
+            let (from, size, stored) = (at(0x10 + 16 * i), at(0x18 + 16 * i), at(0x60 + 4 * i));
+            let part = |n: usize| from.checked_add(n).and_then(|to| b.get(from..to)).ok_or_else(|| e("cut short"));
+            let data = if flags & (1 << i) != 0 {
+                if size > stored.saturating_mul(256) || size > 1 << 30 {
+                    return Err(e("not a game code file"));
+                }
+                if flags & 0x80 != 0 { crate::zbic::unpack(part(stored)?, size) } else { lz4(part(stored)?, size) }.ok_or_else(|| e("damaged"))?
+            } else {
+                part(size)?.to_vec()
+            };
+            if flags & 0x80 != 0 && flags & (8 << i) != 0 && crate::zbic::sha256(&data) != b[0xa0 + i * 32..0xc0 + i * 32] {
+                return Err(e("damaged"));
             }
-            if flags & 0x80 != 0 { crate::zbic::unpack(part(stored)?, size) } else { lz4(part(stored)?, size) }.ok_or_else(|| e("damaged"))?
-        } else {
-            part(size)?.to_vec()
+            Ok(data)
         };
-        if flags & 0x80 != 0 && flags & 8 != 0 && crate::zbic::sha256(&text) != b[0xa0..0xc0] {
-            return Err(e("damaged"));
-        }
+        let text = segment(0)?;
         let build = b[0x40..0x60].iter().map(|c| format!("{c:02x}")).collect();
         let mut c = Code::new(build, text.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect());
         let parts: Vec<(u64, u64)> = (0..3).map(|i| (at(0x14 + 0x10 * i) as u64, at(0x18 + 0x10 * i) as u64)).collect();
@@ -111,6 +117,9 @@ impl Code {
             // yuzu nso.cpp LoadModule, fefw_build.py `nso_image_end`
             c.image_end = (parts[2].0 + parts[2].1 + at(0x3c) as u64).div_ceil(0x1000) * 0x1000;
             c.parts = parts;
+            if c.parts[1].1 != 0 {
+                c.data_parts = vec![segment(1)?, segment(2)?];
+            }
         }
         Ok(c)
     }
@@ -323,11 +332,20 @@ pub(crate) fn setting(game_dir: &Path, section: &str, key: &str) -> Option<Strin
     let t = ["ObeliskChamber.ini", "fefw.ini"].iter().find_map(|f| std::fs::read(game_dir.join(f)).ok())?;
     let (mut inside, mut found) = (false, None);
     for l in String::from_utf8_lossy(&t).trim_start_matches('\u{feff}').lines() {
-        let l = l.split([';', '#']).next().unwrap_or("").trim();
-        if let Some(s) = l.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+        // ObeliskChamber runtime/src/diag/config.cpp:199-234 and
+        // fefw-recomp config.cpp:151-186. A path may contain ; or #.
+        let l = l.trim();
+        if l.starts_with([';', '#']) { continue }
+        if let Some((s, _)) = l.strip_prefix('[').and_then(|l| l.split_once(']')) {
             inside = s.trim().eq_ignore_ascii_case(section);
         } else if let Some((_, v)) = l.split_once('=').filter(|(k, _)| inside && k.trim().eq_ignore_ascii_case(key)) {
-            found = Some(v.trim().trim_matches('"').to_string());
+            let value = if let Some(s) = v.trim_start().strip_prefix('"') {
+                s.split_once('"').map_or_else(|| s.trim(), |(quoted, _)| quoted)
+            } else {
+                let cut = v.match_indices([';', '#']).find(|(i, _)| v[..*i].ends_with([' ', '\t']));
+                v[..cut.map_or(v.len(), |(i, _)| i)].trim()
+            };
+            found = Some(value.to_string());
         }
     }
     found.filter(|v| !v.is_empty())
