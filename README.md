@@ -4,8 +4,9 @@
 
 **A mod merger for Fire Emblem: Fortune's Weave.**
 
-Fateloom compares mods with your own game files, combines table changes and helps you choose
-between conflicting changes to the same part of the game. Keep your original mods installed.
+Fateloom compares mods with your own game files and combines changes to data tables, text and menu layouts.
+When mods disagree, you can choose which changes to keep. Fateloom also checks code patches and can combine
+compatible DLL mods on Windows PC ports. Keep your original mods installed.
 Fateloom can temporarily rename replaced patch files and DLLs. Undo restores their names.
 
 ## Works with
