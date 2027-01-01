@@ -32,6 +32,20 @@ pub enum Kind {
     EmblemWeave,
 }
 
+/// fefw-recomp d1c7ce4 game-build/release/fefw_build.py:285-305 and dump_hashes.json:4-5.
+/// EmblemWeave 77351cc5 engine/fefw-recomp/tools/nso/prepare_exefs.py:28-41,87-93 and
+/// recomp/games/fefw/config.py:16-18. Revisit with each release. ObeliskChamber abade846
+/// recomp/games/fefw/config.py:19-22 lists both. Eden has no recomp build to check.
+pub fn supports(k: Kind, v: crate::version::Version) -> Option<bool> {
+    use crate::version::Version::{Base, Update};
+    match (k, v) {
+        (Kind::FefwRecomp | Kind::EmblemWeave, Update) => Some(false),
+        (Kind::Ryujinx, _) => None,
+        (_, Base | Update) => Some(true),
+        _ => None,
+    }
+}
+
 /// fefw-recomp and EmblemWeave share one mods-folder runtime.
 pub fn fefw_family() -> bool {
     fefw_kind(kind())
@@ -86,6 +100,27 @@ pub fn mod_depth() -> u32 {
 /// Fortune's Weave's title ID, public with every copy of the game (ObeliskChamber
 /// runtime/games/ObeliskChamber/ObeliskChamber_data.cpp).
 const TITLE_ID: &str = "04007EF01F8AE000";
+
+/// Emulator load/contents directories are per title. A GameData folder
+/// alone cannot identify the game and a patch-only install has none.
+pub fn game_mods(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case(TITLE_ID))
+        && !crate::code::find_mods(dir).is_empty()
+}
+
+#[cfg(test)]
+#[test]
+fn find_only_this_title_even_with_just_patches() {
+    let base = std::env::temp_dir().join(format!("find-title-{}", std::process::id()));
+    let game = base.join(TITLE_ID.to_lowercase());
+    let other = base.join("0123456789ABCDEF");
+    std::fs::create_dir_all(game.join("Patch/exefs")).unwrap();
+    std::fs::create_dir_all(other.join("Wrong/romfs/GameData")).unwrap();
+    assert!(game_mods(&game));
+    assert!(!game_mods(&other));
+    assert!(!game_mods(&base));
+    std::fs::remove_dir_all(base).unwrap();
+}
 
 /// A folder named by the ID of another game, or of one of this game's DLCs: the recomps read nothing below it as a mod of the game
 /// (runtime/src/services/common.cpp find_mods, in all three; ObeliskChamber lays a DLC's mods over that DLC's own files).

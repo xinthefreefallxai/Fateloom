@@ -231,10 +231,10 @@ impl Site {
 /// A mod's name without the number a launcher put before its folder to order it (`03-Better Shops/x.dll`: ObeliskChamber's
 /// mods.rs strip_order_prefix), so a new order keeps what is known about it. core/src/hookmod.rs has the same.
 fn stable(name: &str) -> String {
-    match name.as_bytes() {
-        [a, b, b'-', _, ..] if a.is_ascii_digit() && b.is_ascii_digit() => name[3..].to_string(),
-        _ => name.to_string(),
-    }
+    match name.split_once(['-', '_']) {
+        Some((n, rest)) if n.len() >= 2 && n.bytes().all(|d| d.is_ascii_digit()) && !rest.is_empty() => rest,
+        _ => name,
+    }.to_string()
 }
 
 /// A new hook of mod DLL number `mod_at` (in load order), called `mod_name`. The caller registers `call` with the runtime, passing
@@ -948,7 +948,7 @@ mod tests {
     }
     thread_local!(static LOG: Cell<u32> = const { Cell::new(0) });
     fn log(d: u32) {
-        LOG.set(LOG.get() * 10 + d);
+        LOG.set(LOG.get().wrapping_mul(10) + d);
     }
 
     #[test]

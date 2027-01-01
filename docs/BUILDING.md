@@ -6,6 +6,8 @@ You need Rust (stable, from https://rustup.rs). The repo is a Cargo workspace:
 |---|---|---|
 | `core/` | `fateloom` | the library and `fateloom-cli` |
 | `app/` | `fateloom-app` | `Fateloom` (the window app, egui) |
+| `dllhost/` | `fateloom-dllhost` | `fateloom_dllhost.dll`, the Windows host for One DLL mod |
+| `hooks/` | `fateloom-hooks` | `fateloom_hooks.dll`, the older Windows hook helper, no longer shipped |
 
 ```sh
 cargo test --release                      # all tests
@@ -27,8 +29,10 @@ sudo apt install gcc-mingw-w64-x86-64
 cargo build --release --target x86_64-pc-windows-gnu
 ```
 
-Keep `fateloom_hooks.dll` beside the programs: Fateloom copies it into the mods folder when the player adds the hook helper.
-Its Windows test needs the Windows target: `cargo test -p fateloom-hooks` on Windows, or under Wine from Linux with
+The Windows archive keeps `fateloom_dllhost.dll` beside the two programs. Leave it there when installing a local build.
+Fateloom copies `fateloom_dllhost.dll` into the merged DLL mod when you choose Make. The original mods must
+stay installed. Remove the old helper before doing this.
+The old helper's Windows test needs the Windows target: `cargo test -p fateloom-hooks` on Windows, or under Wine from Linux with
 `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine64 cargo test -p fateloom-hooks --target x86_64-pc-windows-gnu`.
 
 ## Linux

@@ -77,15 +77,69 @@ pub fn goes_on(w: u32) -> bool {
     !away && w >> 16 != 0
 }
 
+/// A register branch reached from ADD/SUB of two registers can index a
+/// table or a row of branches. Follow incoming edges back to the producer,
+/// including when the author split the calculation across padding gaps.
+pub(crate) fn switches(words: &std::collections::BTreeMap<u64, u32>) -> Vec<u64> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let branches: Vec<_> = words.iter().filter(|(_, w)| **w & 0xffff_fc1f == 0xd61f_0000).collect();
+    if branches.is_empty() { return Vec::new() }
+    let mut incoming = BTreeMap::<u64, Vec<u64>>::new();
+    for (&a, &w) in words {
+        if !calls(w) {
+            if let Some(t) = target(w, a) { incoming.entry(t).or_default().push(a); }
+        }
+    }
+    let writes = |v: u32, r| v & 31 == r && target(v, 0).is_none() && !calls(v)
+        && v & 0x3bc0_0000 != 0x3900_0000 && v != 0xd503_201f;
+    // A constant offset built with MOVZ and optional MOVK isn't an index.
+    let constant = |mut pc: u64, reg| {
+        for _ in 0..16 {
+            if incoming.contains_key(&pc) { return false }
+            pc = pc.wrapping_sub(4);
+            let Some(&w) = words.get(&pc) else { return false };
+            if !goes_on(w) || calls(w) { return false }
+            if writes(w, reg) && w & 0x7f80_0000 != 0x7280_0000 {
+                return w & 0x7f80_0000 == 0x5280_0000;
+            }
+        }
+        false
+    };
+    let mut out = Vec::new();
+    for (&at, &br) in branches {
+        let reg = br >> 5 & 31;
+        let mut seen = BTreeSet::new();
+        let mut todo = vec![at];
+        'search: while let Some(a) = todo.pop() {
+            if !seen.insert(a) { continue }
+            let prev = a.wrapping_sub(4);
+            let fall = words.get(&prev).filter(|w| goes_on(**w)).map(|_| &prev);
+            for &p in fall.into_iter().chain(incoming.get(&a).into_iter().flatten()) {
+                let w = words[&p];
+                if !writes(w, reg) {
+                    todo.push(p);
+                } else if matches!(w >> 24, 0x8b | 0xcb) && !constant(p, w >> 5 & 31) && !constant(p, w >> 16 & 31) {
+                    out.push(at);
+                    break 'search;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// bl and blr.
 pub fn calls(w: u32) -> bool {
     w >> 26 == 0x25 || w & 0xfe00_0000 == 0xd600_0000 && w >> 21 & 0xf == 1
 }
 
+pub(crate) fn known(w: u32) -> bool {
+    w >> 16 != 0 && yaxpeax_arm::armv8::a64::InstDecoder::default().decode(&mut U8Reader::new(&w.to_le_bytes())).is_ok()
+}
+
 /// What does the work of the instruction at `from` when it stands at `to`. None: it can't be moved.
 pub fn moved(w: u32, from: u64, to: u64) -> Option<Vec<u32>> {
-    let known = yaxpeax_arm::armv8::a64::InstDecoder::default().decode(&mut U8Reader::new(&w.to_le_bytes())).is_ok();
-    if !known || w >> 16 == 0 {
+    if !known(w) {
         return None;
     }
     if w & 0x7c00_0000 == 0x1400_0000 {

@@ -1,5 +1,5 @@
 //! Each mod's own copy of a data table, before the merge:
-//! - a table made from the game version before an update is brought over to the newer version (`bring_over`), so the merge does
+//! - when the player asks for it, a table from before an update is brought over to the newer version (`bring_over`), so the merge does
 //!   not take the older version's values for the mod's changes;
 //! - a mod's `romfs_ext/<path>.ips` is applied to the file it was made for (`apply_ips`), since its places in the file mean nothing
 //!   once rows move;
@@ -14,7 +14,7 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use crate::merge::{changed_rows, merge_sheets};
+use crate::merge::{find_change, merge_sheets};
 use crate::sheet::{Body, Col, Group, Row, Sheets, Val};
 use crate::table::Table;
 
@@ -110,12 +110,64 @@ fn says(r: &Row) -> u64 {
     h.finish()
 }
 
-fn same_shape(a: &Sheets, b: &Sheets) -> bool {
+pub(crate) fn same_shape(a: &Sheets, b: &Sheets) -> bool {
     a.sheets.len() == b.sheets.len() && a.sheets.iter().zip(&b.sheets).all(|(x, y)| x.same_layout(y))
 }
 
 /// Where the two game versions differ: how often `m` has it as the older one, and as the newer one.
-fn sides(old: &Sheets, new: &Sheets, m: &Sheets) -> (usize, usize) {
+pub(crate) fn sides(old: &Sheets, new: &Sheets, m: &Sheets, by_row: bool) -> (usize, usize) {
+    count_sides(old, new, m, by_row, !by_row)
+}
+
+/// For a verdict, absence is not a match. An edited anonymous row
+/// need not have come from either version, even when one is missing.
+pub(crate) fn matching_fields(old: &Sheets, new: &Sheets, m: &Sheets) -> (usize, usize) {
+    count_sides(old, new, m, false, false)
+}
+
+/// Only a hint for the player and a tie breaker for an explicit update.
+/// Never count a missing row as a vote for excluding a mod.
+pub(crate) fn clues(old: &Sheets, new: &Sheets, m: &Sheets) -> (usize, usize, &'static str) {
+    let (o, n) = matching_fields(old, new, m);
+    if o != n {
+        return (o, n, "column values");
+    }
+    let (mut counts, mut order) = ((0, 0), (0, 0));
+    for ((a, b), c) in old.sheets.iter().zip(&new.sheets).zip(&m.sheets) {
+        if a.body == b.body { continue }
+        if a.row_count() != b.row_count() {
+            counts.0 += usize::from(c.row_count() == a.row_count());
+            counts.1 += usize::from(c.row_count() == b.row_count());
+        } else if a.row_count() == c.row_count() {
+            for (((_, x), (_, y)), (_, z)) in rows(&a.body).into_iter().zip(rows(&b.body)).zip(rows(&c.body)) {
+                if !x.same(y) {
+                    order.0 += usize::from(z.same(x));
+                    order.1 += usize::from(z.same(y));
+                }
+            }
+        }
+    }
+    if counts.0 != counts.1 { (counts.0, counts.1, "row counts") } else { (order.0, order.1, "row order") }
+}
+
+// An older mod may have added as many rows as the update. A count alone
+// cannot justify silently replacing the game's additions with the mod's.
+fn check_additions(old: &Sheets, new: &Sheets, m: &Sheets) -> Result<(), String> {
+    for ((a, b), c) in old.sheets.iter().zip(&new.sheets).zip(&m.sheets) {
+        if a.row_count() >= b.row_count() || b.row_count() != c.row_count() { continue }
+        let old_rows = rows(&a.body);
+        let old_content: HashSet<_> = old_rows.iter().map(|(_, r)| says(r)).collect();
+        for ((key, added), (own_key, own)) in rows(&b.body).into_iter().zip(rows(&c.body)) {
+            if old_content.contains(&says(added)) || added.same(own) { continue }
+            if key != own_key || (key.is_none() && (0..added.fields()).filter(|&f| !added.field_eq(own, f)).count() > 1) {
+                return Err(format!("can't tell whether the extra rows in {} are the game's or the mod's. Get a mod for 1.2.0", b.name));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_sides(old: &Sheets, new: &Sheets, m: &Sheets, by_row: bool, count_absent: bool) -> (usize, usize) {
     let (mut o, mut n) = (0, 0);
     for ((so, sn), sm) in old.sheets.iter().zip(&new.sheets).zip(&m.sheets) {
         if so.body == sn.body {
@@ -138,11 +190,22 @@ fn sides(old: &Sheets, new: &Sheets, m: &Sheets) -> (usize, usize) {
         for k in keys {
             match (ko.get(k), kn.get(k), km.get(k)) {
                 (Some(Some(a)), Some(Some(b)), Some(Some(c))) if a.fields() == b.fields() && b.fields() == c.fields() => {
+                    if by_row {
+                        // One vote per untouched row. A single edit of many cells is still only one clue.
+                        if !a.same(b) {
+                            o += c.same(a) as usize;
+                            n += c.same(b) as usize;
+                        }
+                        continue;
+                    }
                     for f in (0..a.fields()).filter(|&f| !a.field_eq(b, f)) {
                         o += c.field_eq(a, f) as usize;
                         n += c.field_eq(b, f) as usize;
                     }
                 }
+                (Some(Some(a)), None, Some(Some(c))) if !count_absent => o += c.same(a) as usize,
+                (None, Some(Some(b)), Some(Some(c))) if !count_absent => n += c.same(b) as usize,
+                _ if !count_absent => {}
                 (Some(Some(_)), None, c) => if c.is_some() { o += 1 } else { n += 1 },
                 (None, Some(Some(_)), c) => if c.is_some() { n += 1 } else { o += 1 },
                 _ => {}
@@ -153,10 +216,10 @@ fn sides(old: &Sheets, new: &Sheets, m: &Sheets) -> (usize, usize) {
         };
         let (bo, bn, bm) = (bare(&ro), bare(&rn), bare(&rm));
         for r in bo.difference(&bn) {
-            if bm.contains(r) { o += 1 } else { n += 1 }
+            if bm.contains(r) { o += 1 } else if count_absent { n += 1 }
         }
         for r in bn.difference(&bo) {
-            if bm.contains(r) { n += 1 } else { o += 1 }
+            if bm.contains(r) { n += 1 } else if count_absent { o += 1 }
         }
         // a group's own numbers
         if let (Body::Groups(a), Body::Groups(b), Body::Groups(c)) = (&so.body, &sn.body, &sm.body) {
@@ -178,7 +241,7 @@ pub fn bring_over(old: &Table, new: &Table, m: &Table) -> Result<Option<Table>, 
     let (Ok(so), Ok(sn), Ok(sm)) = (Sheets::read(old), Sheets::read(new), Sheets::read(m)) else { return Ok(None) };
     // (other columns than the game's own now, and those of before: older whatever the rows say)
     let by_columns = same_shape(&sm, &so) && !same_shape(&sm, &sn);
-    let (o, n) = if by_columns { (1, 0) } else { sides(&so, &sn, &sm) };
+    let (o, n) = if by_columns { (1, 0) } else { sides(&so, &sn, &sm, false) };
     if o <= n {
         return Ok(None);
     }
@@ -278,17 +341,15 @@ impl<'a> Columns<'a> {
             if cols.len() == o.cols.len() && cols.iter().all(|c| matches!(c, Source::Same(_))) {
                 continue;
             }
-            for (a, b) in changed_rows(&o.body, &m.body)? {
-                for (k, col) in o.cols.iter().enumerate().filter(|&(k, _)| a.cells[k] != b.cells[k]) {
-                    let lost = match cols.iter().find(|c| matches!(c, Source::Same(x) | Source::Changed(x, _) if *x == k)) {
-                        Some(Source::Changed(_, became)) => became.get(&a.cells[k]) == became.get(&b.cells[k]),
-                        Some(_) => false,
-                        None => true,
-                    };
-                    if lost {
-                        return Err(format!("the update took out or changed the column {} of the sheet {}, which the mod changes", col.label(k), o.name));
-                    }
-                }
+            // the older columns that are not the same any more, with what their values became (None: taken out)
+            let gone: Vec<_> = (0..o.cols.len()).filter_map(|k| match cols.iter().find(|c| matches!(c, Source::Same(x) | Source::Changed(x, _) if *x == k)) {
+                Some(Source::Changed(_, became)) => Some((k, Some(became))),
+                Some(_) => None,
+                None => Some((k, None)),
+            }).collect();
+            let lost = |a: &Row, b: &Row| gone.iter().find(|(k, became)| a.cells[*k] != b.cells[*k] && became.map_or(true, |x| x.get(&a.cells[*k]) == x.get(&b.cells[*k]))).map(|(k, _)| *k);
+            if let Some((k, maybe)) = find_change(&o.body, &m.body, &lost)? {
+                return Err(format!("the update took out or changed the column {} of the sheet {}, which the mod {}", o.cols[k].label(k), o.name, if maybe { "may change" } else { "changes" }));
             }
         }
         Ok(())
@@ -336,8 +397,45 @@ fn keyed(b: &Body) -> HashMap<(Option<String>, String), Option<&Row>> {
     m
 }
 
+/// When the update only moved or inserted rows, the nth copy of a row
+/// maps to its nth copy in the update. Leave other edits and structural
+/// changes to the checked three-way merge. Never prune a row afterwards.
+fn align_moves(old: &mut Vec<Row>, new: &[Row], own: &mut Vec<Row>) -> Result<(), String> {
+    if old.len() > new.len() || old.len() != own.len() || old.is_empty() { return Ok(()) }
+    let mut positions: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (i, row) in old.iter().enumerate().rev() {
+        positions.entry(says(row)).or_default().push(i);
+    }
+    let mut order = Vec::new();
+    for (j, row) in new.iter().enumerate() {
+        if let Some(i) = positions.get_mut(&says(row)).and_then(Vec::pop) {
+            if !row.same(&old[i]) { return Err("can't identify a moved game row".into()) }
+            order.push((i, j));
+        }
+    }
+    if order.len() != old.len() || order.is_sorted() { return Ok(()) }
+    if old.iter().zip(own.iter()).any(|(a, b)| a.key != b.key || (!a.same(b) && positions.contains_key(&says(b)))) {
+        return Err("both the game and the mod moved rows. Get a mod for 1.2.0".into());
+    }
+    let mut updated = new.to_vec();
+    for (i, j) in order {
+        if !old[i].same(&own[i]) {
+            updated[j] = own[i].clone();
+            updated[j].line = new[j].line;
+        }
+    }
+    *own = updated;
+    *old = new.to_vec();
+    Ok(())
+}
+
 /// What `m` changed of `old`, put on `new`.
 fn put_on(so: &Sheets, sn: Sheets, sm: Sheets) -> Result<Table, String> {
+    put_on_in(so, sn, sm, &crate::order::Parts::default())
+}
+
+fn put_on_in(so: &Sheets, sn: Sheets, mut sm: Sheets, parts: &crate::order::Parts) -> Result<Table, String> {
+    parts.read_order(&mut sm);
     let wide;
     let (so, sm) = if same_shape(so, &sn) {
         (so, sm)
@@ -349,44 +447,50 @@ fn put_on(so: &Sheets, sn: Sheets, sm: Sheets) -> Result<Table, String> {
         c.loses(&sm)?;
         (&wide, sm2)
     };
-    // (the merge the copy goes into checks that the table it ends up in reads back the same)
-    let two = [sm, sn];
-    let (mut out, _) = merge_sheets(so, &two, &["the mod".into(), "the game's update".into()], &|_, _, _| None).map_err(|e| e.to_string())?;
-    let [sm, sn] = &two;
-    // a row the update moved and the mod changed or removed is in the merge as the mod's and, where it moved to, as the game's:
-    // the game's goes
-    for (i, s) in out.sheets.iter_mut().enumerate() {
-        if sm.sheets[i].body == so.sheets[i].body || sn.sheets[i].body == so.sheets[i].body {
-            continue;
-        }
-        let count = |b: &Body| -> HashMap<(Option<String>, u64), i64> {
-            let mut c = HashMap::new();
-            match b {
-                Body::Rows(r) => r.iter().for_each(|r| *c.entry((None, says(r))).or_insert(0) += 1),
-                Body::Groups(g) => g.iter().for_each(|g| g.rows.iter().for_each(|r| *c.entry((g.key.clone(), says(r))).or_insert(0) += 1)),
+    // Bring both older lists into the update's order first. The normal
+    // merge can then check the edits without treating a moved occurrence
+    // of a repeated row as a deletion followed by a new, unrelated row.
+    let (mut base, mut own) = (so.clone(), sm);
+    for ((a, b), c) in base.sheets.iter_mut().zip(&sn.sheets).zip(&mut own.sheets) {
+        if a.body == b.body || c.body == b.body { continue }
+        match (&mut a.body, &b.body, &mut c.body) {
+            (Body::Rows(x), Body::Rows(y), Body::Rows(z)) => align_moves(x, y, z)?,
+            (Body::Groups(x), Body::Groups(y), Body::Groups(z)) => {
+                if x.len() == y.len() && x.len() == z.len() {
+                    for ((i, j), k) in x.iter_mut().zip(y).zip(z) {
+                        if i.key == j.key && i.key == k.key {
+                            align_moves(&mut i.rows, &j.rows, &mut k.rows)?;
+                        }
+                    }
+                }
             }
-            c
-        };
-        let (co, cn, cm) = (count(&so.sheets[i].body), count(&sn.sheets[i].body), count(&sm.sheets[i].body));
-        let mut have = count(&s.body);
-        let mut keep = |g: &Option<String>, r: &Row| -> bool {
-            let k = (g.clone(), says(r));
-            let of = |c: &HashMap<(Option<String>, u64), i64>| c.get(&k).copied().unwrap_or(0);
-            let taken = of(&co) - of(&cm);
-            if taken <= 0 || of(&cn) == 0 || of(&have) <= (of(&cn) - taken).max(0) {
-                return true;
-            }
-            *have.get_mut(&k).unwrap() -= 1;
-            false
-        };
-        match &mut s.body {
-            Body::Rows(r) => r.retain(|r| keep(&None, r)),
-            Body::Groups(g) => g.iter_mut().for_each(|g| { let k = g.key.clone(); g.rows.retain(|r| keep(&k, r)) }),
+            _ => {}
         }
     }
+    let (mut out, clashes) = merge_sheets(&base, &[own, sn.clone()], &["the mod".into(), "the game's update".into()], &|_, _, _| None)
+        .map_err(|e| e.to_string())?;
+    parts.prepare(&sn, &mut out);
     let none = unknown();
     if let Some(s) = out.sheets.iter().find(|s| rows(&s.body).iter().any(|(_, r)| r.cells.contains(&none))) {
         return Err(format!("the update added a column to the sheet {}, and nobody knows its value for the mod's rows", s.name));
+    }
+    // (a choice between whole lists: the mod's would take the place of the update's rows. Where the update only moved some of the
+    // game's rows none is lost, and the mod's order is kept)
+    let holds = |s: &Sheets, name: &str| {
+        let list = |r: &[Row]| {
+            let mut l: Vec<u64> = r.iter().map(says).collect();
+            l.sort();
+            l
+        };
+        let mut l: Vec<_> = s.sheets.iter().filter(|x| x.name == name).flat_map(|x| match &x.body {
+            Body::Rows(r) => vec![(None, 0, 0, list(r))],
+            Body::Groups(g) => g.iter().map(|g| (g.key.clone(), g.f14, g.w28, list(&g.rows))).collect(),
+        }).collect();
+        l.sort();
+        l
+    };
+    if let Some(c) = clashes.iter().find(|c| c.what == "whole list" && holds(&base, &c.sheet) != holds(&sn, &c.sheet)) {
+        return Err(format!("the update and the mod both change the sheet {}, and its rows can't be told apart", c.sheet));
     }
     out.write()
 }
@@ -397,6 +501,10 @@ struct Fit {
     /// was given; rows changed): the less, the better it fits.
     bad: (usize, usize),
     table: Table,
+}
+
+pub(crate) fn score(ips: &[u8], bytes: &[u8]) -> Option<(usize, usize)> {
+    fit(ips, bytes).map(|f| f.bad)
 }
 
 fn fit(ips: &[u8], bytes: &[u8]) -> Option<Fit> {
@@ -435,23 +543,55 @@ pub struct Copy {
 /// `winner`: the mod whose file the game would run the patch on, when the patching mod has none: the patch may be an add-on to it.
 /// Err: why the copy can't be used.
 pub fn copy_of(own: Option<&Path>, ips: Option<&Path>, game: &[u8], old: Option<&[u8]>, winner: Option<(&str, &Path)>) -> Result<Copy, String> {
+    copy_with_reader(own, ips, game, old, winner, old.is_some(), old.is_some(), &crate::order::Parts::default(), &|p| fs::read(p).map_err(|e| format!("{}: {e}", p.display())))
+}
+
+/// Folder merges verify every read (including the winning copy used by an add-on)
+/// against the snapshot that will be recorded on disk.
+pub(crate) fn copy_with_reader(
+    own: Option<&Path>,
+    ips: Option<&Path>,
+    game: &[u8],
+    old: Option<&[u8]>,
+    winner: Option<(&str, &Path)>,
+    update_own: bool,
+    update_winner: bool,
+    parts: &crate::order::Parts,
+    read: &dyn Fn(&Path) -> Result<Vec<u8>, String>,
+) -> Result<Copy, String> {
     let table = |b: &[u8]| Table::read(b).map_err(|_| "a mod's copy is not a data table".to_string());
     let (new_t, old_t) = (table(game)?, old.and_then(|b| Table::read(b).ok()));
-    let patch = ips.map(|p| fs::read(p).map_err(|e| format!("{}: {e}", p.display()))).transpose()?;
-    let from_old = |t: Table| -> Result<Copy, String> {
-        let Some(o) = &old_t else { return Ok(Copy { table: t, older: false, unsure: None }) };
-        match bring_over(o, &new_t, &t) {
-            Ok(None) => Ok(Copy { table: t, older: false, unsure: None }),
-            Ok(Some(t)) => Ok(Copy { table: t, older: true, unsure: None }),
-            Err(e) => Err(format!("a mod's copy was made for the game version before the update and can't be brought over: {e}")),
+    let patch = ips.map(read).transpose()?;
+    // Decide on the unpatched source. An add-on can itself change the
+    // last distinguishing field, but cannot cancel the winner's update.
+    let from_old = |source: &[u8], t: Table| -> Result<Copy, String> {
+        let raw = || Copy { table: t.clone(), older: false, unsure: None };
+        let Some(o) = &old_t else { return Ok(raw()) };
+        let (so, sn, original) = (Sheets::read(o)?, Sheets::read(&new_t)?, Sheets::read(&table(source)?)?);
+        if !same_shape(&so, &original) {
+            return Ok(raw());
         }
+        if same_shape(&sn, &original) {
+            let (a, b, clue) = clues(&so, &sn, &original);
+            if b > a && clue == "row counts" {
+                check_additions(&so, &sn, &original)?;
+            }
+            if b > a || original == sn {
+                return Ok(raw());
+            }
+        }
+        // Even a tie can be a pure reorder. The player chose to bring
+        // this mod over. Transfer its edits relative to the old ordering.
+        let table = put_on_in(&so, sn, Sheets::read(&t)?,parts)?;
+        Ok(Copy { table, older: true, unsure: None })
     };
     if let Some(p) = own {
-        let b = fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?;
-        return from_old(table(&match &patch {
-            Some(i) => apply_ips(i, &b).unwrap_or(b),
-            None => b,
-        })?);
+        let b = read(p)?;
+        let t = match &patch {
+            Some(i) => table(&apply_ips(i, &b)?)?,
+            None => table(&b)?,
+        };
+        return from_old(&b, t);
     }
     let patch = patch.ok_or("no copy")?;
     // a patch alone: made for the game's file, for the one before the update, or as an add-on for the winning mod's
@@ -459,22 +599,25 @@ pub fn copy_of(own: Option<&Path>, ips: Option<&Path>, game: &[u8], old: Option<
     if let Some(f) = fit(&patch, game) {
         fits.push((f, "the game's own table".into(), false));
     }
-    if let (Some(b), Some(o)) = (old, &old_t) {
+    // The older original is a candidate only for a chosen patch.
+    // For an unchosen add-on we only need it to convert the winner.
+    if let (Some(b), Some(o)) = (old.filter(|_| update_own), &old_t) {
         if let Some(mut f) = fit(&patch, b) {
-            match Sheets::read(o).and_then(|so| put_on(&so, Sheets::read(&new_t)?, Sheets::read(&f.table)?)) {
+            match Sheets::read(o).and_then(|so| put_on_in(&so, Sheets::read(&new_t)?, Sheets::read(&f.table)?,parts)) {
                 Ok(t) => {
                     f.table = t;
-                    fits.push((f, "the table from before the update".into(), true));
+                    fits.insert(0, (f, "the table from before the update".into(), true));
                 }
-                Err(e) if fits.is_empty() => return Err(format!("it was made for the game version before the update and can't be brought over: {e}")),
+                Err(e) if fits.first().is_none_or(|g| f.bad <= g.0.bad) => return Err(format!("it was made for the game version before the update and can't be brought over: {e}")),
                 Err(_) => {}
             }
         }
     }
     if let Some((name, p)) = winner {
-        if let Some(f) = fs::read(p).ok().and_then(|b| fit(&patch, &b)) {
-            let c = from_old(f.table)?;
-            fits.push((Fit { bad: f.bad, table: c.table }, format!("{name}'s table"), c.older));
+        let bytes = read(p)?;
+        if let Some(f) = fit(&patch, &bytes) {
+            let t = if update_winner { from_old(&bytes, f.table)?.table } else { f.table };
+            fits.push((Fit { bad: f.bad, table: t }, format!("{name}'s table"), false));
         }
     }
     // the first of the best
@@ -498,7 +641,7 @@ pub fn copy_of(own: Option<&Path>, ips: Option<&Path>, game: &[u8], old: Option<
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sheet::tests::{row_keys, row_table, row_value};
 
@@ -571,14 +714,45 @@ mod tests {
         assert!(bring_over(&old, &new, &t(&[("a", 1), ("b", 20), ("c", 3), ("u", 8), ("v", 9)])).unwrap().is_none());
         // the update moves a row the mod changed: the mod's stays, once
         let new = t(&[("b", 2), ("c", 3), ("a", 1), ("u", 8)]);
-        let mut v = vals(&bring_over(&old, &new, &t(&[("a", 10), ("b", 2), ("c", 3)])).unwrap().unwrap());
-        v.sort();
-        assert_eq!(v, [2, 3, 8, 10]);
+        let v = vals(&bring_over(&old, &new, &t(&[("a", 10), ("b", 2), ("c", 3)])).unwrap().unwrap());
+        assert_eq!(v, [2, 3, 10, 8]);
         // the update adds a sheet: it comes along
         let two = table_of(&Sheets { extra: [0; 16], sheets: vec![sheet("S", vec![r3(None, "a", 1, &["a"]), r3(None, "b", 5, &["b"]), r3(None, "c", 3, &["c"])]), sheet("T", vec![r3(None, "a", 1, &[])])] });
         let got = Sheets::read(&bring_over(&old, &two, &t(&[("a", 10), ("b", 2), ("c", 3)])).unwrap().unwrap()).unwrap();
         assert_eq!(got.sheets[1], Sheets::read(&two).unwrap().sheets[1]);
         assert_eq!(vals(&table_of(&got)), [10, 5, 3]);
+    }
+
+    #[test]
+    fn edit_either_side_of_a_move_without_losing_an_earlier_identical_row() {
+        use crate::sheet::tests::{r3, sheet};
+        let rows = |v: &[u32]| Sheets { extra: [0; 16], sheets: vec![
+            sheet("S", v.iter().map(|&x| r3(None, "a", x, &[])).collect())
+        ] };
+        let old = rows(&[1, 2, 1, 3, 4]);
+        let new = rows(&[1, 2, 3, 1, 4]);
+        for (mine, expected) in [
+            ([1, 2, 9, 3, 4], [1, 2, 3, 9, 4]),
+            ([1, 2, 1, 9, 4], [1, 2, 9, 1, 4]),
+        ] {
+            let result = put_on(&old, new.clone(), rows(&mine)).unwrap();
+            assert_eq!(Sheets::read(&result).unwrap(), rows(&expected));
+        }
+    }
+
+    #[test]
+    fn already_updated_copy_editing_the_added_row_is_used_once() {
+        let old = row_table(&[(0, "A", 1), (0, "B", 2)]).write();
+        let new = row_table(&[(0, "A", 1), (0, "X", 3), (0, "B", 2)]).write();
+        let check = |key: &str| {
+            let mine = row_table(&[(0, "A", 1), (0, key, 9), (0, "B", 2)]).write();
+            copy_with_reader(Some(Path::new("M")), None, &new, Some(&old), None, true, false, &crate::order::Parts::default(), &|_| Ok(mine.clone()))
+        };
+        let got = check("X").unwrap();
+        assert!(!got.older);
+        assert_eq!(row_keys(&got.table), ["A", "X", "B"]);
+        assert_eq!(row_value(&got.table, 1), 9);
+        assert!(check("Y").is_err());
     }
 
     #[test]
@@ -665,6 +839,80 @@ mod tests {
         r.remove(1);
         assert!(bring(&m).unwrap_err().contains("nobody knows its value"));
         assert!(bring(&edit(&o, 1, num(1))).unwrap_err().contains("took out"));
+        // two rows that are alike, with one between: the first of them and that one changed, with rows added above or below. The
+        // change can look like one row taken out and another added, and is still seen
+        let twins = [r3(None, "r", 1, &["x"]), r3(None, "s", 1, &["x"]), r3(None, "r", 1, &["x"])];
+        let named = |p: &str, n: usize| (0..n).map(|i| r3(Some(&format!("{p}{i}")), "k", 1, &["x"])).collect::<Vec<_>>();
+        let game = [named("K", 50), twins.to_vec(), named("L", 49)].concat();
+        let o = of(game.clone());
+        let mut new = o.clone();
+        new.sheets[0].cols[1].name = Some("other".into());
+        let refused = |m: Vec<Row>, what: &str| {
+            let e = bring_over(&table_of(&o), &table_of(&new), &table_of(&of(m))).unwrap_err();
+            assert!(e.contains("took out or changed the column"), "{what}: {e}");
+        };
+        for n in [0, 1, 100, 4500] {
+            for below in [false, true] {
+                let mut m = game.clone();
+                (m[50].cells[1], m[51].cells[1]) = (num(77), num(78));
+                let at = if below { m.len() } else { 0 };
+                m.splice(at..at, named("N", n));
+                refused(m, &format!("{n} {below}"));
+                // the one between changed, and a copy of it with another list above or below it
+                let mut m = game.clone();
+                m[51].cells[1] = num(78);
+                m.insert(51 + below as usize, r3(None, "s", 1, &["y"]));
+                m.extend(named("N", n));
+                refused(m, &format!("copy {n} {below}"));
+            }
+        }
+        // (the same rows added and nothing changed)
+        let m = of([game.clone(), named("N", 4500)].concat());
+        assert!(bring_over(&table_of(&o), &table_of(&new), &table_of(&m)).unwrap().is_some());
+    }
+
+    #[test]
+    fn rows_that_cant_be_told_apart_never_replace_the_updates() {
+        use crate::sheet::tests::{r3, sheet, table_of};
+        let of = |v: Vec<Row>| table_of(&Sheets { extra: [0; 16], sheets: vec![sheet("S", v)] });
+        let game: Vec<Row> = (0..30).map(|i| r3(None, &format!("t{i}"), i, &["x"])).collect();
+        let mut new = game.clone();
+        new[3] = r3(None, "t3", 300, &["x"]);
+        new.push(r3(None, "the update's", 99, &["x"]));
+        // one row in two versions, and one row twice
+        let mut two = game.clone();
+        two[10] = r3(None, "t10", 11, &["x"]);
+        two.insert(11, r3(None, "t10", 12, &["x"]));
+        let mut twice = game.clone();
+        twice.insert(20, game[20].clone());
+        // (where the update only moved two rows, none of them can be lost)
+        let only_moved = |m: &[Row]| {
+            let twin = |v: &[Row]| [v, &game[5..6]].concat();
+            let mut new = twin(&game);
+            new.swap(5, 6);
+            put_on(&Sheets::read(&of(twin(&game))).unwrap(), Sheets::read(&of(new)).unwrap(), Sheets::read(&of(twin(m))).unwrap())
+        };
+        for m in [two, twice] {
+            assert_eq!(Sheets::read(&only_moved(&m).unwrap()).unwrap().sheets[0].row_count(), 32);
+            assert!(bring_over(&of(game.clone()), &of(new.clone()), &of(m)).unwrap_err().contains("can't be told apart"));
+        }
+        // (two rows the update put in each other's group are no such move)
+        let groups = |a: &[Row], b: &[Row]| {
+            let mut s = Sheets { extra: [0; 16], sheets: vec![sheet("S", Vec::new())] };
+            s.sheets[0].kind = 2;
+            s.sheets[0].body = Body::Groups([a, b].iter().zip(["G1", "G2"]).map(|(r, k)| Group { key: Some(k.into()), labelled: true, f14: 0, line: 0, w28: 0, rows: r.iter().map(|r| Row { gaps: vec![0; 4], ..r.clone() }).collect() }).collect());
+            s
+        };
+        let (g1, g2) = (&game[..10], &game[10..20]);
+        let (mut u1, mut u2) = (g1.to_vec(), g2.to_vec());
+        std::mem::swap(&mut u1[2], &mut u2[7]);
+        let twice = [&g1[..6], &g1[5..]].concat();
+        assert!(put_on(&groups(g1, g2), groups(&u1, &u2), groups(&twice, g2)).unwrap_err().contains("can't be told apart"));
+        // a row added beside another is no such case
+        let mut m = game.clone();
+        m.insert(20, r3(None, "mine", 7, &["z"]));
+        let t = bring_over(&of(game), &of(new), &of(m)).unwrap().unwrap();
+        assert_eq!(Sheets::read(&t).unwrap().sheets[0].row_count(), 32);
     }
 
     #[test]

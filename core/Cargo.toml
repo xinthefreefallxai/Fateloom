@@ -17,3 +17,8 @@ path = "src/main.rs"
 # ARM64 instructions as text (0BSD)
 yaxpeax-arch = { version = "0.3", default-features = false }
 yaxpeax-arm = { version = "0.3", default-features = false }
+# Inspect untrusted DLLs without mapping them and parse EmblemWeave manifests.
+object = { version = "0.37", default-features = false, features = ["read_core", "pe", "unaligned"] }
+serde_json = "1"
+# Read localized names from the game's compressed message files without native tools.
+ruzstd = "0.9.1"

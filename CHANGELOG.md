@@ -2,10 +2,63 @@
 
 ## Unreleased
 
-- Hook helper for the recomps: a small mod Fateloom can add to your mods folder, so that code mods hooking the same place in the
-  game all get their turn. Code and hooks shows what each mod does at a shared place and lets you choose who goes first when two
-  replace the same thing. Where the game only looks something up, two replacements both count: the one that changed
-  the result wins (for decimal results you pick). `fateloom-cli hooks` does the same from a terminal.
+Merging was reworked from the ground up. Read your mods again and press **Weave** once to replace a merge made by an older Fateloom.
+
+Game versions
+
+- Fateloom checks which game version each mod's tables and code were made for. A mod for the other version is named and left out.
+- A mod whose tables are known to be for your version needs no files of the other version. Fateloom asks for them only when it
+  can't tell.
+- With complete files of both versions you can choose, mod by mod, to update a mod's tables from 131072 to 1.2.0.
+- Fateloom warns when your game files look edited or don't match the version you play.
+
+Tables
+
+- All changed tables go into one mod folder, also the tables only one mod changes.
+- A row added in the middle no longer makes the rows after it count as changed. Different rows that two mods add at the same
+  place are both kept.
+- Tables the game loads in several parts are compared together, in the order the game uses them.
+- Mods that add thousands of rows to one table can be merged.
+- Looks keep their order, so conditions work as they do in the game. Fateloom names mods whose looks can apply over others.
+- Every written table is read back and compared with the game and with each mod. A merge that fails the check isn't saved.
+- One question covers changes that belong together and says what each answer gives you and what the other mod loses.
+
+Texts, menus and other files
+
+- Texts are merged one by one, in every language. Two mods that change the same text file both work, and you choose only where they
+  change the same text.
+- Menu layouts are merged screen by screen.
+- Texts and layouts made for the other game version are fitted to yours when you give both versions' files. Texts that a mod's older
+  file lacks no longer go missing in the game.
+- For models, textures, sound and map scripts you now choose which mod's files are used. A choice covers related files like a
+  sound bank and its index. Independent changes to different parts are kept and flagged for a check in play.
+- Saved choices follow a model when another mod is switched off. Text styles follow their names across game versions.
+
+Code mods
+
+- Jumps, addresses and data that point into moved code are followed, and the finished patches are checked again on their own.
+  When they can't be combined safely, Fateloom says why and writes nothing for them.
+- When a DLL hooks an instruction that a patch changes, only that change gives way. The rest of the patch mod stays, also
+  when its added code has leftover jumps. You can also let the patch win, now even when it calls code of its own: then only what
+  the DLL does at that place doesn't run. Not possible for EmblemWeave, nor where the recomp
+  would lose a comparison the game makes.
+- Where no side can win everywhere, Fateloom can suggest which mod's patches to leave out. It offers only choices it has checked.
+
+DLL mods (PC only)
+
+- New: **One DLL mod** combines DLL mods into one. Table edits are merged by value, and you choose the order when two mods change
+  the same function. Keep a copy of your saves. The originals stay installed, with `.fateloom-off` at the end of the DLL's name.
+
+Folders and window
+
+- Fateloom finds its own folders after a mod launcher renames, numbers or moves them, and says so when one is off, damaged or out of date.
+- Removing a merge restores the names of your mods' files. A stopped or interrupted change is finished or taken back the next time.
+- The window shows open questions first, checks new answers before you save them and lets you cancel reading.
+
+Earlier in this version
+
+- The hook helper of earlier test builds is gone, because it could stop some mods' hooks. **One DLL mod** takes its place, and
+  Fateloom removes the old helper for you when you ask it to.
 - From trying mods on GameBanana: mods made for 131072 that change AssetTable or Skill work with 1.2.0's new columns, mods that
   number their added groups in their own way are read, a mod that changes nearly every row can be merged, and two code mods that
   carry the same helper code can both be used.

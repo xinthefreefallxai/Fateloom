@@ -1,0 +1,17 @@
+[package]
+name = "fateloom-dllhost"
+description = "Experimental Windows x64 host for reviewed DLL mods"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fateloom = { path = "../core" }
+
+[build-dependencies]
+# Already in the workspace lockfile. C++ exceptions must be caught in C++.
+cc = "1"

@@ -1,198 +1,43 @@
-//! Fateloom: the window app of the Obelisk Chamber mod merger. It shows which installed mods clash, lets the player pick how
-//! each table conflict is settled, writes the merged mod (00-Merged) and reports what every code mod hooks. The work itself is
-//! the fateloom library (core/); this is only the window.
-
+//! Fateloom’s four player pages. Files and merge decisions stay on the worker.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod theme;
 mod work;
 
 use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2};
-use fateloom::movehook::Verdict;
-use fateloom::code::kind_words;
-use fateloom::clash::Clash;
-use fateloom::codefix::{self, State, Winner};
-use fateloom::folder::Outcome;
-use fateloom::hookmod::{Does, Together};
-use fateloom::host::Kind;
-use std::sync::mpsc::{channel, Receiver};
+use fateloom::{explain, version};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::JoinHandle;
 use theme::*;
-use work::{Choice, MergeResult, Picks, ScanResult, Settings};
+use work::{Action, Choice, Outcome, Picks, ScanResult, Settings};
 
 fn main() -> eframe::Result<()> {
+    theme::load_japanese();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo_256.png")).ok();
-    let mut viewport = egui::ViewportBuilder::default().with_title("Fateloom").with_inner_size([1180.0, 760.0]).with_min_inner_size([900.0, 560.0]);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Fateloom")
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([900.0, 560.0]);
     if let Some(i) = icon {
         viewport = viewport.with_icon(std::sync::Arc::new(i));
     }
-    let options = eframe::NativeOptions { viewport, ..Default::default() };
-    eframe::run_native("Fateloom", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+    eframe::run_native("Fateloom", options, Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx)))))
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Page {
     Overview,
     Mods,
     Tables,
     Code,
-}
-
-enum HelperAct {
-    Install,
-    Remove,
-    Choose(fateloom::hookmod::Place, String),
-    Both(fateloom::hookmod::Place, bool),
-}
-
-enum Done {
-    Scan(Result<ScanResult, String>),
-    Merge(Result<MergeResult, String>),
-    Remove(Result<String, String>),
-    Fix(Result<String, String>),
-}
-
-/// What the player asked for on the clash card.
-enum FixDo {
-    Pick(String, u64, Winner),
-    /// Two patches on one piece of code: where, and the mod ("" for no pick).
-    Over(Vec<(u64, (u64, String))>),
-    Write,
-    Remove,
-}
-
-struct App {
-    settings: Settings,
-    page: Page,
-    scan: Option<ScanResult>,
-    picks: Picks,
-    /// Picks changed since the last scan: the preview is out of date.
-    picks_dirty: bool,
-    /// Who wins where a mod's patch sits on another mod's hook.
-    code_picks: codefix::Picks,
-    /// The mods folder and program the picks were made for: picks never carry over to another folder.
-    picks_for: String,
-    busy: Option<&'static str>,
-    rx: Option<Receiver<Done>>,
-    status: Option<(bool, String)>,
-    confirm_remove: bool,
-    logo: egui::TextureHandle,
-    /// The "Where do you play?" group shown open: true = emulators, false = recomps.
-    emulator_open: bool,
-}
-
-impl App {
-    fn new(cc: &eframe::CreationContext) -> App {
-        theme::apply(&cc.egui_ctx);
-        let logo = {
-            let i = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo_256.png")).expect("logo");
-            let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
-            cc.egui_ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
-        };
-        let settings = Settings::load();
-        let mut app = App { settings, page: Page::Overview, scan: None, picks: Picks::new(), picks_dirty: false, code_picks: codefix::Picks::default(), picks_for: String::new(), busy: None, rx: None, status: None, confirm_remove: false, logo, emulator_open: false };
-        app.emulator_open = app.settings.host.is_emulator();
-        if app.settings.check().is_ok() {
-            app.start_scan(&cc.egui_ctx);
-        }
-        app
-    }
-
-    fn run(&mut self, ctx: &egui::Context, what: &'static str, f: impl FnOnce(Settings, Picks, codefix::Picks) -> Done + Send + 'static) {
-        if self.busy.is_some() {
-            return;
-        }
-        self.settings.save();
-        // picks never go along to another mods folder: the read answers with them
-        if self.picks_of() != self.picks_for {
-            self.code_picks.clear();
-        }
-        let (tx, rx) = channel();
-        let (s, p, k, c) = (self.settings.clone(), self.picks.clone(), self.code_picks.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(f(s, p, k));
-            c.request_repaint();
-        });
-        self.rx = Some(rx);
-        self.busy = Some(what);
-    }
-
-    fn picks_of(&self) -> String {
-        format!("{:?}|{}", self.settings.host, work::clean(&self.settings.mods))
-    }
-
-    fn start_scan(&mut self, ctx: &egui::Context) {
-        self.run(ctx, "Reading your mods...", |s, p, k| Done::Scan(work::scan(&s, &p, &k)));
-    }
-
-    fn poll(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.rx else { return };
-        let done = match rx.try_recv() {
-            Ok(d) => d,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            // the worker stopped without an answer (it crashed): say so, and let the player go on
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.rx = None;
-                self.busy = None;
-                self.status = Some((false, "Something went wrong while working on your mods. The merged mod may be left as it was or not finished: read your mods again to see. Please report it with the names of your mods.".into()));
-                return;
-            }
-        };
-        self.rx = None;
-        self.busy = None;
-        match done {
-            Done::Scan(Ok(r)) => {
-                let for_now = self.picks_of();
-                if for_now != self.picks_for {
-                    self.picks.clear();
-                    self.code_picks.clear();
-                    self.picks_for = for_now;
-                }
-                // the picks the merged mod was made with show as chosen until the player changes them
-                for sp in &r.saved_picks {
-                    self.picks.entry((sp.path.clone(), sp.sheet.clone(), sp.row.clone(), sp.what.clone())).or_insert(sp.choice.clone());
-                }
-                self.status = Some((true, format!("Read {} mods. {}", r.mods.iter().filter(|m| !m.merged_mod).count(), r.host_note).trim_end().to_string()));
-                {
-                    let mut all = r.code_picks.clone();
-                    all.extend(&self.code_picks);
-                    self.code_picks = all;
-                }
-                self.scan = Some(r);
-                self.picks_dirty = false;
-            }
-            Done::Scan(Err(e)) => self.status = Some((false, e)),
-            Done::Merge(Ok(m)) => {
-                let mut t = format!("Woven: {} wrote {} merged file(s).", self.settings.out_name(), m.report.written.len());
-                if m.captured {
-                    t += " Code mods' table edits were captured and woven in.";
-                }
-                if let Some(e) = &m.capture_error {
-                    t += &format!(" Code mods' edits could not be captured ({e}); the game runs them itself.");
-                }
-                match &m.code_fix {
-                    Ok(Some(what)) => t += &format!(" {what}"),
-                    Ok(None) => {}
-                    Err(e) => t += &format!(" The code patches could not be fixed: {e}"),
-                }
-                self.status = Some((m.capture_error.is_none() && m.code_fix.is_ok(), t));
-                self.start_scan(ctx);
-            }
-            Done::Merge(Err(e)) => self.status = Some((false, e)),
-            Done::Remove(r) | Done::Fix(r) => {
-                self.status = Some((r.is_ok(), r.unwrap_or_else(|e| e)));
-                self.start_scan(ctx);
-            }
-        }
-    }
-
-    fn mod_color(&self, name: &str) -> Color32 {
-        let base = name.trim_end_matches(" (DLL)");
-        let base = base.split('/').next().unwrap_or(base);
-        match &self.scan {
-            Some(s) => s.mods.iter().filter(|m| !m.merged_mod).position(|m| m.name == base || m.name.ends_with(&format!("/{base}"))).map(thread).unwrap_or(MUTED),
-            None => MUTED,
-        }
-    }
 }
 
 fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -209,108 +54,55 @@ fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 }
 
 fn thread_chip(ui: &mut egui::Ui, color: Color32, text: &str) {
-    Frame::new().fill(color.gamma_multiply(0.25)).stroke(Stroke::new(1.0_f32, color)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::symmetric(10, 3)).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
-            ui.painter().circle_filled(r.center(), 5.0, color);
-            ui.label(RichText::new(text).color(PARCH));
+    Frame::new()
+        .fill(color.gamma_multiply(0.25))
+        .stroke(Stroke::new(1.0_f32, color))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(10, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), egui::Sense::hover());
+                ui.painter().circle_filled(r.center(), 5.0, color);
+                ui.add(egui::Label::new(RichText::new(text).color(PARCH)).wrap());
+            });
         });
-    });
 }
 
 fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).font(egui::FontId::new(26.0, theme::heading())).color(GOLD));
+    ui.label(
+        RichText::new(text)
+            .font(egui::FontId::new(26.0, theme::heading()))
+            .color(GOLD),
+    );
 }
 
 fn subheading(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).font(egui::FontId::new(19.0, theme::bold())).color(PARCH));
-}
-
-fn stat(ui: &mut egui::Ui, n: usize, label: &str, color: Color32) {
-    Frame::new().fill(DEEP).corner_radius(CornerRadius::same(10)).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
-        ui.vertical(|ui| {
-            ui.label(RichText::new(n.to_string()).font(egui::FontId::new(30.0, theme::heading())).color(color));
-            ui.label(RichText::new(label).color(MUTED));
-        });
-    });
-}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll(ctx);
-
-        egui::SidePanel::left("nav").exact_width(230.0).frame(Frame::new().fill(DEEP).inner_margin(Margin::same(16))).show(ctx, |ui| {
-            ui.vertical_centered(|ui| {
-                ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(96.0)));
-                ui.label(RichText::new("Fateloom").font(egui::FontId::new(30.0, theme::heading())).color(PARCH));
-                ui.label(RichText::new("Weave your mods into one").color(GOLD));
-            });
-            ui.add_space(18.0);
-            let n_tables = self.scan.as_ref().map(|s| s.tables.files.len()).unwrap_or(0);
-            let n_code = self.scan.as_ref().map(|s| s.code_clashes()).unwrap_or(0);
-            let n_mods = self.scan.as_ref().map(|s| s.mods.iter().filter(|m| !m.merged_mod).count()).unwrap_or(0);
-            for (p, label, n) in [(Page::Overview, "Overview", None), (Page::Mods, "Threads (mods)", Some(n_mods)), (Page::Tables, "Data tables", Some(n_tables)), (Page::Code, "Code and hooks", Some(n_code))] {
-                let selected = self.page == p;
-                let text = match n {
-                    Some(n) if self.scan.is_some() => format!("{label}   {n}"),
-                    _ => label.to_string(),
-                };
-                let b = egui::Button::new(RichText::new(text).color(if selected { DEEP } else { PARCH })).fill(if selected { GOLD } else { Color32::TRANSPARENT }).min_size(Vec2::new(ui.available_width(), 36.0));
-                if ui.add(b).clicked() {
-                    self.page = p;
-                }
-            }
-            ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).color(MUTED).small());
-            });
-        });
-
-        egui::TopBottomPanel::bottom("status").frame(Frame::new().fill(DEEP).inner_margin(Margin::symmetric(16, 8))).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(b) = self.busy {
-                    ui.spinner();
-                    ui.label(RichText::new(b).color(GOLD));
-                } else if let Some((ok, t)) = &self.status {
-                    ui.label(RichText::new(t).color(if *ok { SAGE } else { CRIMSON }));
-                } else {
-                    ui.label(RichText::new("Choose your folders, then Read mods.").color(MUTED));
-                }
-            });
-        });
-
-        egui::CentralPanel::default().frame(Frame::new().fill(NIGHT).inner_margin(Margin::same(20))).show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.page {
-                Page::Overview => self.overview(ui, ctx),
-                Page::Mods => self.mods_page(ui),
-                Page::Tables => self.tables_page(ui, ctx),
-                Page::Code => self.code_page(ui),
-            });
-        });
-
-        if self.confirm_remove {
-            egui::Window::new(RichText::new("Remove the merged mod?").color(GOLD)).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.label(format!("This deletes {} from your mods folder. Your own mods are not touched, and the game goes back to using each mod's own files.", self.settings.out_name()));
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Remove").color(CRIMSON)).clicked() {
-                        self.confirm_remove = false;
-                        self.run(ctx, "Removing the merged mod...", |s, _, _| Done::Remove(work::remove(&s)));
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.confirm_remove = false;
-                    }
-                });
-            });
-        }
-    }
+    ui.label(
+        RichText::new(text)
+            .font(egui::FontId::new(19.0, theme::bold()))
+            .color(PARCH),
+    );
 }
 
 impl App {
-    fn folder_row(ui: &mut egui::Ui, label: &str, hint: &str, value: &mut String, pick_file: Option<(&str, &[&str])>) -> bool {
+    fn folder_row(
+        ui: &mut egui::Ui,
+        label: &str,
+        hint: &str,
+        value: &mut String,
+        pick_file: Option<(&str, &[&str])>,
+    ) -> bool {
         let mut changed = false;
         ui.label(RichText::new(label).color(PARCH));
         ui.horizontal(|ui| {
             let w = ui.available_width() - 110.0;
-            changed |= ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(w)).changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(value)
+                        .hint_text(RichText::new(hint).color(MUTED))
+                        .desired_width(w),
+                )
+                .changed();
             if ui.button("Browse...").clicked() {
                 let picked = match pick_file {
                     Some((_, [])) => rfd::FileDialog::new().pick_file(), // a file without an extension
@@ -325,805 +117,1396 @@ impl App {
         });
         changed
     }
+}
 
-    fn overview(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        heading(ui, "Overview");
-        ui.add_space(6.0);
-        card(ui, |ui| {
-            subheading(ui, "Where do you play?");
-            ui.horizontal(|ui| {
-                // Recomp opens the list of PC ports; Emulator is one choice (only Eden's Switch 2 forks run the game, all with
-                // the same mod rules)
-                let recomp_on = !self.settings.host.is_emulator();
-                let b = egui::Button::new(RichText::new("Recomp (PC port)").color(if recomp_on { GOLD } else { PARCH })).fill(if recomp_on { PANEL_HI } else { Color32::TRANSPARENT });
-                if ui.add(b).clicked() {
-                    self.emulator_open = false;
-                }
-                let emu_on = self.settings.host.is_emulator();
-                let b = egui::Button::new(RichText::new("Emulator").color(if emu_on { DEEP } else { PARCH })).fill(if emu_on { GOLD } else { PANEL_HI });
-                if ui.add_enabled(self.busy.is_none(), b).on_hover_text("Eden's Switch 2 forks: Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii and others").clicked() && !emu_on {
-                    self.emulator_open = true;
-                    // a PC port's exe and hook list mean nothing to the emulator
-                    self.settings.exe.clear();
-                    self.settings.sites.clear();
-                    self.settings.host = Choice::EdenFamily;
-                    self.scan = None;
-                }
-            });
-            if !self.emulator_open {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_space(14.0);
-                    for (c, name, what, _) in &work::RECOMPS {
-                        let on = self.settings.host == *c;
-                        let b = egui::Button::new(RichText::new(*name).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
-                        if ui.add_enabled(self.busy.is_none(), b).on_hover_text(*what).clicked() && !on {
-                            // ObeliskChamber.exe and fefw.exe (shared by fefw-recomp and EmblemWeave) don't carry over to the other
-                            if (self.settings.host == Choice::ObeliskChamber) != (*c == Choice::ObeliskChamber) {
-                                self.settings.exe.clear();
-                                self.settings.sites.clear();
-                            }
-                            self.settings.host = *c;
-                            self.scan = None;
-                        }
+enum Job {
+    Start,
+    Read,
+    Answer(work::Answer),
+    Find,
+    Import(PathBuf),
+    Write(Action),
+}
+struct Done {
+    settings: Settings,
+    picks: Picks,
+    scan: Option<ScanResult>,
+    status: Option<Outcome>,
+}
+
+impl Job {
+    fn perform(
+        self,
+        mut settings: Settings,
+        mut picks: Picks,
+        progress: std::sync::mpsc::Sender<String>,
+        mut shown: Option<ScanResult>,
+        cancel: Arc<AtomicBool>,
+    ) -> Done {
+        let cancelled = || cancel.load(Ordering::Relaxed);
+        let checking = |why: &str| {
+            let text = words(why);
+            let stop = if text.ends_with(['.', '?', '!']) { "" } else { "." };
+            let _ = progress.send(format!("{text}{stop} Checking the choices…"));
+        };
+        let mut answered = None;
+        let mut dropped = None;
+        let mut whole = None;
+        let mut earlier = None;
+        let mut status = None;
+        let mut scan = None;
+        let result = (|| -> Result<(), String> {
+            match self {
+                Self::Start => {
+                    settings = Settings::load();
+                    if settings.mods.is_empty() {
+                        return Ok(());
                     }
-                });
-            }
-            if self.settings.host.is_emulator() {
-                ui.label(RichText::new("Fortune's Weave is a Switch 2 game: only Eden's Switch 2 forks run it (Eglantine, Lichii, Fortune's Eden, Orchid, Fritchii...). Ryujinx and the Switch 1 emulators don't.").color(MUTED).small());
-            }
-            ui.label(RichText::new(match self.settings.host {
-                Choice::EdenFamily => "Your mods folder is the game's folder in the emulator's load folder: right-click the game, Open Mod Data Location. Mods you switch off in the game's Properties (Add-Ons) are left out. The first mod by name wins a file, so the merged mod is 00-Merged.",
-                Choice::FefwRecomp | Choice::EmblemWeave => "Your mods folder is the one fefw.ini names ([fs] mods, usually mods beside the game). Folders starting with - or _ are off. The last mod by name wins a file, so the merged mod is zz-Merged.",
-                Choice::ObeliskChamber => "Your mods folder is the one ObeliskChamber.ini names ([fs] mods). mod.ini switches count, and code mods' table edits can be woven in.",
-            }).color(MUTED).small());
-        });
-        ui.add_space(10.0);
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                subheading(ui, "Your folders");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.settings.host.is_emulator() {
-                        if ui.add_enabled(self.busy.is_none(), egui::Button::new("Find my mods folder")).on_hover_text("Looks in the emulator's usual folders for this game's mods").clicked() {
-                            let found = Settings::find_emulator_mods(self.settings.kind());
-                            match found.first() {
-                                Some(p) => {
-                                    self.settings.mods = p.display().to_string();
-                                    let more = if found.len() > 1 { format!(" ({} more found; Browse to pick another)", found.len() - 1) } else { String::new() };
-                                    self.status = Some((true, format!("Found {}{more}", p.display())));
+                }
+                Self::Import(path) => {
+                    settings.from_game_ini(&path)?;
+                    picks = Picks::default();
+                }
+                Self::Find => {
+                    let found = Settings::find_emulator_mods(settings.kind());
+                    if found.len() != 1 {
+                        return Err(format!(
+                            "Found {} matching folders. Use Browse to choose the one you play with.",
+                            found.len()
+                        ));
+                    }
+                    settings.mods = found[0].display().to_string();
+                    picks = Picks::default();
+                    if settings.romfs.is_empty() {
+                        return Ok(());
+                    }
+                }
+                Self::Write(action) => {
+                    if action == Action::Weave && shown.is_none() {
+                        return Err("Read your mods before weaving.".into());
+                    }
+                    let result = work::act_reviewed(&settings, &picks, action, shown.as_ref());
+                    if result.is_err() {
+                        whole = Some(picks.clone());
+                        dropped = work::drop_gone(&settings, &mut picks);
+                    }
+                    drop(shown.take());
+                    if result.as_ref().is_ok_and(|o| o.saved || action != Action::Weave) {
+                        match action {
+                            Action::Weave | Action::Remove => {
+                                picks.tables.clear();
+                                picks.code.clear();
+                                if action == Action::Remove {
+                                    picks.alternatives.clear();
                                 }
-                                None => self.status = Some((false, "No mods folder with this game's data mods found in the usual places; use Browse.".into())),
+                                picks.versions.clear();
                             }
-                        }
-                    } else if ui.button(if self.settings.host == Choice::ObeliskChamber { "Fill from ObeliskChamber.ini..." } else { "Fill from fefw.ini..." }).on_hover_text("Reads the game's mods folder and romfs from its settings file").clicked() {
-                        if let Some(p) = rfd::FileDialog::new().add_filter("settings", &["ini"]).pick_file() {
-                            match self.settings.from_game_ini(&p) {
-                                Ok(()) => self.status = Some((true, "Folders filled from the game's settings.".into())),
-                                Err(e) => self.status = Some((false, e)),
+                            Action::UndoCode => picks.clear_code(),
+                            Action::MakeDll => {
+                                picks.dlls = Default::default();
+                                picks.dlls_cleared = false;
+                                picks.reviewed = None
                             }
+                            _ => {}
                         }
                     }
-                });
-            });
-            let emu = self.settings.host.is_emulator();
-            Self::folder_row(ui, "Mods folder", if emu { "e.g. ...\\load\\<game's title id>" } else { "e.g. C:\\ObeliskChamber\\mods" }, &mut self.settings.mods, None);
-            Self::folder_row(ui, if emu { "Game romfs (right-click the game in the emulator: Dump RomFS)" } else { "Game romfs (from your dump)" }, "", &mut self.settings.romfs, None);
-            Self::folder_row(ui, "Update romfs (only for a dump of just the update's files; else leave empty)", "", &mut self.settings.romfs_patch, None);
-            Self::folder_row(ui, "Romfs of the game version before the update (optional; for mods made for that version)", "", &mut self.settings.romfs_older, None);
-            if !emu && self.settings.host != Choice::ObeliskChamber {
-                Self::folder_row(ui, "fefw.exe (to find the game's own hook list; optional)", "", &mut self.settings.exe, Some(("fefw.exe", &["exe"])));
-            }
-            if !emu {
-                Self::folder_row(ui, "The game's own hook list (a .sites file; optional, leave empty to find it beside the exe)", "", &mut self.settings.sites, Some(("hook list", &["sites"])));
-                Self::folder_row(ui, "Another game version's code file, \"main\" (optional: finds where hooks made for that version belong in yours)", "", &mut self.settings.other_code, Some(("main", &[])));
-            }
-            if self.settings.host == Choice::ObeliskChamber {
-                Self::folder_row(ui, "ObeliskChamber.exe (to weave code mods' table edits in, and to find its hook list; optional)", "", &mut self.settings.exe, Some(("ObeliskChamber.exe", &["exe"])));
-                ui.horizontal(|ui| {
-                    ui.label("When two mods have the same file:");
-                    ui.radio_value(&mut self.settings.last_wins, false, "first by name wins (default)");
-                    ui.radio_value(&mut self.settings.last_wins, true, "last wins (mod_priority = last)");
-                });
-            }
-            ui.add_space(4.0);
-            if ui.add_enabled(self.busy.is_none(), egui::Button::new(RichText::new("Read mods").color(DEEP)).fill(GOLD)).clicked() {
-                self.start_scan(ctx);
-            }
-        });
-        ui.add_space(10.0);
-        let Some(s) = &self.scan else {
-            card(ui, |ui| {
-                ui.label(RichText::new("Fateloom finds where your mods clash and weaves the data tables they share into one merged mod. Your own mods are never changed.").color(MUTED));
-            });
-            return;
-        };
-        let merged_files = s.tables.files.iter().filter(|f| matches!(f.outcome, Outcome::Merged { .. })).count();
-        let whole = s.tables.files.len() - merged_files;
-        let conflicts: usize = s.tables.files.iter().map(|f| match &f.outcome { Outcome::Merged { conflicts } => conflicts.len(), _ => 0 }).sum();
-        let code_clash = s.code_clashes();
-        card(ui, |ui| {
-            subheading(ui, "What Fateloom found");
-            ui.horizontal_wrapped(|ui| {
-                stat(ui, s.mods.iter().filter(|m| !m.merged_mod).count(), "mods", PARCH);
-                stat(ui, merged_files, "tables to weave", TEAL);
-                stat(ui, conflicts, "places mods disagree", if conflicts > 0 { GOLD } else { SAGE });
-                stat(ui, whole, "files that can't be merged", if whole > 0 { GOLD } else { SAGE });
-                stat(ui, code_clash, "code clashes", if code_clash > 0 { CRIMSON } else { SAGE });
-            });
-            if !s.tables.kept_live.is_empty() {
-                ui.label(RichText::new(format!("{} code mod edit(s) are left to the game (see Data tables).", s.tables.kept_live.len())).color(MUTED));
-            }
-        });
-        ui.add_space(10.0);
-        let out = self.settings.out_name();
-        let (state, color) = match &s.merged {
-            None => (format!("No merged mod yet. Weaving writes {out} into your mods folder."), MUTED),
-            Some(None) => (format!("{out} is up to date with your mods."), SAGE),
-            Some(Some(why)) => (format!("{out} is out of date: {why}. Weave again so it matches your mods."), GOLD),
-        };
-        let mut do_merge = false;
-        let mut do_remove = false;
-        card(ui, |ui| {
-            subheading(ui, "The merged mod");
-            ui.label(RichText::new(state).color(color));
-            if !s.ahead.is_empty() {
-                let one = s.ahead.len() == 1;
-                let (pos, fix) = if self.settings.last_wins() {
-                    ("after", "before it (for example, take off a leading 'zz', '~' or a letter outside A-Z)")
-                } else {
-                    ("ahead of", "after it (for example, take off a leading space, '!', '(' or '0')")
-                };
-                ui.label(RichText::new(format!(
-                    "{} {} {pos} {out} by name, so {} own copies of a merged file would win over it. Rename {} so {} {fix}.",
-                    s.ahead.join(", "),
-                    if one { "sorts" } else { "sort" },
-                    if one { "its" } else { "their" },
-                    if one { "it" } else { "them" },
-                    if one { "it sorts" } else { "they sort" }
-                )).color(CRIMSON));
-            }
-            if self.settings.kind() == Kind::ObeliskChamber && self.settings.obelisk_exe() {
-                ui.label(RichText::new("Weaving starts the game once without a window to record code mods' table edits (up to 2 minutes).").color(MUTED).small());
-            }
-            ui.horizontal(|ui| {
-                let label = if s.merged.is_some() { "Weave again" } else { "Weave" };
-                // code mods' table edits are only known after the game records them, so weaving can find clashes the preview can't
-                let record_first = s.code_wants_tables && !s.capture_used;
-                do_merge = ui.add_enabled(self.busy.is_none() && (merged_files > 0 || record_first), egui::Button::new(RichText::new(label).color(DEEP)).fill(GOLD)).clicked();
-                if merged_files == 0 && record_first {
-                    ui.label(RichText::new("No clash found in data mods yet. Code mods' table edits are only known once weaving records them.").color(MUTED));
-                } else if merged_files == 0 {
-                    ui.label(RichText::new("No table needs weaving.").color(MUTED));
+                    status = Some(result.unwrap_or_else(|message| Outcome {
+                        saved: false,
+                        complete: false,
+                        message,
+                    }));
                 }
-                if s.merged.is_some() {
-                    do_remove = ui.add_enabled(self.busy.is_none(), egui::Button::new("Remove merged mod")).clicked();
-                }
-            });
-        });
-        if do_merge {
-            self.run(ctx, "Weaving...", |s, p, k| Done::Merge(work::merge(&s, &p, &k)));
-        }
-        if do_remove {
-            self.confirm_remove = true;
-        }
-    }
-
-    fn mods_page(&mut self, ui: &mut egui::Ui) {
-        heading(ui, "Threads");
-        ui.label(RichText::new("Every installed mod, in the order the game loads them, with its thread colour.").color(MUTED));
-        let Some(s) = &self.scan else { return };
-        let off_where = match self.settings.host {
-            Choice::ObeliskChamber => "switched off in mod.ini",
-            Choice::EdenFamily => "switched off in the emulator",
-            _ => "switched off",
-        };
-        let mut i = 0;
-        for m in &s.mods {
-            // The merged mod is not a thread of its own; it keeps gold so the mods' colours don't shift once it exists.
-            let color = if m.merged_mod { GOLD } else { i += 1; thread(i - 1) };
-            card(ui, |ui| {
-                ui.horizontal(|ui| {
-                    thread_chip(ui, color, &m.name);
-                    if m.merged_mod {
-                        ui.label(RichText::new("merged mod").color(GOLD));
+                Self::Answer(answer) => {
+                    if matches!(answer, work::Answer::Code) {
+                        earlier = shown.as_ref().and_then(|old| old.patches.as_ref().ok()).map(|p| p.before());
                     }
-                });
-                let mut parts = Vec::new();
-                if m.has_romfs {
-                    parts.push(format!("data files{}", if m.romfs_on { String::new() } else { format!(" ({off_where})") }));
-                }
-                if !m.dlls.is_empty() {
-                    parts.push(format!("code: {}{}", m.dlls.join(", "), if m.exefs_on { String::new() } else { format!(" ({off_where})") }));
-                }
-                if m.hooks > 0 {
-                    parts.push(format!("{} hook(s)", m.hooks));
-                }
-                ui.label(RichText::new(if parts.is_empty() { "nothing Fateloom reads".into() } else { parts.join("  ·  ") }).color(MUTED));
-            });
-        }
-    }
-
-    fn tables_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        heading(ui, "Data tables");
-        ui.label(RichText::new("Tables two or more mods change. Every change only one mod makes is kept, and so is every row a mod adds. Where mods change the same value in different ways, choose whose version is used. For rows without a name of their own (like AssetTable's) you can also keep every version: the winning mod's goes lowest, where the game looks last and it wins.").color(MUTED));
-        if self.picks_dirty {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Your choices changed: the preview below is from before them.").color(GOLD));
-                if ui.add_enabled(self.busy.is_none(), egui::Button::new("Update preview")).clicked() {
-                    self.start_scan(ctx);
-                }
-            });
-        }
-        let Some(s) = &self.scan else { return };
-        if s.tables.files.is_empty() {
-            card(ui, |ui| {
-                ui.label(RichText::new("No file is in two or more mods. Nothing to weave.").color(SAGE));
-            });
-        }
-        let mut changes: Vec<((String, String, String, String), String)> = Vec::new();
-        for f in &s.tables.files {
-            card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    subheading(ui, &f.path);
-                    for m in &f.mods {
-                        thread_chip(ui, self.mod_color(m), m);
-                    }
-                });
-                match &f.outcome {
-                    Outcome::Removed { by } => {
-                        ui.label(RichText::new(format!("{} takes this file out of the game, so nobody's copy of it is used. To keep the file, switch that mod off.", by.join(" and "))).color(CRIMSON));
-                    }
-                    Outcome::WholeFile { why, used } => {
-                        ui.label(RichText::new(format!("Can't be merged ({why}): {used}'s copy is used.")).color(GOLD));
-                    }
-                    Outcome::Merged { conflicts } => {
-                        if conflicts.is_empty() {
-                            ui.label(RichText::new("Woven without conflicts: every mod's changes are kept.").color(SAGE));
-                        }
-                        let older: Vec<&str> = s.tables.older.iter().filter(|(_, p)| *p == f.path).map(|(m, _)| m.as_str()).collect();
-                        if !older.is_empty() {
-                            ui.label(RichText::new(format!("Made for the game version before the update: {}. Only the mod's own changes are used, so the update's other changes stay. Where both changed the same value, the mod's is used.", older.join(", "))).color(MUTED));
-                        }
-                        for c in conflicts {
-                            let key = (f.path.clone(), c.sheet.clone(), c.row.clone(), c.what.clone());
-                            // a pick for a mod that is not in this conflict now (switched off) shows as not chosen
-                            let cur = self.picks.get(&key).cloned().filter(|p| c.options.contains(p));
-                            ui.add_space(4.0);
-                            Frame::new().fill(DEEP).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(format!("{}  ·  {}", c.sheet, c.row)).font(egui::FontId::new(17.0, theme::bold())));
-                                let what = match c.what.as_str() {
-                                    "whole row" => "one mod removes this row, another changes it".to_string(),
-                                    "added row" => "mods add a row with this name in different ways".to_string(),
-                                    w => format!("{w}: changed in different ways"),
-                                };
-                                ui.label(RichText::new(what).color(MUTED));
-                                ui.horizontal_wrapped(|ui| {
-                                    for (i, opt) in c.options.iter().enumerate() {
-                                        let label = match c.values.get(i).filter(|v| !v.is_empty()) {
-                                            Some(v) => {
-                                                let v: String = if v.chars().count() > 40 { v.chars().take(39).chain(std::iter::once('…')).collect() } else { v.clone() };
-                                                format!("{opt}: {v}")
-                                            }
-                                            None => opt.clone(),
-                                        };
-                                        let on = cur.as_deref() == Some(opt.as_str()) || (cur.is_none() && i == 0);
-                                        let b = egui::Button::new(RichText::new(label).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI });
-                                        if ui.add(b).clicked() && !on {
-                                            changes.push((key.clone(), opt.clone()));
-                                        }
-                                    }
-                                    if cur.is_none() {
-                                        ui.label(RichText::new(format!("(not chosen yet: {} wins)", c.options[0])).color(MUTED).small());
-                                    }
-                                });
-                            });
-                        }
+                    answered = shown
+                        .take()
+                        .and_then(|old| old.answer(&settings, &mut picks, answer, &checking, &cancelled));
+                    if answered.is_none() {
+                        whole = Some(picks.clone());
+                        dropped = work::drop_gone(&settings, &mut picks);
                     }
                 }
-            });
-        }
-        if !s.tables.notes.is_empty() {
-            card(ui, |ui| {
-                subheading(ui, "Good to know");
-                for n in &s.tables.notes {
-                    ui.label(RichText::new(n).color(MUTED));
-                }
-            });
-        }
-        if !s.tables.kept_live.is_empty() {
-            card(ui, |ui| {
-                subheading(ui, "Left to the game");
-                ui.label(RichText::new("These code mods' edits are not woven in: the game runs them itself at each start, on top of the merged file.").color(MUTED));
-                for (m, f, why) in &s.tables.kept_live {
-                    ui.horizontal_wrapped(|ui| {
-                        thread_chip(ui, self.mod_color(m), m);
-                        ui.label(format!("{f}: {why}"));
-                    });
-                }
-            });
-        }
-        if self.settings.kind() == Kind::ObeliskChamber && !s.capture_used && !s.code_scan.dlls.is_empty() {
-            ui.label(RichText::new("Code mods' table edits are not in this preview: set ObeliskChamber.exe on the Overview and Weave to record them.").color(MUTED).small());
-        }
-        for (k, p) in changes {
-            self.picks.insert(k, p);
-            self.picks_dirty = true;
-        }
-    }
-
-    /// Mods whose patches sit on another mod's hook: both changes side by side, with a pick for each spot.
-    fn fix_card(&self, ui: &mut egui::Ui, s: &ScanResult) -> Option<FixDo> {
-        subheading(ui, "Two mods change the same spot");
-        let state = match &s.fix_state {
-            Ok(v) => *v,
-            Err(e) => {
-                ui.label(RichText::new(e).color(CRIMSON));
-                return ui.add_enabled(self.busy.is_none(), egui::Button::new("Take the copies away")).clicked().then_some(FixDo::Remove);
-            }
-        };
-        let mut out = None;
-        let idle = self.busy.is_none();
-        if !s.plan.fixes.is_empty() || !s.plan.clashes.is_empty() {
-            ui.label(RichText::new("Pick who wins at each spot. Everything else both mods change is kept.").color(MUTED));
-        }
-        for f in &s.plan.fixes {
-            if f.joined {
-                ui.add_space(6.0);
-                ui.label(format!("{} has two patch files that add the same code, which stops Set up. Fateloom puts them in one, so there is nothing to pick.", f.mod_name));
-            }
-            if let Some(m) = f.moved.as_ref().filter(|m| m.from != m.to || m.same) {
-                ui.add_space(6.0);
-                if m.same {
-                    ui.label(format!("{} and {} both add the same piece of code. Fateloom uses it once, so there is nothing to pick.", f.mod_name, m.with));
-                } else {
-                    ui.label(format!("{} and {} both add code of their own in the same free space. Fateloom moves {0}'s out of the way, so there is nothing to pick.", f.mod_name, m.with));
+                Self::Read => {
+                    whole = Some(picks.clone());
+                    dropped = work::drop_gone(&settings, &mut picks);
                 }
             }
-            for (a, x) in &f.spots {
-                let hooks = x.hooks.iter().cloned().collect::<Vec<_>>().join(" and ");
-                let view = s.code_views.get(&(f.mod_name.clone(), *a));
-                ui.add_space(6.0);
-                ui.label(RichText::new(format!("0x{a:x}")).monospace().color(GOLD));
-                let (game, patched): (Vec<_>, Vec<_>) = view.iter().flat_map(|v| &v.lines).map(|(at, own, now)| {
-                    let own = own.clone().unwrap_or_else(|| "(not known)".into());
-                    ((at == a, own.clone(), false), (at == a, now.clone().unwrap_or(own), now.is_some()))
-                }).unzip();
-                ui.columns(2, |c| {
-                    let mut side = |ui: &mut egui::Ui, name: &str, w: Winner, lines: &[(bool, String, bool)], extra: &dyn Fn(&mut egui::Ui)| {
-                        let wins = x.winner == Some(w) && f.blocked.is_none();
-                        Frame::new().fill(DEEP).stroke(Stroke::new(if wins { 2.0_f32 } else { 1.0 }, if wins { GOLD } else { PANEL_HI })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            thread_chip(ui, self.mod_color(name), name);
-                            let r = ui.add_enabled(idle && x.can(w) && f.blocked.is_none(), egui::RadioButton::new(wins && x.pick.is_none_or(|p| p == w), if wins { "Wins here" } else { "Let this one win" }));
-                            if r.clicked() && x.pick != Some(w) {
-                                out = Some(FixDo::Pick(f.mod_name.clone(), *a, w));
-                            }
-                            extra(ui);
-                            for (here, t, new) in lines {
-                                let color = if *new { TEAL } else if *here { PARCH } else { MUTED };
-                                ui.label(RichText::new(format!("{} {t}", if *here { ">" } else { " " })).monospace().size(12.0).color(color));
-                            }
-                        });
-                    };
-                    side(&mut c[0], &hooks, Winner::Hook, &game, &|ui| {
-                        for t in s.code.code_mods.iter().filter(|m| x.hooks.contains(&m.name)).flat_map(|m| m.hooks.iter().filter(|h| h.addr == *a)) {
-                            ui.label(RichText::new(format!("At the marked line, it {}.", kind_words(&t.kind))).small());
-                            ui.label(RichText::new(if t.note.is_empty() { "The mod doesn't say what for." } else { &t.note }).italics().small());
-                        }
-                        if let Some(why) = &x.no_hook {
-                            ui.label(RichText::new(format!("Can't win: {why}.")).color(GOLD).small());
-                        }
-                    });
-                    side(&mut c[1], &f.mod_name, Winner::Patch, &patched, &|ui| {
-                        ui.label(RichText::new("Changes the coloured lines of the game's code.").small());
-                        if x.pick == Some(Winner::Patch) && x.no_patch.is_some() {
-                            ui.label(RichText::new("You picked this one. Nothing is written until it can win again or you pick the other.").color(CRIMSON).small());
-                        }
-                        if let Some(why) = &x.no_patch {
-                            ui.label(RichText::new(format!("Can't win: {why}.")).color(GOLD).small());
-                        }
-                        if let Some(v) = view.filter(|v| !v.added.is_empty()) {
-                            egui::CollapsingHeader::new(RichText::new("Code it added and runs from here").small()).id_salt((&f.mod_name, a)).show(ui, |ui| {
-                                for (_, t) in &v.added {
-                                    ui.label(RichText::new(t).monospace().size(12.0).color(TEAL));
-                                }
-                            });
-                        }
-                    });
-                });
+            if let Some(o) = status.as_ref().filter(|o| !o.complete) {
+                let _ = progress.send(o.message.clone());
             }
-            let (text, color) = match &f.blocked {
-                Some(why) => (format!("Fateloom can't merge {}'s code patches: {why}. {}.", f.mod_name, fateloom::host::when_not_fixed(&f.mod_name)), CRIMSON),
-                None if f.nothing_left && !fateloom::host::switches_files_off() => (format!("This is all {}'s code patches change, so there is nothing else of it to keep.", f.mod_name), SAGE),
-                None if state == State::Current => (format!("Merged: Fateloom's copy of {}'s code patches is used.", f.mod_name), SAGE),
-                None => (format!("{} is not merged yet. {}.", f.mod_name, fateloom::host::when_not_fixed(&f.mod_name)), GOLD),
+            let mut read = match answered {
+                Some(read) => read,
+                None => work::read(&settings, &picks, &checking, &cancelled, &|stage| {
+                    let _ = progress.send(stage);
+                })?,
             };
-            ui.label(RichText::new(text).color(color));
-        }
-        if let Some(p) = self.clash_list(ui, s, state) {
-            out = Some(p);
-        }
-        match state {
-            State::Needed => {
-                if ui.add_enabled(idle, egui::Button::new(RichText::new("Merge with these picks").color(DEEP)).fill(GOLD)).clicked() {
-                    out = Some(FixDo::Write);
-                }
+            if cancelled() {
+                return Err("Read cancelled.".into());
             }
-            State::Outdated => {
-                ui.label(RichText::new("Your mods or picks changed since Fateloom made its copies.").color(GOLD));
-                if ui.add_enabled(idle, egui::Button::new(RichText::new("Update the copies").color(DEEP)).fill(GOLD)).clicked() {
-                    out = Some(FixDo::Write);
-                }
-            }
-            State::Current | State::None => {}
-        }
-        if matches!(state, State::Current | State::Outdated) && ui.add_enabled(idle, egui::Button::new("Take the copies away")).clicked() {
-            out = Some(FixDo::Remove);
-        }
-        if state != State::None {
-            let how = if fateloom::host::switches_files_off() {
-                format!("Merging switches the patch files it replaces off, by adding \"{}\" to their names. What is in them doesn't change, and \"Take the copies away\" switches them on again. {}", codefix::OFF, fateloom::host::after_code_change())
-            } else {
-                "Your mods' own files are not changed. Afterwards run ObeliskChamber's Set up (Rebuild the game code), and it may name an original as left out: with a copy in place, that is expected.".into()
-            };
-            ui.label(RichText::new(format!("{how} Play a little with both to see that they get along.")).color(MUTED).small());
-        }
-        out
-    }
-
-    /// Pieces of code or data two mods' patches change, with a pick for each.
-    fn clash_list(&self, ui: &mut egui::Ui, s: &ScanResult, state: State) -> Option<FixDo> {
-        let mut out = None;
-        let idle = self.busy.is_none();
-        if let Some(why) = &s.plan.unseen {
-            ui.label(RichText::new(format!("Two mods' code patches overlap, but Fateloom couldn't compare them: {why}.")).color(GOLD));
-        }
-        let all = &s.plan.clashes;
-        // one mod for all of its places at once: a mod's changes often need each other
-        let mut groups: Vec<(&Vec<String>, usize)> = Vec::new();
-        for c in all {
-            match groups.iter_mut().find(|g| *g.0 == c.mods) {
-                Some(g) => g.1 += 1,
-                None => groups.push((&c.mods, 1)),
-            }
-        }
-        for (mods, n) in &groups {
-            ui.add_space(6.0);
-            ui.label(format!("{} change the same code in {n} place{}.", mods.join(" and "), if *n == 1 { "" } else { "s" }));
-            if *n > 1 {
-                ui.label(RichText::new("One mod's changes often need each other, so letting the same mod win everywhere is the safer pick.").color(MUTED).small());
-                ui.horizontal_wrapped(|ui| {
-                    for m in *mods {
-                        if ui.add_enabled(idle, egui::Button::new(format!("{m} wins everywhere"))).clicked() {
-                            out = Some(FixDo::Over(all.iter().filter(|c| c.mods == **mods && !c.no.contains_key(m)).map(|c| (c.at, (c.end, m.clone()))).collect()));
-                        }
+            // The quick answer takes a refused click back by itself. After a
+            // full read there is only the answer from before the click.
+            if let Some((old, worked)) = &earlier {
+                if read.patches.as_ref().is_ok_and(|p| p.refuses(old, *worked)) {
+                    picks.code = old.clone();
+                    work::drop_gone(&settings, &mut picks);
+                    read = work::read(&settings, &picks, &checking, &cancelled, &|_| {})?;
+                    if let Ok(p) = &mut read.patches {
+                        p.declined = Some("That choice can’t be used with your other mods. Your earlier choices are back.".into());
                     }
-                });
+                }
             }
+            // An action and its immediate refresh may report the same saved
+            // file or switched-off original. Keep it in the result just once.
+            if let Some(outcome) = &status {
+                let fresh = |line: &String| !outcome.message.lines().any(|old| old == line);
+                read.warnings.retain(fresh);
+                read.after.retain(fresh);
+            }
+            read.warnings.extend(dropped);
+            // A disabled recording option must not survive a change of installation.
+            picks.capture &= read.can_capture;
+            if work::dll::reconcile(&read.dll, &mut picks) {
+                read.warnings
+                    .push("Dropped a DLL choice because a mod is no longer in the merge. Check Code and hooks.".into());
+            }
+            if read.valid_game {
+                settings.save();
+            }
+            scan = Some(read);
+            Ok(())
+        })();
+        // Nothing was read, so nothing was dropped. The next read decides again.
+        if let (true, Some(whole)) = (result.is_err(), whole) {
+            picks = whole;
         }
-        let mut one = |ui: &mut egui::Ui, c: &Clash| {
-            ui.add_space(6.0);
-            ui.label(RichText::new(format!("0x{:x}{}", c.at, if c.code { "" } else { " (data)" })).monospace().color(GOLD));
-            ui.columns(c.mods.len(), |col| {
-                for (i, m) in c.mods.iter().enumerate() {
-                    let wins = c.winner.as_ref() == Some(m);
-                    Frame::new().fill(DEEP).stroke(Stroke::new(if wins { 2.0_f32 } else { 1.0 }, if wins { GOLD } else { PANEL_HI })).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(10)).show(&mut col[i], |ui| {
-                        ui.set_width(ui.available_width());
-                        thread_chip(ui, self.mod_color(m), m);
-                        if ui.add_enabled(idle && !c.no.contains_key(m), egui::RadioButton::new(wins, if wins { "Wins here" } else { "Let this one win" })).clicked() && c.pick.as_ref() != Some(m) {
-                            out = Some(FixDo::Over(vec![(c.at, (c.end, m.clone()))]));
-                        }
-                        if let Some(why) = c.no.get(m) {
-                            ui.label(RichText::new(format!("Can't win: {why}.")).color(GOLD).small());
-                        }
-                        for (_, own, by) in &c.lines {
-                            let new = by[i].is_some() && by[i] != *own;
-                            let t = by[i].as_ref().or(own.as_ref()).map_or("(not known)", |t| t.as_str());
-                            ui.label(RichText::new(t).monospace().size(12.0).color(if new { TEAL } else { MUTED }));
-                        }
-                        if c.more > 0 {
-                            ui.label(RichText::new(format!("and {} more", c.more)).color(MUTED).small());
-                        }
-                    });
-                }
-            });
-            let last = c.mods.last().map_or("", |m| m.as_str());
-            match (&c.pick, &c.winner) {
-                (Some(m), None) => {
-                    ui.label(RichText::new(format!("You picked {m}. Nothing is written until it can win again or you change the pick.")).color(CRIMSON).small());
-                }
-                (None, None) if !fateloom::host::last_patch_counts() => {
-                    ui.label(RichText::new("No pick: the game can't be built until you pick a mod here.").color(GOLD).small());
-                }
-                (None, None) => {
-                    let rest = if c.mixed { " Parts of the other change stay around it, which can crash unless one mod was made to go on top of the other." } else { "" };
-                    ui.label(RichText::new(format!("No pick: {last}'s change goes on top, because it loads last.{rest}")).color(MUTED).small());
-                }
-                (None, Some(m)) => {
-                    ui.label(RichText::new(format!("{m} wins here until you pick.")).color(MUTED).small());
-                }
-                (Some(m), Some(_)) if state == State::Current => {
-                    ui.label(RichText::new(format!("Merged: {m}'s change counts here.")).color(SAGE).small());
-                }
-                _ => {}
-            }
-            if c.pick.is_some() && ui.add_enabled(idle, egui::Button::new("Take the pick back")).clicked() {
-                out = Some(FixDo::Over(vec![(c.at, (c.end, String::new()))]));
-            }
-        };
-        const OPEN: usize = 10;
-        for c in all.iter().take(OPEN) {
-            one(ui, c);
+        if let (true, Some((old, _))) = (cancelled(), earlier) {
+            picks.code = old;
         }
-        if all.len() > OPEN {
-            egui::CollapsingHeader::new(format!("{} more places", all.len() - OPEN)).show(ui, |ui| {
-                for c in &all[OPEN..] {
-                    one(ui, c);
-                }
+        if let Err(why) = result {
+            let mut message = status.map(|o| o.message + "\n").unwrap_or_default();
+            message.push_str(&why);
+            status = Some(Outcome {
+                saved: false,
+                complete: false,
+                message,
             });
         }
-        out
-    }
-
-    /// The mods' hooks against the code the game will run.
-    fn hook_check_card(&self, ui: &mut egui::Ui, s: &ScanResult) {
-        subheading(ui, "Hooks and the game's code");
-        let (all, notes) = match &s.hook_check {
-            Ok(r) => r,
-            Err(why) => {
-                ui.label(RichText::new(why).color(MUTED));
-                return;
-            }
-        };
-        let fine = all.iter().filter(|c| c.verdict == Verdict::Fine).count();
-        let good = fine == all.len() && notes.is_empty();
-        ui.label(RichText::new(format!("{fine} of {} hooks: no other change found at their spot in the game's code.", all.len())).color(if good { SAGE } else { GOLD }));
-        for n in notes {
-            ui.label(RichText::new(n).color(MUTED).small());
-        }
-        for c in all.iter().filter(|c| c.verdict != Verdict::Fine) {
-            let (what, color) = match &c.verdict {
-                Verdict::Changed(by) if by.iter().all(|m| s.code_fix(m, c.addr).is_some()) => continue,
-                Verdict::Changed(by) if by.iter().all(|m| s.plan.fixes.iter().any(|f| f.mod_name == *m && f.blocked.is_none() && f.spots.contains_key(&c.addr))) => {
-                    (format!("{} changes the exact spot this hook is on. Pick who wins above.", by.join(" and ")), GOLD)
-                }
-                Verdict::Changed(by) => (format!("{0} changes the exact spot this hook is on, so they can't be combined. {1}.", by.join(" and "), fateloom::host::on_patched_hook(&by.join(" and "))), CRIMSON),
-                Verdict::Moved(to) => (format!("Made for another game version. The same spot in yours is 0x{to:x}: the mod's maker can use that to update it."), GOLD),
-                Verdict::Gone => ("Needs a look: no spot in the game's code is clearly the one this hook was made for.".into(), CRIMSON),
-                Verdict::OtherVersion => ("Made for another game version. Set that version's code file on the Overview to look for the spot in yours.".into(), GOLD),
-                Verdict::Fine => continue,
-            };
-            ui.horizontal_wrapped(|ui| {
-                thread_chip(ui, self.mod_color(&c.mod_name), &c.mod_name);
-                ui.label(RichText::new(format!("0x{:x}", c.addr)).monospace().color(GOLD));
-            });
-            ui.label(RichText::new(what).color(color).small());
-        }
-    }
-
-    fn code_page(&mut self, ui: &mut egui::Ui) {
-        heading(ui, "Code and hooks");
-        let obelisk = !self.settings.host.is_emulator();
-        ui.label(RichText::new(if obelisk {
-            "What each code mod hooks or patches, in its maker's words where the mod includes a hooks.txt, and where mods clash."
-        } else {
-            "Where two mods' code patches (exefs .pchtxt, .ips) change the same place in the game. Pick who wins there; Fateloom keeps the rest of both."
-        }).color(MUTED));
-        let Some(s) = &self.scan else { return };
-        if !s.sites_note.is_empty() {
-            ui.label(RichText::new(&s.sites_note).color(if s.built_in_checked { MUTED } else { GOLD }).small());
-        }
-        let clashes = s.code_clashes();
-        let mut fix = None;
-        card(ui, |ui| {
-            subheading(ui, if clashes == 0 { "No code clashes" } else { "Clashes" });
-            if clashes == 0 {
-                ui.label(RichText::new("Going by their files, no two mods hook the same place or patch the same bytes without a pick.").color(SAGE));
-            }
-            if !s.plan.clashes.is_empty() {
-                ui.label(RichText::new("Mods that patch the same code are below, with a pick for each place.").color(MUTED));
-            }
-            for x in &s.code.shared_sites {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(format!("0x{:x}", x.addr)).monospace().color(CRIMSON));
-                    for (m, k, _) in &x.by {
-                        thread_chip(ui, self.mod_color(m), &format!("{m} ({k})"));
-                    }
-                });
-                let all_inline = x.by.iter().all(|(_, k, _)| k == "inline");
-                ui.label(RichText::new(if all_inline { "Every mod's hook runs, in load order." } else { "The hooks run in load order, and the first that handles the call stops the ones after it, unless the hook helper below orders them." }).color(MUTED).small());
-            }
-            for c in s.byte_clashes() {
-                let end = if fateloom::host::last_patch_counts() { format!("{} wins.", c.later.0) } else { "the game can't be built while they differ.".into() };
-                let why = [&c.first.0, &c.later.0].into_iter().find_map(|m| Some(format!(" Fateloom can't compare them. About {m}: {}.", s.plan.odd.get(m)?)));
-                ui.label(RichText::new(format!("{} and {} patch the same {} byte(s) from 0x{:x}: {end}{}", c.first.0, c.later.0, c.bytes, c.at, why.unwrap_or_default())).color(CRIMSON));
-            }
-            for x in s.code.patches_over_sites.iter().filter(|x| s.code_fix(&x.patch.0, x.addr).is_none()) {
-                ui.label(RichText::new(format!("{} patches over {}'s hook at 0x{:x}.", x.patch.0, x.site.0, x.addr)).color(CRIMSON));
-            }
-        });
-        if !s.plan.fixes.is_empty() || !s.plan.clashes.is_empty() || s.plan.unseen.is_some() || matches!(s.fix_state, Ok(State::Outdated) | Err(_)) {
-            card(ui, |ui| fix = self.fix_card(ui, s));
-        }
-        if obelisk && !s.code_scan.sites.is_empty() {
-            card(ui, |ui| self.hook_check_card(ui, s));
-        }
-        let mut act = None;
-        if obelisk {
-            card(ui, |ui| act = self.helper_card(ui, s));
-        }
-        for m in &s.code.code_mods {
-            // an emulator loads only patch files; DLL code mods are ObeliskChamber's
-            if !obelisk && m.patch_files == 0 {
-                continue;
-            }
-            card(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    thread_chip(ui, self.mod_color(&m.name), &m.name);
-                    if !m.dlls.is_empty() {
-                        ui.label(RichText::new(m.dlls.join(", ")).color(MUTED));
-                    }
-                    if m.patch_files > 0 {
-                        ui.label(RichText::new(format!("{} patch file(s)", m.patch_files)).color(MUTED));
-                    }
-                    if m.tables_live {
-                        ui.label(RichText::new("table edits left to the game (merge_tables = off)").color(MUTED));
-                    }
-                });
-                if !m.about.is_empty() {
-                    ui.label(RichText::new(&m.about).italics());
-                }
-                if obelisk && m.hooks.is_empty() {
-                    ui.label(RichText::new(format!("No hooks of its own listed. Hooks on {}'s places only show while the game runs, unless the mod lists them in hooks.txt.", self.settings.program_name())).color(MUTED).small());
-                }
-                for h in &m.hooks {
-                    Frame::new().fill(DEEP).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(format!("0x{:x}", h.addr)).monospace().color(GOLD));
-                            ui.label(RichText::new(&h.kind).color(TEAL));
-                            let place = match h.place.as_str() {
-                                "built-in" => format!("{}'s place", self.settings.program_name()),
-                                "another mod's" => "another mod's place".into(),
-                                "unknown" => "no known hook place here: it would not run".into(),
-                                "not checked" => "not checked".into(),
-                                _ => String::new(),
-                            };
-                            if !place.is_empty() {
-                                ui.label(RichText::new(place).color(if h.place == "unknown" { CRIMSON } else { MUTED }).small());
-                            }
-                        });
-                        ui.label(if h.note.is_empty() { RichText::new("The mod doesn't say what this hook does.").color(MUTED) } else { RichText::new(&h.note) });
-                        if h.kind != "hook" {
-                            ui.label(RichText::new(kind_words(&h.kind)).color(MUTED).small());
-                        }
-                        if let Some((at, what)) = &h.ours_in_function {
-                            let whr = if *at == h.addr { "this instruction" } else { "this function" };
-                            ui.label(RichText::new(format!("{} hooks {whr} too (0x{at:x}): {}", self.settings.program_name(), if what.is_empty() { "no comment" } else { what })).color(GOLD).small());
-                        }
-                    });
-                }
-            });
-        }
-        match fix {
-            Some(FixDo::Write) => self.run(ui.ctx(), "Making the copies...", |s, _, k| Done::Fix(work::fix_code(&s, &k).map(|r| r.unwrap_or_else(|| "Nothing to fix.".into())))),
-            Some(FixDo::Pick(m, a, w)) => {
-                self.code_picks.spots.insert((m, a), w);
-                self.start_scan(ui.ctx());
-            }
-            Some(FixDo::Over(v)) => {
-                self.code_picks.clashes.extend(v);
-                self.start_scan(ui.ctx());
-            }
-            Some(FixDo::Remove) => self.run(ui.ctx(), "Taking the copies away...", |s, _, _| Done::Fix(work::remove_copies(&s).map(|_| format!("Took the copies away. {}", fateloom::host::after_code_change())))),
-            None => {}
-        }
-        if let Some(act) = act {
-            self.helper_act(act);
-        }
-    }
-
-    /// The hook helper: whether it is in the mods folder, what it saw, and who goes first where two mods replace the same thing.
-    fn helper_card(&self, ui: &mut egui::Ui, s: &ScanResult) -> Option<HelperAct> {
-        let mut act = None;
-        subheading(ui, "Hook helper");
-        ui.label(RichText::new("When code mods hook the same place, the game stops at the first one that handles it and the others never run. The helper is a small mod Fateloom adds to your mods folder: while you play, it puts the hooks at each shared place in an order where every mod gets its turn.").color(MUTED));
-        if !s.before_helper.is_empty() {
-            ui.label(RichText::new(format!("The helper can't reach {}: it only sees mods that load after it. Rename them so they sort after \"{}\".", s.before_helper.join(", "), s.helper.as_ref().and_then(|h| Some(h.dir.file_name()?.to_string_lossy().into_owned())).unwrap_or_else(|| fateloom::hookmod::FOLDER.into()))).color(GOLD));
-        }
-        let Some(h) = &s.helper else {
-            if ui.add(egui::Button::new(RichText::new("Add the hook helper").color(DEEP)).fill(GOLD)).clicked() {
-                act = Some(HelperAct::Install);
-            }
-            return act;
-        };
-        ui.horizontal(|ui| {
-            if fateloom::hookmod::is_off(&h.dir) {
-                ui.label(RichText::new("The hook helper is in your mods folder, but switched off: it does nothing until you switch it on like any mod.").color(GOLD));
-            } else {
-                ui.label(RichText::new("The hook helper is in your mods folder.").color(SAGE));
-            }
-            if h.outdated && ui.add(egui::Button::new(RichText::new("Update it").color(DEEP)).fill(GOLD)).clicked() {
-                act = Some(HelperAct::Install);
-            }
-            if ui.button("Remove it").clicked() {
-                act = Some(HelperAct::Remove);
-            }
-        });
-        let shared: Vec<_> = h.seen.iter().filter(|p| p.kind != "inline").collect();
-        if shared.is_empty() {
-            ui.label(RichText::new("No shared place seen yet. Play for a while with your mods on, then press Read mods.").color(MUTED));
-        }
-        for p in shared {
-            Frame::new().fill(DEEP).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new(format!("0x{:x}", p.addr)).monospace().color(GOLD));
-                for (who, does) in &p.who {
-                    ui.horizontal_wrapped(|ui| {
-                        let folder = who.split('/').next().unwrap_or(who);
-                        thread_chip(ui, self.mod_color(folder), who);
-                        ui.label(RichText::new(match does {
-                            Does::Wraps => "adds to what the game does here",
-                            Does::Watches => "lets the game carry on",
-                            Does::NotReached => "not called yet",
-                            Does::TakesOver => "replaces what the game does here",
-                            Does::Inline => "always runs",
-                        }).color(MUTED).small());
-                    });
-                }
-                let choice = h.first.get(&(p.kind.clone(), p.addr)).cloned().unwrap_or_default();
-                if p.two_replace() && !p.needs_choice() {
-                    ui.label(RichText::new(if p.together == Some(Together::All) { "These replace the same thing, and all of them run, as you chose." } else { "These replace the same thing and work together: no two of them have changed the same result so far." }).color(SAGE));
-                }
-                if p.needs_choice() {
-                    ui.label(RichText::new(match p.together {
-                        Some(Together::Differ) => "These replace the same thing. They work together except where they want different results from the same call. Whose counts then?",
-                        Some(Together::One) => "These replace something that may change your game (give an item, for example), so only the first of them runs. Who goes first?",
-                        _ => "These replace the same thing. Play a little more to see whether they work together. Who goes first if they don't?",
-                    }).color(GOLD));
-                    let takers: Vec<&String> = p.who.iter().filter(|(_, d)| *d == Does::TakesOver).map(|(w, _)| w).collect();
-                    let cur = choice.first.as_deref().and_then(|f| takers.iter().copied().find(|w| fateloom::hookmod::stable(w) == f)).unwrap_or(takers[0]);
-                    ui.horizontal_wrapped(|ui| {
-                        for w in &takers {
-                            let on = *w == cur;
-                            if ui.add(egui::Button::new(RichText::new(w.as_str()).color(if on { DEEP } else { PARCH })).fill(if on { GOLD } else { PANEL_HI })).clicked() && !on {
-                                act = Some(HelperAct::Choose(p.clone(), w.to_string()));
-                            }
-                        }
-                    });
-                }
-                if p.two_replace() && (choice.both || p.together == Some(Together::One)) {
-                    let mut both = choice.both;
-                    if ui.checkbox(&mut both, "Let all of them run").on_hover_text("Each does its own work, so something the game does once may happen twice. This also counts for mods you add later that replace the same thing. Try it on a copy of your save first.").changed() {
-                        act = Some(HelperAct::Both(p.clone(), both));
-                    }
-                }
-            });
-        }
-        act
-    }
-
-    fn helper_act(&mut self, act: HelperAct) {
-        let root = self.settings.mods_root();
-        let done = match &act {
-            HelperAct::Install => fateloom::hookmod::shipped().and_then(|dll| fateloom::hookmod::install(&root, &dll)).map(|d| format!("Added {}. It works from the next start of the game.", d.display())),
-            HelperAct::Remove => fateloom::hookmod::remove(&root).map(|d| format!("Removed {}", d.display())),
-            HelperAct::Choose(p, who) => match self.scan.as_ref().and_then(|s| s.helper.as_ref()) {
-                Some(h) => fateloom::hookmod::choose(&h.dir, p, who).map(|_| format!("{who} goes first there from the next start of the game.")),
-                None => return,
-            },
-            HelperAct::Both(p, both) => match self.scan.as_ref().and_then(|s| s.helper.as_ref()) {
-                Some(h) => fateloom::hookmod::run_both(&h.dir, p, *both).map(|_| format!("From the next start of the game, {} there.", if *both { "all of them run" } else { "only the first of them runs" })),
-                None => return,
-            },
-        };
-        self.status = Some(match done {
-            Ok(t) => (true, t),
-            Err(e) => (false, e),
-        });
-        if let Some(s) = &mut self.scan {
-            s.helper = work::helper(&root);
-            s.before_helper = fateloom::hookmod::before_it(&root);
+        Done {
+            settings,
+            picks,
+            scan,
+            status,
         }
     }
 }
+
+struct Worker {
+    /// The first read brings the saved folders. Any other cancelled job
+    /// leaves the folders and answers as they were.
+    first: bool,
+    answer: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    input: Settings,
+    label: &'static str,
+    progress: std::sync::mpsc::Receiver<String>,
+    handle: JoinHandle<Done>,
+}
+
+struct App {
+    settings: Settings,
+    page: Page,
+    scan: Option<ScanResult>,
+    picks: Picks,
+    worker: Option<Worker>,
+    status: Option<Outcome>,
+    confirm: Option<Action>,
+    logo: egui::TextureHandle,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Closing a native window must not detach a transaction.
+        if let Some(w) = self.worker.take() {
+            if let Some(stop) = &w.cancel {
+                stop.store(true, Ordering::Relaxed);
+            }
+            let _ = w.handle.join();
+        }
+    }
+}
+
+impl App {
+    fn empty(ctx: &egui::Context) -> Self {
+        theme::apply(ctx);
+        let i = eframe::icon_data::from_png_bytes(include_bytes!("../assets/logo_256.png")).expect("logo");
+        let img = egui::ColorImage::from_rgba_unmultiplied([i.width as usize, i.height as usize], &i.rgba);
+        let logo = ctx.load_texture("logo", img, egui::TextureOptions::LINEAR);
+        Self {
+            settings: Settings::default(),
+            page: Page::Overview,
+            scan: None,
+            picks: Picks::default(),
+            worker: None,
+            status: None,
+            confirm: None,
+            logo,
+        }
+    }
+    fn new(ctx: &egui::Context) -> Self {
+        let mut app = Self::empty(ctx);
+        app.start(Job::Start);
+        app
+    }
+    fn start(&mut self, job: Job) {
+        if self.worker.is_some() {
+            return;
+        }
+        let input = self.settings.clone();
+        let settings = input.clone();
+        let picks = self.picks.clone();
+        let label = match job {
+            Job::Write(Action::Weave) => "Checking tables and code, then weaving…",
+            Job::Write(Action::MakeDll) => "Combining DLLs…",
+            Job::Write(_) => "Restoring your mods…",
+            _ => "Reading your mods…",
+        };
+        self.status = None;
+        let (tx, progress) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let shown = self.scan.take();
+        self.worker = Some(Worker {
+            first: matches!(job, Job::Start),
+            answer: matches!(job, Job::Answer(_)),
+            cancel: (!matches!(job, Job::Write(_))).then(|| cancel.clone()),
+            input,
+            label,
+            progress,
+            handle: std::thread::spawn(move || job.perform(settings, picks, tx, shown, cancel)),
+        });
+    }
+    fn poll(&mut self) {
+        let Some(w) = &self.worker else { return };
+        if self.settings == w.input {
+            if let Some(message) = w.progress.try_iter().last() {
+                self.status = Some(Outcome {
+                    saved: false,
+                    complete: false,
+                    message,
+                });
+            }
+        }
+        if !w.handle.is_finished() {
+            return;
+        }
+        let worker = self.worker.take().unwrap();
+        let result = worker.handle.join();
+        if worker.cancel.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            if let Ok(done) = result {
+                if worker.first && self.settings == worker.input {
+                    self.settings = done.settings;
+                } else if worker.answer && self.settings == worker.input {
+                    self.picks = done.picks;
+                }
+            }
+            self.status = Some(Outcome {
+                saved: false,
+                complete: false,
+                message: "Read cancelled. Read mods again when you’re ready.".into(),
+            });
+            return;
+        }
+        if self.settings != worker.input {
+            self.invalidate();
+            return;
+        }
+        match result {
+            Ok(done) => {
+                self.settings = done.settings;
+                self.scan = done.scan;
+                self.status = done.status;
+                self.picks = done.picks;
+            }
+            Err(_) => {
+                self.invalidate();
+                self.status = Some(Outcome {
+                    saved: false,
+                    complete: false,
+                    message: "The job stopped unexpectedly. Read mods again to check the folders before playing."
+                        .into(),
+                });
+            }
+        }
+    }
+    fn invalidate(&mut self) {
+        self.scan = None;
+        self.status = None;
+        self.confirm = None;
+        self.picks = Picks::default();
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.draw(ctx);
+    }
+}
+
+fn gold(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).color(DEEP)).fill(GOLD)
+}
+
+impl App {
+    // A new read can always recover from a failed check. Only a checked
+    // preview can tell us whether Weave has work to do.
+    fn weave_hint(&self) -> Option<(Page, &'static str)> {
+        let Some(s) = &self.scan else {
+            return Some((
+                Page::Overview,
+                if work::clean(&self.settings.mods).is_empty() || work::clean(&self.settings.romfs).is_empty() {
+                    "Choose your folders"
+                } else {
+                    "Read mods to check your folders"
+                },
+            ));
+        };
+        if s.folders.items.iter().any(|i| {
+            (i.folder.kind.code() || i.folder.kind == fateloom::own::Kind::Tables)
+                && (i.folder.off || i.folder.duplicate)
+        }) {
+            return Some((Page::Overview, "Check the merged folders"));
+        }
+        if s.patches.is_err() && s.tables.is_err() {
+            return Some((Page::Overview, "Check your game folders"));
+        }
+        if s.tables.is_err() {
+            return Some((Page::Tables, "Check the table that couldn’t be merged"));
+        }
+        if s.tables.as_ref().is_ok_and(|t| t.order_blocked) {
+            return Some((Page::Tables, "Rename a mod folder first"));
+        }
+        let Ok(p) = &s.patches else {
+            return Some((Page::Overview, "Check your code settings"));
+        };
+        if p.needs_omission() {
+            return Some((Page::Code, "Choose which patches to leave out"));
+        }
+        if p.needs_winner() {
+            return Some((Page::Code, "Choose which mod should win"));
+        }
+        if p.state.is_err() {
+            return Some((Page::Code, "Check the code changes"));
+        }
+        if s.needs_weave(&self.picks) {
+            return None;
+        }
+        if p.partial() || !s.versions.code.problems.is_empty() {
+            return Some((Page::Code, "Review the remaining code changes"));
+        }
+        if s.versions.mods.values().any(|m| m.skipped) {
+            return Some((Page::Overview, "Check the mods left out"));
+        }
+        if let Some(f) = s.folders.deferred.iter().find(|f| f.returned.is_some()) {
+            return Some((
+                Page::Code,
+                if f.dll {
+                    "Use Undo DLL merge to restore the returned mod"
+                } else {
+                    "Use Remove code copies to restore the returned mod"
+                },
+            ));
+        }
+        if s.folders
+            .items
+            .iter()
+            .any(|i| i.folder.kind == fateloom::own::Kind::Dlls && !i.folder.off && !i.issues.is_empty())
+        {
+            return Some((Page::Code, "Undo and make the DLL merge again"));
+        }
+        if s.dll.choices() > 0 {
+            return Some((Page::Code, "Review the DLL choices"));
+        }
+        if matches!(&s.dll, work::dll::View::Available { plan, installed: false, .. } if !plan.dlls.is_empty()) {
+            return Some((Page::Code, "Review the DLLs you can combine"));
+        }
+        if s.folders.tables || s.folders.code || s.folders.dlls {
+            return Some((Page::Overview, "Read mods after making changes"));
+        }
+        Some((Page::Mods, "No merge needed. Review your mods"))
+    }
+
+    fn draw(&mut self, ctx: &egui::Context) {
+        self.poll();
+        let mut job = None;
+        let enabled = self.worker.is_none() && self.confirm.is_none();
+        let hint = self.weave_hint();
+        let mut follow_link = false;
+        egui::SidePanel::left("nav")
+            .exact_width(225.)
+            .frame(Frame::new().fill(DEEP).inner_margin(Margin::same(16)))
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new(&self.logo).fit_to_exact_size(Vec2::splat(86.)));
+                    ui.label(
+                        RichText::new("Fateloom")
+                            .font(egui::FontId::new(30., theme::heading()))
+                            .color(PARCH),
+                    );
+                    ui.label(RichText::new("Weave your mods into one").color(GOLD));
+                });
+                ui.add_space(16.);
+                let s = self.scan.as_ref();
+                for (page, name, n) in [
+                    (Page::Overview, "Overview", None),
+                    (Page::Mods, "Threads (mods)", s.map(|s| s.mods.len())),
+                    (
+                        Page::Tables,
+                        "Tables and files",
+                        s.and_then(|s| s.tables.as_ref().ok()).map(|t| t.questions.len()),
+                    ),
+                    (
+                        Page::Code,
+                        "Code and hooks",
+                        s.and_then(|s| s.patches.as_ref().ok().map(|p| (s, p))).map(|(s, p)| {
+                            p.summary
+                                .questions
+                                .iter()
+                                .filter(|q| !q.options.is_empty() || !q.individual.is_empty())
+                                .count()
+                                + usize::from(!p.alternatives.is_empty())
+                                + s.dll.choices()
+                        }),
+                    ),
+                ] {
+                    let text = n.map_or_else(|| name.to_string(), |count| format!("{name}   {count}"));
+                    let selected = self.page == page;
+                    let b = egui::Button::new(RichText::new(text).color(if selected { DEEP } else { PARCH }))
+                        .fill(if selected { GOLD } else { Color32::TRANSPARENT })
+                        .min_size(Vec2::new(ui.available_width(), 36.));
+                    if ui.add_enabled(self.confirm.is_none(), b).clicked() {
+                        self.page = page;
+                    }
+                }
+                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .color(MUTED)
+                            .small(),
+                    );
+                    let weave = if enabled && hint.is_none() {
+                        gold("Weave")
+                    } else {
+                        egui::Button::new(RichText::new("Weave").color(MUTED)).fill(Color32::from_gray(65))
+                    };
+                    if ui
+                        .add_enabled(
+                            enabled && hint.is_none(),
+                            weave.min_size(Vec2::new(ui.available_width(), 40.)),
+                        )
+                        .clicked()
+                    {
+                        job = Some(Job::Write(Action::Weave))
+                    }
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new("Read mods").min_size(Vec2::new(ui.available_width(), 34.)),
+                        )
+                        .clicked()
+                    {
+                        job = Some(Job::Read)
+                    }
+                });
+            });
+        egui::TopBottomPanel::bottom("status")
+            .frame(Frame::new().fill(DEEP).inner_margin(Margin::symmetric(16, 8)))
+            .show(ctx, |ui| {
+                if let Some(w) = &self.worker {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        if let Some(stop) = &w.cancel {
+                            if stop.load(Ordering::Relaxed) {
+                                ui.colored_label(GOLD, "Cancelling…");
+                                return;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                stop.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        if let Some(o) = &self.status {
+                            egui::ScrollArea::vertical().max_height(108.).show(ui, |ui| {
+                                notice(ui, GOLD, &o.message);
+                            });
+                        } else {
+                            ui.colored_label(GOLD, w.label);
+                        }
+                    });
+                } else {
+                    let show_clashes = self
+                        .scan
+                        .as_ref()
+                        .is_some_and(|s| s.load_order() != (0, 0) && s.patches.as_ref().is_ok_and(|p| p.state.is_ok()));
+                    if let Some(s) = self.scan.as_ref().filter(|_| show_clashes) {
+                        if let Some(page) = clash_links(ui, s, enabled, None) {
+                            self.page = page;
+                            follow_link = true;
+                        }
+                    }
+                    if let Some((target, text)) = hint.filter(|(_, text)| {
+                        !show_clashes
+                            || !matches!(
+                                *text,
+                                "Read mods after making changes" | "No merge needed. Review your mods"
+                            )
+                    }) {
+                        if ui
+                            .add_enabled(enabled, egui::Link::new(RichText::new(text).color(GOLD).underline()))
+                            .clicked()
+                        {
+                            self.page = target;
+                            follow_link = true;
+                        }
+                    }
+                    if let Some(o) = &self.status {
+                        egui::ScrollArea::vertical().max_height(90.).show(ui, |ui| {
+                            notice(ui, if o.complete { SAGE } else { GOLD }, &o.message);
+                        });
+                    } else if hint.is_none() {
+                        ui.colored_label(GOLD, "Preview only. Weave saves your choices for tables and code.");
+                    }
+                }
+            });
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(NIGHT).inner_margin(Margin::same(20)))
+            .show(ctx, |ui| {
+                let mut area = egui::ScrollArea::vertical()
+                    .id_salt(self.page as u8)
+                    .auto_shrink([false, false]);
+                if follow_link {
+                    area = area.vertical_scroll_offset(0.);
+                }
+                area.show(ui, |ui| {
+                    if !enabled {
+                        ui.disable()
+                    }
+                    let old = self.settings.clone();
+                    match self.page {
+                        Page::Overview => self.overview(ui, &mut job),
+                        page => {
+                            if let Some(s) = &self.scan {
+                                match page {
+                                    Page::Mods => mods(ui, s, &mut self.picks, &mut job),
+                                    Page::Tables => tables(ui, s, &mut self.picks, &mut job),
+                                    Page::Code => code(ui, s, &mut self.picks, &mut job, &mut self.confirm),
+                                    _ => {}
+                                }
+                            } else {
+                                heading(
+                                    ui,
+                                    match page {
+                                        Page::Mods => "Threads (mods)",
+                                        Page::Tables => "Tables and files",
+                                        _ => "Code and hooks",
+                                    },
+                                );
+                                ui.label(if self.worker.is_some() {
+                                    "Your results will appear here."
+                                } else {
+                                    "Read your mods on Overview first."
+                                });
+                            }
+                        }
+                    }
+                    if old != self.settings {
+                        self.invalidate();
+                        job = None
+                    }
+                });
+            });
+        if let Some(action) = self.confirm {
+            let warning=match action {
+                Action::Remove=>"Remove the code copies first, then the merged tables and saved choices? Original mods stay installed. Move any files you added to the merged folder somewhere safe first. The DLL merge has its own Undo.",
+                Action::MakeDll=>"New, please keep a copy of your saves. Close the game first. Fateloom adds .fateloom-off to each selected DLL name. Keep the original mods installed for settings and saves. Undo restores the names.",
+                Action::UndoDll=>"Close the game first. Undo restores original DLL names. Make the merged DLL again to apply new choices.",
+                Action::RemoveHelper=>"Remove the old hook helper and its saved choices?",
+                _=>"Remove the code copies and their choices? Fateloom restores the original patch names.",
+            };
+            egui::Window::new("Check before continuing")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
+                .show(ctx, |ui| {
+                    ui.set_max_width(430.);
+                    ui.colored_label(if action == Action::MakeDll { GOLD } else { PARCH }, warning);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(gold(if action == Action::MakeDll {
+                                "Make"
+                            } else if action == Action::UndoDll {
+                                "Undo"
+                            } else {
+                                "Remove"
+                            }))
+                            .clicked()
+                        {
+                            self.confirm = None;
+                            job = Some(Job::Write(action))
+                        }
+                        if ui
+                            .add(egui::Button::new("Cancel").stroke(Stroke::new(1_f32, CRIMSON)))
+                            .clicked()
+                        {
+                            self.confirm = None;
+                            self.picks.reviewed = None
+                        }
+                    });
+                });
+        }
+        if let Some(job) = job {
+            self.start(job)
+        }
+        if self.worker.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50))
+        }
+    }
+}
+
+// Reserve the last measured height for off-screen entries. Unlike fixed-height
+// rows, a question can wrap or expand into an arbitrary number of choices.
+fn visible(ui: &mut egui::Ui, id: &str, count: usize, estimate: f32, mut add: impl FnMut(&mut egui::Ui, usize)) {
+    let key = ui.make_persistent_id((id, ui.available_width() as i32));
+    let mut heights = ui.data_mut(|d| d.remove_temp::<Vec<f32>>(key)).unwrap_or_default();
+    heights.resize(count, estimate);
+    for (i, height) in heights.iter_mut().enumerate() {
+        let y = ui.next_widget_position().y;
+        let rect = ui.clip_rect();
+        if y + *height < rect.top() {
+            ui.add_space(*height);
+            continue;
+        }
+        if y > rect.bottom() {
+            ui.add_space(heights[i..].iter().sum());
+            break;
+        }
+        ui.push_id((key, i), |ui| add(ui, i));
+        *height = (ui.next_widget_position().y - y).max(1.);
+    }
+    ui.data_mut(|d| d.insert_temp(key, heights));
+}
+
+fn lines(ui: &mut egui::Ui, id: &str, items: &[String]) {
+    visible(ui, id, items.len(), 32., |ui, i| {
+        if id == "details" || id.starts_with("Details") || !technical_line(&items[i]) {
+            ui.label(words(&items[i]));
+        } else {
+            ui.push_id(i, |ui| notice(ui, GOLD, &items[i]));
+        }
+    });
+}
+
+fn folded(ui: &mut egui::Ui, name: &str, items: &[String]) {
+    if !items.is_empty() {
+        egui::CollapsingHeader::new(format!("{name}  ·  {}", items.len()))
+            .id_salt(name)
+            .show(ui, |ui| lines(ui, name, items));
+    }
+}
+
+fn clash_links(ui: &mut egui::Ui, s: &ScanResult, enabled: bool, current: Option<&str>) -> Option<Page> {
+    let (tables, code) = s.load_order();
+    let mut page = None;
+    if tables + code > 0 || current.is_some() {
+        ui.horizontal_wrapped(|ui| {
+            if let Some(line) = current {
+                ui.colored_label(SAGE, line);
+            }
+            let n = tables + code;
+            if n == 0 {
+                return;
+            }
+            ui.colored_label(
+                GOLD,
+                format!("{n} {} decided by load order", if n == 1 { "clash" } else { "clashes" }),
+            );
+            for (target, name, count) in [
+                (Page::Tables, "Tables and files", tables),
+                (Page::Code, "Code and hooks", code),
+            ] {
+                if count != 0
+                    && ui
+                        .add_enabled(
+                            enabled,
+                            egui::Link::new(RichText::new(format!("{name} ({count})")).color(GOLD).underline()),
+                        )
+                        .clicked()
+                {
+                    page = Some(target);
+                }
+            }
+        });
+    }
+    page
+}
+
+fn notice(ui: &mut egui::Ui, color: Color32, text: &str) {
+    let mut details = Vec::new();
+    for line in text.lines() {
+        if technical_line(line) {
+            details.push(line.to_owned());
+        } else {
+            ui.colored_label(color, words(line));
+        }
+    }
+    if !details.is_empty() {
+        if details.len() == text.lines().count() {
+            ui.colored_label(GOLD, "Check the files in Details. Close the game and try again.");
+        }
+        folded(ui, "Details", &details);
+    }
+}
+
+fn technical_line(line: &str) -> bool {
+    line.contains("0x") || line.contains("os error ")
+}
+
+fn words(text: &str) -> String {
+    // Windows puts this prefix before a resolved path.
+    text.replace(r"\\?\UNC\", r"\\")
+        .replace(r"\\?\", "")
+        .replace("Use folders --undo-code to restore it.", "Use Remove code copies to restore it.")
+        .replace("Then run folders --undo-code", "Then use Remove code copies")
+        .replace("before using folders --undo-code", "before using Remove code copies")
+        .replace("folders --undo-code", "Remove code copies")
+        .replace("See --details for the --win choices.", "")
+        .replace("--details", "Details")
+        .replace("The plan isn't settled.", "You still need to choose.")
+        .replace(
+            "Supply the matching original main with --game-code.",
+            "Put the original exefs folder beside romfs.",
+        )
+        .replace("Use --no-update-mod to stop.", "Choose Take back to stop.")
+        .replace(
+            "with --romfs and --patch or --older, or clear the choice with --auto-version",
+            "on Overview, or take back the choice",
+        )
+        .replace("Give --romfs", "Choose the game folder")
+}
+
+fn version_buttons(ui: &mut egui::Ui, m: &version::Mod, v: &version::Report, picks: &mut Picks, job: &mut Option<Job>) {
+    use version::Choice::*;
+    if let Some(note) = &m.warning {
+        notice(ui, GOLD, note);
+    }
+    if m.updating {
+        ui.label("Updating this mod’s tables for 1.2.0.");
+    }
+    if !(m.can_update || m.can_keep || m.updating || m.keeping || v.unchecked_updates.contains(&m.name)) {
+        return;
+    }
+    let mut choice = None;
+    ui.horizontal_wrapped(|ui| {
+        if m.can_update && !m.updating && ui.button("Update this mod’s tables").clicked() {
+            choice = Some(Update)
+        }
+        if m.can_keep && !m.keeping && ui.button("It is for my version").clicked() {
+            choice = Some(Keep)
+        }
+        if (m.updating || m.keeping || v.unchecked_updates.contains(&m.name)) && ui.button("Take back").clicked() {
+            choice = Some(Automatic)
+        }
+    });
+    if let Some(choice) = choice {
+        picks.versions.insert(m.name.clone(), choice);
+        *job = Some(Job::Read)
+    }
+}
+
+impl App {
+    fn overview(&mut self, ui: &mut egui::Ui, job: &mut Option<Job>) {
+        heading(ui, "Overview");
+        let available = self.scan.is_some();
+        let s = &mut self.settings;
+        egui::CollapsingHeader::new("Where you play and your folders")
+            .default_open(!available)
+            .id_salt(("folders", available))
+            .show(ui, |ui| {
+                card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (c, name, hint, _) in work::EMULATORS.iter().chain(&work::RECOMPS) {
+                            if ui
+                                .selectable_label(
+                                    *c == s.host,
+                                    RichText::new(*name).color(if *c == s.host { DEEP } else { PARCH }),
+                                )
+                                .on_hover_text(*hint)
+                                .clicked()
+                                && *c != s.host
+                            {
+                                s.host = *c;
+                                s.exe.clear();
+                                s.sites.clear();
+                                s.other_code.clear();
+                            }
+                        }
+                    });
+                    if s.host.is_emulator() {
+                        ui.colored_label(
+                            MUTED,
+                            "In your emulator, right-click the game and open its mod data location.",
+                        );
+                        if ui.button("Find my mods folder").clicked() {
+                            *job = Some(Job::Find)
+                        }
+                    } else {
+                        let file = if s.host == Choice::ObeliskChamber {
+                            "ObeliskChamber.ini"
+                        } else {
+                            "fefw.ini"
+                        };
+                        if ui.button(format!("Fill from {file}…")).clicked() {
+                            if let Some(path) = rfd::FileDialog::new().add_filter("settings", &["ini"]).pick_file() {
+                                *job = Some(Job::Import(path))
+                            }
+                        }
+                    }
+                    Self::folder_row(
+                        ui,
+                        "Mods folder",
+                        "The folder that holds all your mods",
+                        &mut s.mods,
+                        None,
+                    );
+                    Self::folder_row(
+                        ui,
+                        "Game romfs",
+                        "Your untouched dump, with GameData inside",
+                        &mut s.romfs,
+                        None,
+                    );
+                    Self::folder_row(
+                        ui,
+                        "Update romfs",
+                        "Only for an update containing just the changed files",
+                        &mut s.romfs_patch,
+                        None,
+                    );
+                    Self::folder_row(
+                        ui,
+                        "Other version’s romfs",
+                        "Optional complete dump for comparison or updating tables",
+                        &mut s.romfs_older,
+                        None,
+                    );
+                    if !s.host.is_emulator() {
+                        Self::folder_row(
+                            ui,
+                            "Game program",
+                            "Optional, to check the game settings and code",
+                            &mut s.exe,
+                            Some(("Game program", &["exe"])),
+                        );
+                        ui.collapsing("More code checks", |ui| {
+                            Self::folder_row(
+                                ui,
+                                "The program’s hook list",
+                                "Optional, found beside the program if available",
+                                &mut s.sites,
+                                Some(("Hook list", &["sites"])),
+                            );
+                            Self::folder_row(
+                                ui,
+                                "Other version’s main code file",
+                                "Optional, to check moved hooks",
+                                &mut s.other_code,
+                                Some(("main", &[])),
+                            );
+                        });
+                    }
+                    if s.host == Choice::ObeliskChamber {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Which file wins?");
+                            ui.radio_value(&mut s.last_wins, false, "First by name");
+                            ui.radio_value(&mut s.last_wins, true, "Last by name");
+                        });
+                    }
+                });
+            });
+        let Some(r) = &self.scan else { return };
+        let v = &r.versions;
+        let current = r.current(&self.picks);
+        if let Some(page) = clash_links(ui, r, true, current.as_deref()) {
+            self.page = page;
+        }
+        card(ui, |ui| {
+            subheading(
+                ui,
+                &format!(
+                    "{}  ·  Game {}  ·  {} {}",
+                    s.program_name(),
+                    v.game.version.label(),
+                    r.mods.len(),
+                    if r.mods.len() == 1 { "mod" } else { "mods" }
+                ),
+            );
+            ui.colored_label(
+                MUTED,
+                format!("Tables — {}     Code — {}", v.game.tables.label(), v.game.code.label()),
+            );
+            if current.is_some() {
+                if let Some(note) = v.comparison_hint.and_then(|i| v.notes.get(i)) {
+                    ui.label(note);
+                }
+                let other = r
+                    .warnings
+                    .iter()
+                    .filter(|n| Some(*n) != v.comparison_hint.and_then(|i| v.notes.get(i)))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                folded(ui, "Details", &other);
+            } else {
+                lines(ui, "warnings", &r.warnings);
+            }
+            if let Err(e) = &r.tables {
+                if !r.warnings.contains(e) {
+                    notice(ui, GOLD, &format!("Tables can’t be written. {e}"));
+                }
+            }
+            match &r.patches {
+                Err(e) if !r.warnings.contains(e) => {
+                    notice(ui, GOLD, e);
+                }
+                Ok(p) if p.needs_winner() || p.needs_omission() => {}
+                Ok(p) if p.state.is_err() => {
+                    if let Some(why) = p.refusal() {
+                        notice(ui, GOLD, &why);
+                    }
+                }
+                Ok(p) if p.partial() => {
+                    ui.colored_label(
+                        GOLD,
+                        "Only some code changes can be used. Check Code and hooks before playing.",
+                    );
+                }
+                _ => {}
+            }
+            lines(ui, "after", &r.after);
+            if !s.host.is_emulator() && r.can_capture {
+                if ui
+                    .checkbox(
+                        &mut self.picks.capture,
+                        "Record DLL edits when weaving (starts ObeliskChamber and runs enabled DLLs)",
+                    )
+                    .changed()
+                {
+                    *job = Some(Job::Read)
+                }
+            }
+            if !self.picks.tables.is_empty() || !self.picks.versions.is_empty() || self.picks.code != Default::default()
+            {
+                if ui.button("Clear unsaved table and code choices").clicked() {
+                    self.picks.tables.clear();
+                    self.picks.versions.clear();
+                    self.picks.clear_code();
+                    *job = Some(Job::Read)
+                }
+            }
+        });
+        let exceptions: Vec<_> = v
+            .mods
+            .values()
+            .filter(|m| {
+                m.warning.is_some()
+                    || m.updating
+                    || m.keeping
+                    || m.can_update
+                    || m.can_keep
+                    || v.unchecked_updates.contains(&m.name)
+            })
+            .collect();
+        visible(ui, "versions", exceptions.len(), 130., |ui, i| {
+            card(ui, |ui| {
+                let m = exceptions[i];
+                subheading(ui, &m.name);
+                version_buttons(ui, m, v, &mut self.picks, job);
+            })
+        });
+        let f = &r.folders;
+        let list = |ui: &mut egui::Ui| {
+            visible(ui, "own", f.items.len(), 94., |ui, i| {
+                card(ui, |ui| {
+                    let item = &f.items[i];
+                    ui.label(item.folder.dir.display().to_string());
+                    if item.issues.is_empty() {
+                        ui.colored_label(SAGE, "In place and switched on.");
+                    } else {
+                        lines(ui, "issues", &item.issues);
+                        if !item.folder.off && !item.folder.duplicate {
+                            ui.colored_label(
+                                GOLD,
+                                match item.folder.kind {
+                                    fateloom::own::Kind::Dlls => "Check the DLL merge under Code and hooks.",
+                                    fateloom::own::Kind::Hooks => "Remove the old helper under Code and hooks.",
+                                    _ => "Check the named files, then Weave again.",
+                                },
+                            );
+                        }
+                    }
+                })
+            });
+        };
+        if current.is_some() {
+            ui.collapsing("Fateloom folders", list);
+        } else if !f.items.is_empty() {
+            subheading(ui, "Fateloom folders");
+            list(ui);
+        }
+        if f.tables && ui.button("Remove merged mod").clicked() {
+            self.confirm = Some(Action::Remove)
+        }
+        if f.code && ui.button("Remove code copies").clicked() {
+            self.confirm = Some(Action::UndoCode)
+        }
+    }
+}
+
+fn mods(ui: &mut egui::Ui, s: &ScanResult, picks: &mut Picks, job: &mut Option<Job>) {
+    heading(ui, "Threads (mods)");
+    visible(ui, "mods", s.mods.len(), 106., |ui, i| {
+        card(ui, |ui| {
+            let m = &s.mods[i];
+            thread_chip(ui, thread(i), &m.name);
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(MUTED, &m.parts);
+                if let Some(v) = s.versions.mods.get(&m.name) {
+                    ui.label(v.version.label());
+                }
+            });
+            if let Some(v) = s.versions.mods.get(&m.name) {
+                version_buttons(ui, v, &s.versions, picks, job);
+                folded(ui, "Details", &v.evidence);
+            }
+        })
+    });
+}
+
+fn answer_button<'a>(name: &'a str, selected: bool, mark: &str) -> egui::Button<'a> {
+    if selected {
+        egui::Button::new(RichText::new(format!("{name}  ·  {mark}")).color(DEEP))
+            .fill(GOLD)
+            .wrap()
+    } else {
+        egui::Button::new(name).wrap()
+    }
+}
+
+fn option<T>(ui: &mut egui::Ui, o: &explain::OptionText<T>, selected: bool, choose: &mut impl FnMut(&T)) {
+    ui.horizontal_wrapped(|ui| {
+        if ui.add(answer_button(&o.name, selected, "Used now")).clicked() {
+            choose(&o.apply)
+        }
+        if !o.effect.is_empty() {
+            ui.label(words(&o.effect));
+        }
+    });
+    if !o.cost.is_empty() {
+        ui.colored_label(GOLD, words(&o.cost));
+    }
+}
+
+fn question<T>(
+    ui: &mut egui::Ui,
+    q: &explain::Question<T>,
+    extra: &[explain::OptionText<T>],
+    mut choose: impl FnMut(&T),
+    rows: impl FnOnce(&mut egui::Ui),
+) {
+    subheading(ui, &words(&q.subject));
+    if let Some(current) = &q.current {
+        let how = if q.by_load_order { " by load order" } else { "" };
+        ui.colored_label(TEAL, format!("Used now{how} — {current}"));
+    }
+    let reason = words(&q.reason);
+    if !reason.trim().is_empty() {
+        ui.colored_label(MUTED, reason);
+    }
+    for o in &q.options {
+        option(ui, o, q.current.as_ref() == Some(&o.name), &mut choose)
+    }
+    if !q.details.is_empty() || !extra.is_empty() || !q.individual.is_empty() {
+        ui.collapsing("Details", |ui| {
+            for o in extra {
+                option(ui, o, q.current.as_ref() == Some(&o.name), &mut choose)
+            }
+            for (i, o) in q.individual.iter().enumerate() {
+                ui.label(format!("Individual choice {}", i + 1));
+                option(ui, o, q.current.as_ref() == Some(&o.name), &mut choose);
+            }
+            lines(ui, "details", &q.details);
+            rows(ui);
+        });
+    }
+}
+
+fn row(ui: &mut egui::Ui, r: &work::RowChoice, picks: &mut Picks, job: &mut Option<Job>) {
+    let p = &r.pick;
+    ui.label(format!("{} · {} · {} · {}", p.path, p.sheet, p.row, p.what));
+    ui.horizontal_wrapped(|ui| {
+        for name in &r.options {
+            if ui.add(answer_button(name, name == &p.choice, "Used now")).clicked() {
+                let delta = vec![fateloom::folder::SavedPick {
+                    choice: name.clone(),
+                    ..p.clone()
+                }];
+                picks.choose(&delta);
+                *job = Some(Job::Answer(work::Answer::Tables(delta)))
+            }
+        }
+    });
+}
+
+fn tables(ui: &mut egui::Ui, s: &ScanResult, picks: &mut Picks, job: &mut Option<Job>) {
+    heading(ui, "Tables and files");
+    let t = match &s.tables {
+        Ok(t) => t,
+        Err(e) => {
+            ui.colored_label(
+                GOLD,
+                "Weave can’t write these tables. Check the named mods and game versions on Overview.",
+            );
+            notice(ui, GOLD, e);
+            if !picks.tables.is_empty() && ui.button("Take back unsaved table choices").clicked() {
+                picks.tables.clear();
+                *job = Some(Job::Read)
+            }
+            return;
+        }
+    };
+    if t.questions.is_empty() {
+        ui.label("No choices to make here.");
+    }
+    visible(ui, "table-questions", t.questions.len(), 308., |ui, i| {
+        card(ui, |ui| {
+            let q = &t.questions[i];
+            let mut chosen = None;
+            question(
+                ui,
+                &q.question,
+                &q.extra,
+                |delta| chosen = Some(delta.clone()),
+                |ui| {
+                    subheading(ui, "Choose individual changes");
+                    visible(ui, "rows", t.rows[i].len(), 82., |ui, j| {
+                        row(ui, &t.rows[i][j], picks, job)
+                    });
+                },
+            );
+            if let Some(delta) = chosen {
+                picks.choose(&delta);
+                *job = Some(Job::Answer(work::Answer::Tables(delta)))
+            }
+        })
+    });
+    if !t.looks.is_empty() {
+        card(ui, |ui| {
+            subheading(ui, "Looks that apply over other mods’ looks");
+            lines(ui, "looks", &t.looks);
+            folded(ui, "Every pair of mods", &t.look_pairs);
+        });
+    }
+    lines(ui, "table notes", &t.notes);
+    folded(ui, "Combined without a choice", &t.combined);
+    folded(ui, "Changed by one mod", &t.single);
+    folded(ui, "Other files and removals", &t.other);
+}
+
+fn code(ui: &mut egui::Ui, s: &ScanResult, picks: &mut Picks, job: &mut Option<Job>, confirm: &mut Option<Action>) {
+    heading(ui, "Code and hooks");
+    match &s.patches {
+        Err(e) => {
+            notice(ui, GOLD, e);
+        }
+        Ok(p) => {
+            if let Some(why) = p.refusal() {
+                notice(ui, GOLD, &why);
+            } else if p.partial()
+                && p.plan.unresolved.is_empty()
+                && p.plan.omitted.is_empty()
+                && p.plan.skipped.is_empty()
+            {
+                ui.colored_label(GOLD, "Some code changes couldn’t be checked.");
+            }
+            if !p.plan.fixes.is_empty() || !p.plan.clashes.is_empty() || !p.alternatives.is_empty() {
+                ui.label("Keep your mods installed. Outside ObeliskChamber, replaced patch files get .fateloom-off until you remove the code copies.");
+            }
+            if let Some(why) = &p.declined {
+                notice(ui, GOLD, why);
+            }
+            // A refusal does not hide the choices that can settle it.
+            if !p.alternatives.is_empty() {
+                card(ui, |ui| {
+                    subheading(ui, "Leave out patches to settle this clash?");
+                    ui.label(&p.omission_hint);
+                    if p.plan.omitted.is_empty() {
+                        ui.colored_label(GOLD, "All patches from the named mods stop working. Their tables, DLLs and hooks stay enabled and may need them.");
+                    }
+                    for (i, names) in p.alternatives.iter().enumerate() {
+                        let label = format!("Leave out patches from {}", names.join(", "));
+                        if ui
+                            .add(answer_button(&label, names == &p.omissions, "Selected"))
+                            .clicked()
+                        {
+                            picks.omit(&p.omissions, &p.alternatives, i);
+                            *job = Some(Job::Answer(work::Answer::Code));
+                        }
+                    }
+                });
+            }
+            let questions = &p.summary.questions;
+            if questions.is_empty() && p.state.is_ok() && p.alternatives.is_empty() && s.dll.choices() == 0 {
+                ui.label("No code choices to make.");
+            }
+            visible(ui, "patches", questions.len(), 148., |ui, i| {
+                card(ui, |ui| {
+                    question(
+                        ui,
+                        &questions[i],
+                        &[],
+                        |delta| {
+                            picks.code.extend(delta);
+                            picks.alternatives.clear();
+                            *job = Some(Job::Answer(work::Answer::Code))
+                        },
+                        |_| {},
+                    );
+                })
+            });
+            if picks.code != Default::default() && ui.button("Clear unsaved code choices").clicked() {
+                picks.clear_code();
+                *job = Some(Job::Answer(work::Answer::Code));
+            }
+            for m in &p.omissions {
+                if ui.button(format!("Include patches from {m} again")).clicked() {
+                    picks.include(m);
+                    *job = Some(Job::Answer(work::Answer::Code))
+                }
+            }
+            folded(ui, "Code notes", &p.notes);
+            folded(ui, "Details of the code checks", &p.details);
+        }
+    }
+    if s.folders.code && ui.button("Remove code copies").clicked() {
+        *confirm = Some(Action::UndoCode)
+    }
+    if s.folders.helper {
+        ui.label("The old hook helper can’t run alongside a merged DLL mod.");
+        if ui.button("Remove old hook helper").clicked() {
+            *confirm = Some(Action::RemoveHelper)
+        }
+    }
+    dlls(ui, s, picks, confirm);
+}
+
+fn dlls(ui: &mut egui::Ui, s: &ScanResult, picks: &mut Picks, confirm: &mut Option<Action>) {
+    use work::dll::{Key, View};
+    match &s.dll {
+        View::Hidden(why) => {
+            if !why.is_empty() {
+                notice(ui, MUTED, why);
+            }
+        }
+        View::Available {
+            plan,
+            questions,
+            notes,
+            details,
+            installed,
+        } if *installed
+            || !plan.dlls.is_empty()
+            || !plan.native.is_empty()
+            || !questions.is_empty()
+            || !notes.is_empty() =>
+        {
+            card(ui, |ui| {
+                subheading(ui, "One DLL mod");
+                ui.colored_label(GOLD, "New, please keep a copy of your saves.");
+                ui.label("Keep your original mods installed. Fateloom adds .fateloom-off to each combined DLL’s name. Undo restores the names.");
+                ui.label(format!(
+                    "{} DLLs in the merge  ·  {} running separately",
+                    plan.dlls.len(),
+                    plan.native.len()
+                ));
+                folded(ui, "Combined DLLs", &plan.dlls);
+                folded(ui, "Run separately", &plan.native);
+                lines(ui, "dll-notes", notes);
+                folded(ui, "Details", details);
+                if !questions.is_empty() {
+                    ui.label("From the last play report. The mods may have changed since then.");
+                }
+                if *installed {
+                    ui.label("To apply different choices, use Undo here, then Make again.");
+                } else if !plan.dlls.is_empty() {
+                    ui.label("After playing, read your mods again to see any choices.");
+                }
+            });
+            visible(ui, "dll-questions", questions.len(), 190., |ui, i| {
+                card(ui, |ui| {
+                    let q = &questions[i];
+                    subheading(ui, &q.subject);
+                    ui.label(format!("Last seen — {}", q.current));
+                    if !matches!(&q.key, Key::Frame) {
+                        for line in &q.words {
+                            ui.label(line);
+                        }
+                        if matches!(q.key, Key::Order(..)) && q.words.is_empty() {
+                            ui.label("Fateloom can’t tell what this part of the game does. Try one order and check it in play.");
+                        }
+                        for name in &q.owners {
+                            let selected = match &q.key {
+                                Key::Cell(key) => picks.dlls.cells.get(key) == Some(name),
+                                Key::Order(k, at) => {
+                                    picks.dlls.first.get(&(k.clone(), *at)).and_then(|list| {
+                                        if k == "inline" {
+                                            list.last()
+                                        } else {
+                                            list.first()
+                                        }
+                                    }) == Some(name)
+                                }
+                                _ => false,
+                            };
+                            if ui
+                                .add(answer_button(&work::dll::label(name, &q.owners), selected, "Selected"))
+                                .clicked()
+                            {
+                                picks.dlls_cleared = false;
+                                q.choose(&mut picks.dlls, name)
+                            }
+                        }
+                    }
+                    ui.collapsing("Details", |ui| {
+                        ui.label(&q.detail);
+                    });
+                })
+            });
+            if !installed && !plan.dlls.is_empty() && ui.add(gold("Make merged DLL mod")).clicked() {
+                picks.reviewed = Some(plan.clone());
+                *confirm = Some(Action::MakeDll)
+            }
+            if picks.dlls != Default::default() && ui.button("Clear DLL choices").clicked() {
+                picks.dlls = Default::default();
+                picks.dlls_cleared = true;
+            }
+            if *installed && picks.dlls_cleared {
+                ui.label("The normal order applies after Undo and Make. The installed choices still apply until then.");
+            }
+        }
+        View::Available { .. } => {}
+    }
+    if (s.folders.dlls || s.folders.deferred.iter().any(|f| f.dll)) && ui.button("Undo DLL merge").clicked() {
+        *confirm = Some(Action::UndoDll)
+    }
+}
+
+#[cfg(test)]
+mod tests;
